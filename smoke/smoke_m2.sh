@@ -94,4 +94,71 @@ echo "$R" | grep -q 'backup-gw' && ck y y "instance providers intact" || ck y n 
 
 echo "----"
 echo "PASS=$pass FAIL=$fail"
+
+# ================================================================ S2: repos
+
+echo "== S2: repos =="
+
+# --- create (token shown once) ---
+R=$(curl -s -b "$A" -H "$J" -d '{"provider":"gitea","base_url":"https://git.example.com","owner":"acme","name":"api","token":"tok-secret-1"}' $B/workspaces/acme/repos)
+echo "$R" | grep -q '"token":"tok-secret-1"' && ck y y "create repo: token returned once" || ck y n "create repo: $R"
+echo "$R" | grep -q '"token_set":true' && ck y y "create repo: token_set true" || ck y n "repo token_set missing"
+echo "$R" | grep -q 'encrypted' && ck n n "repo blob leaked" || ck y y "no encrypted blob leaked"
+RID=$(echo "$R" | grep -o '"id":"rpo_[^"]*"' | head -1 | cut -d'"' -f4)
+
+# --- list/get never the token ---
+R=$(curl -s -b "$A" $B/workspaces/acme/repos)
+echo "$R" | grep -q 'tok-secret-1' && ck n n "repo list leaks token" || ck y y "repo list never contains token"
+R=$(curl -s -b "$A" $B/repos/$RID)
+echo "$R" | grep -q 'tok-secret-1' && ck n n "repo get leaks token" || ck y y "repo get never returns token"
+
+# --- uniqueness per (workspace, provider, owner, name) ---
+ck 409 "$(code -b "$A" -H "$J" -d '{"provider":"gitea","base_url":"https://git.example.com","owner":"acme","name":"api","token":"t2"}' $B/workspaces/acme/repos)" "duplicate repo 409"
+# same repo registered in another workspace is fine (unique per workspace)
+ck 201 "$(code -b "$A" -H "$J" -d '{"provider":"gitea","base_url":"https://git.example.com","owner":"acme","name":"api","token":"t3"}' $B/workspaces/other/repos)" "same repo in other ws 201"
+
+# --- validation ---
+ck 422 "$(code -b "$A" -H "$J" -d '{"provider":"svn","base_url":"https://git.example.com","owner":"o","name":"n","token":"t"}' $B/workspaces/acme/repos)" "bad provider rejected"
+ck 422 "$(code -b "$A" -H "$J" -d '{"provider":"gitea","base_url":"ftp://git.example.com","owner":"o","name":"n","token":"t"}' $B/workspaces/acme/repos)" "non-http base_url rejected"
+ck 422 "$(code -b "$A" -H "$J" -d '{"provider":"gitea","base_url":"https://user:pass@git.example.com","owner":"o","name":"n","token":"t"}' $B/workspaces/acme/repos)" "base_url with credentials rejected"
+ck 422 "$(code -b "$A" -H "$J" -d '{"provider":"gitea","base_url":"https://git.example.com","owner":"","name":"n","token":"t"}' $B/workspaces/acme/repos)" "empty owner rejected"
+ck 422 "$(code -b "$A" -H "$J" -d '{"provider":"gitea","base_url":"https://git.example.com","owner":"o","name":"n","token":""}' $B/workspaces/acme/repos)" "empty token rejected"
+
+# --- authorization ---
+ck 403 "$(code -b "$BO" $B/workspaces/acme/repos)" "non-admin repo list 403"
+ck 403 "$(code -b "$BO" -H "$J" -d '{"provider":"gitea","base_url":"https://git.example.com","owner":"o","name":"n","token":"t"}' $B/workspaces/acme/repos)" "non-admin repo create 403"
+ck 404 "$(code -b "$CA" $B/repos/$RID)" "cross-ws repo get 404 (other-ws member)"
+
+# anchored-route authz: members read, only ws admins mutate
+ck 200 "$(code -b "$BO" $B/repos/$RID)" "same-ws member repo get 200 (read)"
+ck 403 "$(code -b "$BO" -H "$J" -d '{"base_url":"https://evil.example.com"}' -X PATCH $B/repos/$RID)" "non-admin repo patch 403"
+ck 403 "$(code -b "$BO" -X DELETE $B/repos/$RID)" "non-admin repo delete 403"
+
+# patch validation
+ck 422 "$(code -b "$A" -H "$J" -d '{"token":""}' -X PATCH $B/repos/$RID)" "empty rotation token rejected"
+ck 422 "$(code -b "$A" -H "$J" -d '{"base_url":"https://user:pass@git.example.com"}' -X PATCH $B/repos/$RID)" "patch base_url with credentials rejected"
+
+# case-insensitive uniqueness (Gitea/GitHub treat owner/repo case-insensitively)
+ck 409 "$(code -b "$A" -H "$J" -d '{"provider":"gitea","base_url":"https://git.example.com","owner":"ACME","name":"API","token":"t4"}' $B/workspaces/acme/repos)" "case-insensitive duplicate repo 409"
+
+# --- patch: base_url + token rotation ---
+R=$(curl -s -b "$A" -H "$J" -d '{"base_url":"https://git2.example.com"}' -X PATCH $B/repos/$RID)
+echo "$R" | grep -q 'git2.example.com' && ck y y "patch repo base_url" || ck y n "patch base_url: $R"
+R=$(curl -s -b "$A" -H "$J" -d '{"token":"tok-rotated-2"}' -X PATCH $B/repos/$RID)
+echo "$R" | grep -q '"token":"tok-rotated-2"' && ck y y "repo token rotation returned once" || ck y n "rotation: $R"
+
+# --- project link via M1 fields ---
+curl -s -b "$A" -H "$J" -d '{"slug":"acme-team","name":"Acme team"}' $B/workspaces/acme/teams >/dev/null
+TEAMID=$(curl -s -b "$A" $B/workspaces/acme/teams | grep -o '"id":"team_[^"]*"' | head -1 | cut -d'"' -f4)
+curl -s -b "$A" -H "$J" -d "{\"team_id\":\"$TEAMID\",\"name\":\"Api\",\"slug\":\"api\"}" $B/workspaces/acme/projects >/dev/null
+PRJID=$(curl -s -b "$A" $B/workspaces/acme/projects | grep -o '"id":"prj_[^"]*"' | head -1 | cut -d'"' -f4)
+R=$(curl -s -b "$A" -H "$J" -d '{"repo_url":"https://git.example.com/acme/api","repo_provider":"gitea"}' -X PATCH $B/projects/$PRJID)
+echo "$R" | grep -q 'git.example.com/acme/api' && ck y y "project linked to repo" || ck y n "project link: $R"
+
+# --- delete ---
+ck 200 "$(code -b "$A" -X DELETE $B/repos/$RID)" "delete repo"
+ck 404 "$(code -b "$A" $B/repos/$RID)" "get repo after delete 404"
+
+echo "----"
+echo "PASS=$pass FAIL=$fail"
 [ "$fail" -eq 0 ]

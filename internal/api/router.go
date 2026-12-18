@@ -72,6 +72,10 @@ func (h *Handler) Routes() http.Handler {
 					r.Get("/", h.ListWSModelProviders)
 					r.Post("/", h.CreateWSModelProvider)
 				})
+				r.Route("/repos", func(r chi.Router) {
+					r.Get("/", h.ListWSRepos)
+					r.Post("/", h.CreateWSRepo)
+				})
 				r.Route("/agents", func(r chi.Router) {
 					r.Get("/", h.ListWSAgents)
 					r.Post("/", h.CreateWSAgent)
@@ -124,6 +128,12 @@ func (h *Handler) Routes() http.Handler {
 				r.Get("/", h.GetModelProvider)
 				r.Patch("/", h.PatchModelProvider)
 				r.Delete("/", h.DeleteModelProvider)
+			})
+
+			r.Route("/repos/{id}", func(r chi.Router) {
+				r.Get("/", h.GetRepo)
+				r.Patch("/", h.PatchRepo)
+				r.Delete("/", h.DeleteRepo)
 			})
 
 			r.Route("/agents/{id}", func(r chi.Router) {
