@@ -12,3 +12,6 @@ data:
   {{- if .Values.config.sessionTTL }}
   PACWAI_SESSION_TTL: {{ .Values.config.sessionTTL | quote }}
   {{- end }}
+  {{- if .Values.config.schedulerInterval }}
+  PACWAI_SCHEDULER_INTERVAL: {{ .Values.config.schedulerInterval | quote }}
+  {{- end }}

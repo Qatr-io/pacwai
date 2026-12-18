@@ -259,6 +259,10 @@ func (s *Service) seedTransition(ctx context.Context, seedID, projectID, to, ext
 		}
 		return nil, org.ErrConflictf("seed is %s, cannot move it to %s", d.Status, to)
 	}
+	// S3: a seed reaching a terminal status completes (merged/failed) or
+	// cancels (stopped/closed) its routine run. Best effort — the timeout
+	// sweep is the safety net.
+	s.finishRoutineRunForSeed(ctx, seedID, to)
 	return s.LoadSeedForProject(ctx, seedID, projectID)
 }
 

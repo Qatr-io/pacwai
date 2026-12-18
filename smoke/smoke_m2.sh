@@ -6,6 +6,10 @@
 #
 # The target instance must run with PACWAI_OPEN_REGISTER=true and a FRESH
 # database (the first registered user becomes the instance admin).
+# The S3 section (scheduler) additionally needs:
+#   - PACWAI_SCHEDULER_INTERVAL=1s on the server (polls wait up to 12s),
+#   - PACWAI_SMOKE_DB=<dbname> for the SQL that forces due times
+#     (defaults to "pacwai"; SQL runs via docker exec pacwai-smoke-db).
 set -u
 B="${1:-http://127.0.0.1:8080}/api/v1"
 J='Content-Type: application/json'
@@ -158,6 +162,173 @@ echo "$R" | grep -q 'git.example.com/acme/api' && ck y y "project linked to repo
 # --- delete ---
 ck 200 "$(code -b "$A" -X DELETE $B/repos/$RID)" "delete repo"
 ck 404 "$(code -b "$A" $B/repos/$RID)" "get repo after delete 404"
+
+echo "----"
+echo "PASS=$pass FAIL=$fail"
+
+# ================================================================ S3: scheduler
+#
+# Needs a server started with PACWAI_SCHEDULER_INTERVAL=1s (the polls wait
+# up to 12s) and SQL access to force due times:
+#   PACWAI_SMOKE_DB=<dbname> ./smoke/smoke_m2.sh <base-url>
+
+echo "== S3: scheduler =="
+
+DB="${PACWAI_SMOKE_DB:-pacwai}"
+sql() { docker exec pacwai-smoke-db psql -U pacwai -d "$DB" -tA -c "$1" >/dev/null; }
+sqlq() { docker exec pacwai-smoke-db psql -U pacwai -d "$DB" -tA -c "$1"; }
+
+# --- setup: agent + policy def (seed policy resolution) + routine ---
+R=$(curl -s -b "$A" -H "$J" -d '{"name":"S3 Agent","model":"claude-sonnet"}' $B/workspaces/acme/agents)
+AGT3=$(echo "$R" | grep -o '"id":"agt_[^"]*"' | head -1 | cut -d'"' -f4)
+[ -n "$AGT3" ] && ck y y "ada creates ws agent" || ck y n "create agent: $R"
+R=$(curl -s -b "$A" -H "$J" -d '{"name":"S3 Policy","slug":"s3-pol"}' $B/workspaces/acme/policy-definitions)
+PDL3=$(echo "$R" | grep -o '"id":"pld_[^"]*"' | head -1 | cut -d'"' -f4)
+ck 200 "$(code -b "$A" -X PATCH -H "$J" -d '{"is_default":true}' $B/policy-definitions/$PDL3)" "ada sets ws default policy def"
+R=$(curl -s -b "$A" -H "$J" -d "{\"name\":\"S3 Daily\",\"slug\":\"s3-daily\",\"cron\":\"0 9 * * *\",\"prompt_md\":\"do the work\",\"agent_id\":\"$AGT3\",\"project_id\":\"$PRJID\",\"overlap_policy\":\"skip\",\"timeout_minutes\":1}" $B/workspaces/acme/routines)
+RID3=$(echo "$R" | grep -o '"id":"rut_[^"]*"' | head -1 | cut -d'"' -f4)
+[ -n "$RID3" ] && ck y y "ada creates routine" || ck y n "create routine: $R"
+R=$(curl -s -b "$A" $B/workspaces/acme/routines/$RID3)
+echo "$R" | grep -q '"next_run_at"' && ck y y "cron routine has next_run_at" || ck y n "no next_run_at: $R"
+
+# run-list helpers (newest first; run objects are flat scalars)
+runsOf() { curl -s -b "$A" $B/workspaces/acme/routines/$1/runs; }
+runs3() { runsOf "$RID3"; }
+runN() { runs3 | grep -o '{"id":"rrun_[^}]*}' | sed -n "${1}p"; }
+runChunkOf() { runsOf "$1" | grep -o '{"id":"rrun_[^}]*}' | sed -n "${2}p"; }
+fld() { echo "$1" | grep -o "\"$2\":\"[^\"]*\"" | head -1 | cut -d'"' -f4; }
+wait_runs() { # wait_runs <count>
+  for _ in $(seq 1 12); do
+    N=$(runs3 | grep -o '{"id":"rrun_[^}]*}' | wc -l)
+    [ "$N" = "$1" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+wait_run_status() { # wait_run_status <index> <status>
+  for _ in $(seq 1 12); do
+    [ "$(fld "$(runN "$1")" status)" = "$2" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+wait_run_status_id() { # wait_run_status_id <run_id> <status> — index-free
+  # (a forged started_at reorders the newest-first list, so target by id)
+  for _ in $(seq 1 12); do
+    CH=$(runs3 | grep -o '{"id":"rrun_[^}]*}' | grep "\"id\":\"$1\"" | head -1)
+    [ "$(fld "$CH" status)" = "$2" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+force_due() { sql "UPDATE routine SET next_run_at = now() - interval '2 seconds' WHERE id='$RID3'"; }
+
+# --- fire: run created, seed queued from prompt_md ---
+force_due
+if wait_runs 1; then ck y y "routine fires: run created"; else ck y n "routine did not fire"; fi
+R1=$(runN 1)
+[ "$(fld "$R1" status)" = "running" ] && ck y y "run is running" || ck y n "run status: $(fld "$R1" status)"
+SD1=$(fld "$R1" seed_id)
+[ -n "$SD1" ] && ck y y "run linked to seed" || ck y n "run has no seed"
+R=$(curl -s -b "$A" $B/projects/$PRJID/seeds/$SD1)
+echo "$R" | grep -q '"status":"queued"' && echo "$R" | grep -q '"title":"S3 Daily"' && echo "$R" | grep -q 'do the work' \
+  && ck y y "seed queued with routine name+prompt" || ck y n "seed: $R"
+# The forced past due time was replaced by the next cron occurrence (future).
+ck t "$(sqlq "SELECT (next_run_at > now()) FROM routine WHERE id='$RID3'")" "next_run_at recomputed to a future fire"
+
+# --- overlap skip: a running run blocks the next fire ---
+force_due
+sleep 3
+ck 1 "$(runs3 | grep -o '{"id":"rrun_[^}]*}' | wc -l)" "overlap skip: no second run"
+
+# --- queue_one: pending run queues behind the running one ---
+ck 200 "$(code -b "$A" -X PATCH -H "$J" -d '{"overlap_policy":"queue_one"}' $B/workspaces/acme/routines/$RID3)" "patch overlap queue_one"
+force_due
+if wait_runs 2; then ck y y "queue_one: second fire queued"; else ck y n "queue_one did not queue"; fi
+R2=$(runN 1)
+[ "$(fld "$R2" status)" = "pending" ] && ck y y "queued run is pending" || ck y n "queued status: $(fld "$R2" status)"
+
+# --- stopping the running seed cancels its run and promotes the queued one ---
+ck 200 "$(code -b "$A" -X POST $B/projects/$PRJID/seeds/$SD1/stop)" "stop queued seed (M1 API)"
+if wait_run_status 2 cancelled; then ck y y "seed stop cancels its run"; else ck y n "run not cancelled: $(fld "$(runN 2)" status)"; fi
+if wait_run_status 1 running; then ck y y "queue_one promotes pending run"; else ck y n "promotion: $(fld "$(runN 1)" status)"; fi
+SD2=$(fld "$(runN 1)" seed_id)
+[ -n "$SD2" ] && ck y y "promoted run has its seed" || ck y n "promoted run has no seed"
+
+# --- free the slot, back to skip, fire a third run ---
+ck 200 "$(code -b "$A" -X POST $B/projects/$PRJID/seeds/$SD2/stop)" "stop promoted seed"
+sleep 2
+ck 200 "$(code -b "$A" -X PATCH -H "$J" -d '{"overlap_policy":"skip"}' $B/workspaces/acme/routines/$RID3)" "patch overlap back to skip"
+force_due
+if wait_runs 3; then ck y y "skip fires once slot free"; else ck y n "third fire: $(runs3 | grep -o '{"id":"rrun_[^}]*}' | wc -l)"; fi
+R3=$(runN 1)
+RUN3ID=$(fld "$R3" id)
+SD3=$(fld "$R3" seed_id)
+
+# --- timeout sweep: started_at pushed past timeout_minutes ---
+sql "UPDATE routine_run SET started_at = now() - interval '10 minutes' WHERE id='$RUN3ID'"
+if wait_run_status_id "$RUN3ID" timeout; then ck y y "timeout sweep: run timed out"; else ck y n "timeout: $(fld "$(runs3 | grep -o "{\"id\":\"rrun_[^}]*}" | grep "\"id\":\"$RUN3ID\"" | head -1)" status)"; fi
+if [ -n "$SD3" ]; then
+  R=$(curl -s -b "$A" $B/projects/$PRJID/seeds/$SD3)
+  echo "$R" | grep -q '"status":"stopped"' && ck y y "timeout sweep: seed stopped" || ck y n "seed after timeout: $R"
+else
+  ck y n "timeout sweep: run3 has no seed"
+fi
+R=$(curl -s -b "$A" $B/workspaces/acme/routines/$RID3)
+echo "$R" | grep -q '"consecutive_failures":[1-9]' && ck y y "timeout bumps consecutive_failures" || ck y n "streak: $R"
+
+# --- disable cancels the in-flight run and clears next_run_at ---
+force_due
+if wait_runs 4; then ck y y "fourth fire created"; else ck y n "fourth fire: $(runs3 | grep -o '{"id":"rrun_[^}]*}' | wc -l)"; fi
+ck 200 "$(code -b "$A" -X PATCH -H "$J" -d '{"enabled":false}' $B/workspaces/acme/routines/$RID3)" "disable routine"
+if wait_run_status 1 cancelled; then ck y y "disable cancels in-flight run"; else ck y n "after disable: $(fld "$(runN 1)" status)"; fi
+R=$(curl -s -b "$A" $B/workspaces/acme/routines/$RID3)
+echo "$R" | grep -q '"next_run_at"' && ck n n "disabled routine keeps next_run_at" || ck y y "disabled routine has no next_run_at"
+
+# --- cancel_previous: the new fire cancels the in-flight run + its seed ---
+R=$(curl -s -b "$A" -H "$J" -d "{\"name\":\"S3 Cancel\",\"slug\":\"s3-cancel\",\"cron\":\"0 9 * * *\",\"prompt_md\":\"cp\",\"agent_id\":\"$AGT3\",\"project_id\":\"$PRJID\",\"overlap_policy\":\"cancel_previous\",\"timeout_minutes\":5}" $B/workspaces/acme/routines)
+RID7=$(echo "$R" | grep -o '"id":"rut_[^"]*"' | head -1 | cut -d'"' -f4)
+[ -n "$RID7" ] && ck y y "create cancel_previous routine" || ck y n "create: $R"
+sql "UPDATE routine SET next_run_at = now() - interval '2 seconds' WHERE id='$RID7'"
+for _ in $(seq 1 12); do
+  N7=$(runsOf "$RID7" | grep -o '{"id":"rrun_[^}]*}' | wc -l)
+  [ "$N7" -ge 1 ] && break
+  sleep 1
+done
+SDA=$(fld "$(runChunkOf "$RID7" 1)" seed_id)
+sql "UPDATE routine SET next_run_at = now() - interval '2 seconds' WHERE id='$RID7'"
+for _ in $(seq 1 12); do
+  N7=$(runsOf "$RID7" | grep -o '{"id":"rrun_[^}]*}' | wc -l)
+  [ "$N7" -ge 2 ] && break
+  sleep 1
+done
+RB=$(runChunkOf "$RID7" 1)
+RA2=$(runChunkOf "$RID7" 2)
+[ "$(fld "$RA2" status)" = "cancelled" ] && ck y y "cancel_previous: old run cancelled" || ck y n "old run: $(fld "$RA2" status)"
+echo "$RA2" | grep -q 'overlap_policy=cancel_previous' && ck y y "cancel_previous: reason recorded" || ck y n "reason: $RA2"
+[ "$(fld "$RB" status)" = "running" ] && ck y y "cancel_previous: new run running" || ck y n "new run: $(fld "$RB" status)"
+R=$(curl -s -b "$A" $B/projects/$PRJID/seeds/$SDA)
+echo "$R" | grep -q '"status":"stopped"' && ck y y "cancel_previous: old seed stopped" || ck y n "old seed: $R"
+
+# --- on-demand routine (no cron) never schedules ---
+R=$(curl -s -b "$A" -H "$J" -d "{\"name\":\"S3 OnDemand\",\"slug\":\"s3-ondemand\",\"prompt_md\":\"x\",\"agent_id\":\"$AGT3\"}" $B/workspaces/acme/routines)
+RID5=$(echo "$R" | grep -o '"id":"rut_[^"]*"' | head -1 | cut -d'"' -f4)
+R=$(curl -s -b "$A" $B/workspaces/acme/routines/$RID5)
+echo "$R" | grep -q '"next_run_at"' && ck n n "on-demand routine has next_run_at" || ck y y "on-demand routine: no next_run_at"
+
+# --- routine without project: run fails with a clear error ---
+R=$(curl -s -b "$A" -H "$J" -d "{\"name\":\"S3 NoProj\",\"slug\":\"s3-noproj\",\"cron\":\"0 9 * * *\",\"prompt_md\":\"x\",\"agent_id\":\"$AGT3\"}" $B/workspaces/acme/routines)
+RID6=$(echo "$R" | grep -o '"id":"rut_[^"]*"' | head -1 | cut -d'"' -f4)
+sql "UPDATE routine SET next_run_at = now() - interval '2 seconds' WHERE id='$RID6'"
+for _ in $(seq 1 12); do
+  RS=$(curl -s -b "$A" $B/workspaces/acme/routines/$RID6/runs | grep -o '{"id":"rrun_[^}]*}' | head -1)
+  [ "$(fld "$RS" status)" = "failed" ] && break
+  sleep 1
+done
+[ "$(fld "$RS" status)" = "failed" ] && ck y y "no-project routine: run failed" || ck y n "no-project run: $(fld "$RS" status)"
+echo "$RS" | grep -q 'routine has no project' && ck y y "no-project run carries the error" || ck y n "error: $RS"
+R=$(curl -s -b "$A" $B/workspaces/acme/routines/$RID6)
+echo "$R" | grep -q '"consecutive_failures":[1-9]' && ck y y "failed fire bumps consecutive_failures" || ck y n "streak: $R"
 
 echo "----"
 echo "PASS=$pass FAIL=$fail"

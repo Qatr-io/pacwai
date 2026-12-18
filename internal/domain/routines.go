@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -347,6 +348,15 @@ func (s *Service) PatchRoutine(ctx context.Context, id string, f RoutinePatch, a
 			return nil, org.ErrNotFoundf("routine not found")
 		}
 		return nil, err
+	}
+	if f.Enabled != nil && !*f.Enabled {
+		// S3: disabling a routine cancels its in-flight runs (and stops
+		// their queued seeds). Best effort — the promotion's enabled
+		// check and the timeout sweep are the backstops; log on failure
+		// so a persistently failing cancel is visible in ops.
+		if err := s.CancelActiveRoutineRuns(ctx, rt.ID); err != nil {
+			slog.Warn("cancel routine runs on disable", "routine_id", rt.ID, "err", err)
+		}
 	}
 	return &u, nil
 }

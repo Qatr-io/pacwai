@@ -21,6 +21,7 @@ import (
 	"github.com/Qatr-io/pacwai/internal/domain"
 	"github.com/Qatr-io/pacwai/internal/migrate"
 	"github.com/Qatr-io/pacwai/internal/org"
+	"github.com/Qatr-io/pacwai/internal/scheduler"
 )
 
 func main() {
@@ -76,6 +77,10 @@ func run() error {
 		slog.Info("listening", "addr", cfg.HTTPAddr)
 		errCh <- srv.ListenAndServe()
 	}()
+
+	// Background scheduler (M2 S3): routines, timeout sweep, dispatch.
+	// The orchestrator (S4) plugs in here once it exists.
+	go scheduler.New(dom, cfg.SchedulerInterval, nil).Start(ctx)
 
 	select {
 	case <-ctx.Done():

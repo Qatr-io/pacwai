@@ -26,16 +26,20 @@ type Config struct {
 	CookieSecure bool
 	// SessionTTL is the JWT session lifetime.
 	SessionTTL time.Duration
+	// SchedulerInterval is the background tick period (routines, timeout
+	// sweep, dispatch). Defaults to 15s.
+	SchedulerInterval time.Duration
 }
 
 // Load reads configuration from the environment, applying defaults.
 func Load() (*Config, error) {
 	cfg := &Config{
-		DBURL:        os.Getenv("PACWAI_DB_URL"),
-		SecretKey:    os.Getenv("PACWAI_SECRET_KEY"),
-		HTTPAddr:     envOr("PACWAI_HTTP_ADDR", ":8080"),
-		OpenRegister: false,
-		SessionTTL:   30 * 24 * time.Hour,
+		DBURL:             os.Getenv("PACWAI_DB_URL"),
+		SecretKey:         os.Getenv("PACWAI_SECRET_KEY"),
+		HTTPAddr:          envOr("PACWAI_HTTP_ADDR", ":8080"),
+		OpenRegister:      false,
+		SessionTTL:        30 * 24 * time.Hour,
+		SchedulerInterval: 15 * time.Second,
 	}
 	if v := os.Getenv("PACWAI_OPEN_REGISTER"); v != "" {
 		b, err := strconv.ParseBool(v)
@@ -57,6 +61,18 @@ func Load() (*Config, error) {
 			return nil, fmt.Errorf("PACWAI_SESSION_TTL: %w", err)
 		}
 		cfg.SessionTTL = d
+	}
+	if v := os.Getenv("PACWAI_SCHEDULER_INTERVAL"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return nil, fmt.Errorf("PACWAI_SCHEDULER_INTERVAL: %w", err)
+		}
+		// Floor at 1s: a typo like 1ms would make every replica tick
+		// continuously and hammer the database.
+		if d < time.Second {
+			return nil, fmt.Errorf("PACWAI_SCHEDULER_INTERVAL must be at least 1s")
+		}
+		cfg.SchedulerInterval = d
 	}
 	if cfg.DBURL == "" {
 		return nil, fmt.Errorf("PACWAI_DB_URL is required")

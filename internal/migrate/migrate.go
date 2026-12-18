@@ -95,6 +95,12 @@ func load() ([]Migration, error) {
 		if m == nil {
 			m = &Migration{Version: v, Name: base[sep+1:]}
 			byVersion[v] = m
+		} else if m.Name != base[sep+1:] {
+			// Two files claiming the same version would silently drop one
+			// of them — fail loudly instead. (Same name = the up/down pair
+			// of one migration; distinct files sharing a version always
+			// have distinct base names.)
+			return nil, fmt.Errorf("duplicate migration version %04d (%s and %s)", v, m.Name, base[sep+1:])
 		}
 		data, err := fs.ReadFile("migrations/" + name)
 		if err != nil {

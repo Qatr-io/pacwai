@@ -26,6 +26,8 @@ config:
   cookieSecure: false
   # Session JWT lifetime (Go duration, e.g. "720h"). Empty = 30 days.
   sessionTTL: ""
+  # Scheduler tick period (Go duration, e.g. "15s"). Empty = 15s.
+  schedulerInterval: ""
 
 # --- Secrets (Kubernetes Secret) --------------------------------------------
 secret:
