@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/Qatr-io/pacwai/internal/models"
 )
@@ -30,6 +31,10 @@ type Request struct {
 	// Note carries the changes_requested decision note of the previous
 	// attempt (the stage is re-run with the reviewer's feedback).
 	Note *string
+	// Deadline is the run's deadline as stamped by the engine; the S5-c
+	// K8s runner mints its GSA token with TTL = Deadline.Sub(now) + 5m
+	// margin (design §6: the token must outlive the run, no longer).
+	Deadline time.Time
 }
 
 // Outcome is the state of a started run.

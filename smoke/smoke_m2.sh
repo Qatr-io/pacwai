@@ -11,6 +11,9 @@
 #   - PACWAI_SMOKE_DB=<dbname> for the SQL that forces due times and
 #     inspects run/approval state (defaults to "pacwai"; SQL runs via
 #     docker exec pacwai-smoke-db).
+# The S5 Q section (internal report endpoints) needs the server started
+# with a KNOWN PACWAI_SECRET_KEY (the smoke forges HS256 GSA tokens with
+# it) — export the same value in the environment before running.
 set -u
 B="${1:-http://127.0.0.1:8080}/api/v1"
 J='Content-Type: application/json'
@@ -674,6 +677,56 @@ ck 200 "$(code -b "$A" -X POST $B/projects/$PRJID/seeds/$SDP/retry)" "maintainer
 if wait_seed_status "$SDP" merged; then ck y y "retry rescues the seed (budget restarted)"; else ck y n "post-retry: $(seedStatus "$SDP")"; fi
 ck stopped "$(sqlq "SELECT status FROM run WHERE id='$RUNP'")" "timed-out run superseded (stopped)"
 ck 1 "$(sqlq "SELECT count(*) FROM run_event WHERE run_id='$RUNP' AND payload->>'error'='superseded by maintainer retry'")" "supersede recorded in the timeline"
+
+# --- Q. internal report endpoints (S5-b'): the sandbox reports through a
+# run-scoped GSA token and nothing else. Tokens are hand-forged here
+# (HS256 over the SAME secret the server runs with) — start the server
+# with a known PACWAI_SECRET_KEY for this section to run.
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+gsa_jwt() { # gsa_jwt <run_id> <seed_id> <project_id> <stage> <exp_epoch> [typ]
+  local typ="${6:-gsa}" h p s
+  h=$(printf '%s' '{"alg":"HS256","typ":"JWT"}' | b64url)
+  p=$(printf '%s' "{\"typ\":\"$typ\",\"run_id\":\"$1\",\"seed_id\":\"$2\",\"project_id\":\"$3\",\"stage\":\"$4\",\"exp\":$5,\"iss\":\"pacwai\"}" | b64url)
+  s=$(printf '%s' "$h.$p" | openssl dgst -sha256 -hmac "$PACWAI_SECRET_KEY" -binary | b64url)
+  echo "gsa_$h.$p.$s"
+}
+if [ -z "${PACWAI_SECRET_KEY:-}" ]; then
+  ck y n "Q needs PACWAI_SECRET_KEY set at server start (JWT forging)"
+else
+  SDQ=$(mkseed "S5 Report" "report body" "$PDL4")
+  if wait_seed_status "$SDQ" merged; then ck y y "report seed merged"; else ck y n "report seed: $(seedStatus "$SDQ")"; fi
+  # A ghost live run on the merged seed: the artifact endpoint only writes
+  # running runs; cleanup at the end of the section.
+  GHOST="run_ghost_q1"
+  sql "INSERT INTO run (id, seed_id, stage, attempt, status) VALUES ('$GHOST', '$SDQ', 'merge', 97, 'running')"
+  NOW=$(date +%s); PAST=$((NOW - 3600)); FUT=$((NOW + 3600))
+  TOK=$(gsa_jwt "$GHOST" "$SDQ" "$PRJID" merge "$FUT")
+  ck 401 "$(code -X POST -H "$J" -d '{}' $B/internal/runs/$GHOST/events)" "no token -> 401"
+  ck 401 "$(code -b "$A" -X POST -H "$J" -d '{}' $B/internal/runs/$GHOST/events)" "session cookie -> 401 (not an auth group)"
+  R=$(curl -s -b "$A" -H "$J" -d '{"name":"runner","expires_in_days":1}' $B/pats)
+  PT=$(echo "$R" | grep -o '"token":"pac_[^"]*"' | cut -d'"' -f4)
+  ck 401 "$(code -X POST -H "Authorization: Bearer $PT" -H "$J" -d '{}' $B/internal/runs/$GHOST/events)" "PAT bearer -> 401"
+  ck 401 "$(code -X POST -H "Authorization: Bearer gsa_garbage" -H "$J" -d '{}' $B/internal/runs/$GHOST/events)" "garbage gsa_ -> 401"
+  ck 401 "$(code -X POST -H "Authorization: Bearer $(gsa_jwt "$GHOST" "$SDQ" "$PRJID" merge "$PAST")" -H "$J" -d '{}' $B/internal/runs/$GHOST/events)" "expired -> 401"
+  ck 401 "$(code -X POST -H "Authorization: Bearer $(gsa_jwt "$GHOST" "$SDQ" "$PRJID" merge "$FUT" session)" -H "$J" -d '{}' $B/internal/runs/$GHOST/events)" "wrong typ -> 401"
+  ck 403 "$(code -X POST -H "Authorization: Bearer $(gsa_jwt run_other "$SDQ" "$PRJID" merge "$FUT")" -H "$J" -d '{"kind":"log","payload":{}}' $B/internal/runs/$GHOST/events)" "token scoped to another run -> 403"
+  # A valid token for a run that does not exist: the scope check passes,
+  # then the existence check (events) / status lookup (artifact) 404s.
+  GHOST404="run_ghost_404"
+  TOK404=$(gsa_jwt "$GHOST404" "$SDQ" "$PRJID" merge "$FUT")
+  ck 404 "$(code -X POST -H "Authorization: Bearer $TOK404" -H "$J" -d '{"kind":"log","payload":{"msg":"x"}}' $B/internal/runs/$GHOST404/events)" "nonexistent run: event -> 404"
+  ck 404 "$(code -X POST -H "Authorization: Bearer $TOK404" -H "$J" -d '{"output":{"summary":"x"}}' $B/internal/runs/$GHOST404/artifact)" "nonexistent run: artifact -> 404"
+  ck 200 "$(code -X POST -H "Authorization: Bearer $TOK" -H "$J" -d '{"kind":"log","payload":{"msg":"pod log line"}}' $B/internal/runs/$GHOST/events)" "valid token: event"
+  ck 1 "$(sqlq "SELECT count(*) FROM run_event WHERE run_id='$GHOST' AND kind='log' AND payload->>'msg'='pod log line'")" "event landed in the timeline"
+  ck 422 "$(code -X POST -H "Authorization: Bearer $TOK" -H "$J" -d '{"kind":"bogus","payload":{}}' $B/internal/runs/$GHOST/events)" "invalid kind -> 422"
+  ck 422 "$(code -X POST -H "Authorization: Bearer $TOK" -H "$J" -d '{"kind":"log","payload":null}' $B/internal/runs/$GHOST/events)" "null payload -> 422"
+  ck 200 "$(code -X POST -H "Authorization: Bearer $TOK" -H "$J" -d '{"output":{"summary":"pod finished"}}' $B/internal/runs/$GHOST/artifact)" "valid token: artifact"
+  ck "pod finished" "$(sqlq "SELECT output->>'summary' FROM run WHERE id='$GHOST'")" "artifact stored on the run"
+  ck 422 "$(code -X POST -H "Authorization: Bearer $TOK" -H "$J" -d '{}' $B/internal/runs/$GHOST/artifact)" "empty artifact -> 422"
+  sql "UPDATE run SET status='succeeded' WHERE id='$GHOST'"
+  ck 409 "$(code -X POST -H "Authorization: Bearer $TOK" -H "$J" -d '{"output":{"summary":"late"}}' $B/internal/runs/$GHOST/artifact)" "artifact on a resolved run -> 409"
+  sql "DELETE FROM run_event WHERE run_id='$GHOST'; DELETE FROM run WHERE id='$GHOST'"
+fi
 
 echo "----"
 echo "PASS=$pass FAIL=$fail"

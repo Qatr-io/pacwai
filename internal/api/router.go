@@ -17,6 +17,14 @@ func (h *Handler) Routes() http.Handler {
 		r.Post("/auth/register", h.Register)
 		r.Post("/auth/login", h.Login)
 
+		// Internal runner endpoints (S5-b'): authenticated exclusively by the
+		// run-scoped GSA token — the sandbox holds no session and no PAT.
+		r.Route("/internal", func(r chi.Router) {
+			r.Use(h.requireGSA)
+			r.Post("/runs/{run_id}/events", h.ReportRunEvent)
+			r.Post("/runs/{run_id}/artifact", h.ReportRunArtifact)
+		})
+
 		r.Group(func(r chi.Router) {
 			r.Use(h.auth.Middleware, h.loadActor)
 

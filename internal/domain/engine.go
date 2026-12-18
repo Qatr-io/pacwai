@@ -391,6 +391,10 @@ func (s *Service) executeStage(ctx context.Context, sd *models.Seed, rule models
 		SeedBodyMD:    sd.BodyMD,
 		Specification: sd.Specification,
 		Note:          note,
+		// The same duration the INSERT stamps (now() + run timeout),
+		// computed once for the runner; DB now() vs app-clock drift is
+		// covered by the S5-c token TTL margin.
+		Deadline: time.Now().Add(s.runTimeoutOr()),
 	}
 	if serr := s.runner.Start(ctx, req); serr != nil {
 		return s.applyRunResult(ctx, sd, rule, stage, runID, nil, serr)

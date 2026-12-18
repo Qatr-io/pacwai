@@ -32,12 +32,15 @@ type Handler struct {
 	dom      *domain.Service
 	auth     *auth.Authenticator
 	sessions *auth.Sessions
-	cfg      *config.Config
+	// gsa mints and verifies run-scoped agent tokens for the internal
+	// report endpoints (S5-b').
+	gsa *auth.GSAMinter
+	cfg *config.Config
 }
 
 // New builds the handler set.
 func New(pool *pgxpool.Pool, svc *org.Service, dom *domain.Service, a *auth.Authenticator, sessions *auth.Sessions, cfg *config.Config) *Handler {
-	return &Handler{pool: pool, svc: svc, dom: dom, auth: a, sessions: sessions, cfg: cfg}
+	return &Handler{pool: pool, svc: svc, dom: dom, auth: a, sessions: sessions, gsa: auth.NewGSAMinter(cfg.SecretKey), cfg: cfg}
 }
 
 // actorUser returns the authenticated user injected by loadActor.
