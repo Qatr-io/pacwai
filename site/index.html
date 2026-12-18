@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>pacwai — the multi-tenant control plane for AI coding agents</title>
+  <meta name="description" content="pacwai is the open-source, self-hosted control plane that drives AI coding agents through the 5-stage SDLC — ideate, plan, execute, review, merge — with policy gates and human approvals. Agents get zero Git credentials; delivery lands as a pull request.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d9488'/%3E%3Ccircle cx='9' cy='16' r='2.6' fill='white'/%3E%3Ccircle cx='16' cy='16' r='2.6' fill='white' opacity='0.85'/%3E%3Ccircle cx='23' cy='16' r='2.6' fill='white' opacity='0.65'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    /* set theme before first paint */
+    try {
+      var t = localStorage.getItem("pacwai-theme");
+      if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
+    } catch (e) {}
+  </script>
+</head>
+<body>
+
+<nav class="nav">
+  <div class="container nav-inner">
+    <a class="brand" href="index.html">
+      <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true">
+        <rect width="32" height="32" rx="7" fill="#0d9488"/>
+        <circle cx="9" cy="16" r="2.6" fill="#fff"/>
+        <circle cx="16" cy="16" r="2.6" fill="#fff" opacity="0.85"/>
+        <circle cx="23" cy="16" r="2.6" fill="#fff" opacity="0.65"/>
+      </svg>
+      pacwai
+    </a>
+    <button class="menu-btn" aria-label="menu">☰</button>
+    <div class="nav-links">
+      <a href="#pipeline">Pipeline</a>
+      <a href="#tenancy">Tenancy</a>
+      <a href="#security">Security</a>
+      <a href="#roadmap">Roadmap</a>
+      <a href="#install">Install</a>
+      <a href="docs.html">Docs</a>
+      <a href="https://github.com/Qatr-io/pacwai">GitHub</a>
+      <button class="theme-toggle" aria-label="toggle theme">◐</button>
+    </div>
+  </div>
+</nav>
+
+<header class="hero">
+  <div class="container">
+    <div class="eyebrow">Open source · Self-hosted · Multi-tenant</div>
+    <h1>Agents drive the SDLC.<br>Humans hold the gates.</h1>
+    <p class="lead">
+      pacwai is the open-source control plane for AI coding agents. You organize work into
+      <strong>workspaces, teams and projects</strong>; each work unit — a <strong>seed</strong> — is driven
+      through five gated stages, <span class="mono">ideate → plan → execute → review → merge</span>,
+      and delivered as a pull request. Agents never hold your Git keys.
+    </p>
+    <div class="terminal">
+      <button class="copy-btn">copy</button>
+      <span class="line"><span class="prompt">$</span> git clone https://github.com/Qatr-io/pacwai.git</span>
+      <span class="line"><span class="prompt">$</span> cd pacwai/deploy/compose &amp;&amp; cp .env.example .env  # set PACWAI_SECRET_KEY</span>
+      <span class="line"><span class="prompt">$</span> docker compose up -d  # console on http://localhost:8080</span>
+    </div>
+    <div class="badges">
+      <span class="badge"><strong>AGPL-3.0</strong></span>
+      <span class="badge"><strong>1 binary</strong> + Postgres</span>
+      <span class="badge">Docker Compose &amp; Helm</span>
+      <span class="badge">Gitea / GitHub delivery</span>
+      <span class="badge">Your own AI gateway</span>
+      <span class="badge">No call-home</span>
+      <span class="badge">Prometheus · logs · OTel traces</span>
+    </div>
+  </div>
+</header>
+
+<section class="block" id="pipeline">
+  <div class="container">
+    <div class="eyebrow">The pipeline</div>
+    <h2>One sentence in. A reviewed pull request out.</h2>
+    <p class="intro">
+      A <strong>seed</strong> is the unit of work: title, body, specification, acceptance criteria.
+      It walks five stages, each run by an agent you configured, and each stage gated by a policy
+      that decides who must approve, how many approvers, and with which role.
+    </p>
+    <div class="stages">
+      <div class="stage">
+        <span class="num">01 / STAGE</span>
+        <h3>Ideate</h3>
+        <p>Turns the seed into a specification with scope, edge cases and testable acceptance criteria.</p>
+        <span class="gate">gate: spec approved → locked</span>
+      </div>
+      <div class="stage">
+        <span class="num">02 / STAGE</span>
+        <h3>Plan</h3>
+        <p>Breaks the locked specification into ordered, reviewable tasks on the seed.</p>
+        <span class="gate">gate: configurable</span>
+      </div>
+      <div class="stage">
+        <span class="num">03 / STAGE</span>
+        <h3>Execute</h3>
+        <p>Writes the code and runs the tests in a sandboxed pod. The agent holds zero Git credentials.</p>
+        <span class="gate">gate: configurable</span>
+      </div>
+      <div class="stage">
+        <span class="num">04 / STAGE</span>
+        <h3>Review</h3>
+        <p>Audits the diff against the locked spec. Human approval with min approvers, min role, anti self-approval.</p>
+        <span class="gate">gate: approval required</span>
+      </div>
+      <div class="stage">
+        <span class="num">05 / STAGE</span>
+        <h3>Merge</h3>
+        <p>Confirms every gate passed, pushes the branch and opens the pull request via the provider API.</p>
+        <span class="gate">gate: final sign-off</span>
+      </div>
+    </div>
+    <p class="intro" style="margin-top:28px">
+      <strong>Policies</strong> are named stage-gate bundles — which agent runs each stage, who approves,
+      how many, with which role, attempt limits and timeouts. They resolve per project, with
+      instance-level defaults and project-level overrides.
+    </p>
+  </div>
+</section>
+
+<section class="block" id="tenancy">
+  <div class="container">
+    <div class="eyebrow">Multi-tenant, day one</div>
+    <h2>One instance. Every team, isolated.</h2>
+    <p class="intro">
+      The hierarchy is the isolation model. Roles are enforced per level, cross-workspace access
+      is a 404 — the resource simply does not exist to outsiders.
+    </p>
+    <div class="grid-2">
+      <div class="tenant-tree">
+<span class="hl">instance</span>            <span class="muted">— admins manage users, workspaces</span>
+ └─ <span class="hl">workspace</span>        <span class="muted">— the tenancy boundary (agents, skills,
+    policies, settings live here)</span>
+     └─ <span class="hl">team</span>           <span class="muted">— grouping, shared memberships</span>
+         └─ <span class="hl">project</span>      <span class="muted">— the delivery unit (members,
+            repo reference, policy overrides, seeds)</span>
+      </div>
+      <div style="display:flex; flex-direction:column; gap:16px">
+        <div class="card">
+          <span class="tag">RBAC</span>
+          <h3>Roles per level</h3>
+          <p>Instance: admin / member. Workspace: admin / member. Project: maintainer / developer / viewer. Team membership composes with workspace roles. The creator of a project is auto-maintainer.</p>
+        </div>
+        <div class="card">
+          <span class="tag">PERSONAL DOMAIN</span>
+          <h3>Personal agents &amp; skills follow you</h3>
+          <p>Your own agents and skill playbooks are user-scoped, never workspace-scoped — private to you, available in every workspace you belong to.</p>
+        </div>
+        <div class="card">
+          <span class="tag">ROUTINES</span>
+          <h3>Autonomous work, on a schedule</h3>
+          <p>Cron or on-demand agent runs — audits, reports, dependency sweeps — that plant their own seeds through the same policy gates.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="block" id="security">
+  <div class="container">
+    <div class="eyebrow">Trust model</div>
+    <h2>The agent is assumed compromised.</h2>
+    <p class="intro">
+      pacwai doesn't try to make agents trustworthy. It gives them nothing worth stealing, and
+      nothing they can push with. Every stage run (M2) splits into three short-lived phases:
+    </p>
+    <div class="grid-3">
+      <div class="card">
+        <span class="tag">PHASE 1 · trusted</span>
+        <h3>prepare</h3>
+        <p>Clones the repo into a fresh sandbox, strips every Git credential, injects the stage context.</p>
+      </div>
+      <div class="card">
+        <span class="tag">PHASE 2 · untrusted</span>
+        <h3>agent</h3>
+        <p>The agent runs sandboxed: no keys, no repo token — only an ephemeral, seed-scoped token to report artifacts and read its project's memory.</p>
+      </div>
+      <div class="card">
+        <span class="tag">PHASE 3 · trusted</span>
+        <h3>finalize</h3>
+        <p>Validates the stage output, secret-scans, then pushes and opens the PR through the provider API — never through the agent.</p>
+      </div>
+    </div>
+    <div class="grid-3" style="margin-top:16px">
+      <div class="card">
+        <span class="tag">GATES</span>
+        <h3>Policies are enforced server-side</h3>
+        <p>Stage gates, approver counts and roles are checked by the control plane, not requested of the model. A prompt-injected agent cannot approve itself.</p>
+      </div>
+      <div class="card">
+        <span class="tag">MEMORY</span>
+        <h3>Project memory, never shared</h3>
+        <p>Each project gets its own memory namespace (persistent, per-project). Seeds work inside theirs. Isolation by credential, not by convention.</p>
+      </div>
+      <div class="card">
+        <span class="tag">SECRETS</span>
+        <h3>Keys stay in the control plane</h3>
+        <p>AI provider keys and repo tokens are encrypted at rest (AES-256-GCM), never logged, returned once at creation. The agent pod never sees them.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="block" id="stack">
+  <div class="container">
+    <div class="eyebrow">Stack</div>
+    <h2>Boring on purpose.</h2>
+    <p class="intro">One Go binary, one Postgres, an embedded console. Deploy it anywhere Postgres runs.</p>
+    <table>
+      <tr><th>Layer</th><th>Tech</th></tr>
+      <tr><td>Control plane</td><td class="mono">Go 1.27, chi v5 — single binary, embedded console</td></tr>
+      <tr><td>Console</td><td class="mono">React 19, Vite, Tailwind 4 — embedded via go:embed</td></tr>
+      <tr><td>Database</td><td class="mono">PostgreSQL 16, versioned SQL migrations at boot</td></tr>
+      <tr><td>Runners</td><td class="mono">Kubernetes — one sandboxed pod per stage run (M2)</td></tr>
+      <tr><td>Delivery</td><td class="mono">Gitea (M2) / GitHub (M3) — via API, never hosted here</td></tr>
+      <tr><td>Models</td><td class="mono">Your existing AI gateway — pacwai stores the config, not the traffic</td></tr>
+    </table>
+  </div>
+</section>
+
+<section class="block" id="roadmap">
+  <div class="container">
+    <div class="eyebrow">Roadmap</div>
+    <h2>Shipped, shipping, planned.</h2>
+    <p class="intro">An honest view of where the code is today.</p>
+    <table class="roadmap">
+      <tr><th>Milestone</th><th>Scope</th><th>Status</th></tr>
+      <tr>
+        <td class="mono">M0</td>
+        <td>Skeleton, auth (sessions + PATs), workspaces / teams / RBAC, console shell</td>
+        <td class="status done">done</td>
+      </tr>
+      <tr>
+        <td class="mono">M1</td>
+        <td>Projects, agents &amp; skills, policies (stage gates), seeds &amp; tasks, routines, project settings</td>
+        <td class="status done">done</td>
+      </tr>
+      <tr>
+        <td class="mono">M2</td>
+        <td>K8s runner (3-phase pods), 5-stage orchestrator, human approvals, Gitea delivery, project/seed memory, interactive agent sessions, Web IDE (VS Code) + terminal per session, observability (Prometheus, logs, OTel traces)</td>
+        <td class="status next">next</td>
+      </tr>
+      <tr>
+        <td class="mono">M3</td>
+        <td>SSO (OIDC group → team bindings), GitHub delivery, hash-chained audit trail</td>
+        <td class="status plan">planned</td>
+      </tr>
+    </table>
+  </div>
+</section>
+
+<section class="block" id="install">
+  <div class="container">
+    <div class="eyebrow">Install</div>
+    <h2>Two minutes. Two lines.</h2>
+    <p class="intro">
+      First registered account becomes the instance admin. Open registration closes afterwards
+      unless you keep it open.
+    </p>
+    <h3>Docker Compose</h3>
+    <div class="terminal">
+      <button class="copy-btn">copy</button>
+      <span class="line"><span class="prompt">$</span> git clone https://github.com/Qatr-io/pacwai.git</span>
+      <span class="line"><span class="prompt">$</span> cd pacwai/deploy/compose &amp;&amp; cp .env.example .env</span>
+      <span class="line"><span class="prompt">$</span> docker compose up -d  # http://localhost:8080</span>
+    </div>
+    <h3 style="margin-top:28px">Kubernetes (Helm)</h3>
+    <div class="terminal">
+      <button class="copy-btn">copy</button>
+      <span class="line"><span class="prompt">$</span> helm install pacwai ./deploy/helm/pacwai -n pacwai --create-namespace</span>
+      <span class="line"><span class="prompt">$</span> kubectl -n pacwai port-forward svc/pacwai 8080:8080</span>
+    </div>
+    <p class="intro" style="margin-top:20px">
+      Bundled PostgreSQL by default; point <span class="mono">postgres.external.url</span> at your own
+      database for production. See the <a href="docs.html#deployment">deployment docs</a>.
+    </p>
+  </div>
+</section>
+
+<section class="block" id="faq">
+  <div class="container">
+    <div class="eyebrow">FAQ</div>
+    <h2>Questions security teams ask.</h2>
+    <div class="faq" style="margin-top:28px">
+      <details>
+        <summary>Where do the model API keys live?</summary>
+        <p>In the control plane, encrypted at rest (AES-256-GCM, keyed by <span class="mono">PACWAI_SECRET_KEY</span>).
+        pacwai is not an AI gateway: it stores your gateway configuration and the runner calls your gateway
+        with it. The sandboxed agent pod never receives the key.</p>
+      </details>
+      <details>
+        <summary>Can an agent push code or steal a Git token?</summary>
+        <p>No. The agent phase runs with zero Git credentials — there is no token to read. Branch push and PR
+        creation happen in the trusted finalize phase through the provider API (Gitea/GitHub), after the
+        stage's policy gate passes.</p>
+      </details>
+      <details>
+        <summary>Who can approve a stage, and can the agent approve itself?</summary>
+        <p>Each stage's policy defines <span class="mono">min_approvers</span> (distinct humans),
+        <span class="mono">min_approver_role</span> and an anti self-approval rule. Approval is a human API call
+        with a decision note — enforced server-side, not by the model.</p>
+      </details>
+      <details>
+        <summary>What is a seed?</summary>
+        <p>The SDLC work unit: a title, body, specification and acceptance criteria with a state machine
+        (<span class="mono">staged → queued → running → awaiting_approval → … → merged/closed</span>).
+        Routines plant seeds on a schedule; you plant them by hand from the console.</p>
+      </details>
+      <details>
+        <summary>What happens to data if pacwai goes down?</summary>
+        <p>State lives in Postgres (versioned migrations run at boot); the binary is stateless. Back up the
+        database. Sessions are stateless JWTs signed by <span class="mono">PACWAI_SECRET_KEY</span> — keep that key.</p>
+      </details>
+      <details>
+        <summary>Does pacwai phone home, or report telemetry to anyone?</summary>
+        <p>No — no vendor analytics, no call-home, no beacons. Observability goes to <em>your</em> stack only:
+        a Prometheus <span class="mono">/metrics</span> endpoint, structured logs (<span class="mono">text</span> or
+        <span class="mono">json</span>, optional syslog sink) and opt-in OpenTelemetry traces over OTLP
+        (<span class="mono">PACWAI_OTEL=1</span>). Off by default; nothing leaves your network unless you point it somewhere.</p>
+      </details>
+      <details>
+        <summary>Is it really open source?</summary>
+        <p>Yes — AGPL-3.0. The console's design system is derived from GitSeed (Apache-2.0); the original
+        notices are preserved in <span class="mono">NOTICE</span>.</p>
+      </details>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="container">
+    <p>© <span id="year">2026</span> pacwai contributors · AGPL-3.0 · No trackers, no cookies on this site —
+    and the app reports to no one: metrics, logs and traces go to your own stack (Prometheus, syslog/JSON, OpenTelemetry).
+    Console design system derived from GitSeed (Apache-2.0) — see <a href="https://github.com/Qatr-io/pacwai/blob/main/NOTICE">NOTICE</a>.</p>
+    <div class="links">
+      <a href="https://github.com/Qatr-io/pacwai">GitHub</a>
+      <a href="docs.html">Docs</a>
+      <a href="https://github.com/Qatr-io/pacwai/security/advisories/new">Report a vulnerability</a>
+    </div>
+  </div>
+</footer>
+
+<script src="assets/site.js"></script>
+</body>
+</html>

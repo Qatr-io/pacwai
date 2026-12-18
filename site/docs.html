@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Docs — pacwai</title>
+  <meta name="description" content="pacwai documentation: concepts, quickstart, configuration, API surface, deployment, security model, roadmap and license.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d9488'/%3E%3Ccircle cx='9' cy='16' r='2.6' fill='white'/%3E%3Ccircle cx='16' cy='16' r='2.6' fill='white' opacity='0.85'/%3E%3Ccircle cx='23' cy='16' r='2.6' fill='white' opacity='0.65'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    try {
+      var t = localStorage.getItem("pacwai-theme");
+      if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
+    } catch (e) {}
+  </script>
+</head>
+<body>
+
+<nav class="nav">
+  <div class="container nav-inner">
+    <a class="brand" href="index.html">
+      <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true">
+        <rect width="32" height="32" rx="7" fill="#0d9488"/>
+        <circle cx="9" cy="16" r="2.6" fill="#fff"/>
+        <circle cx="16" cy="16" r="2.6" fill="#fff" opacity="0.85"/>
+        <circle cx="23" cy="16" r="2.6" fill="#fff" opacity="0.65"/>
+      </svg>
+      pacwai
+    </a>
+    <button class="menu-btn" aria-label="menu">☰</button>
+    <div class="nav-links">
+      <a href="index.html#pipeline">Pipeline</a>
+      <a href="index.html#tenancy">Tenancy</a>
+      <a href="index.html#security">Security</a>
+      <a href="index.html#roadmap">Roadmap</a>
+      <a href="index.html#install">Install</a>
+      <a href="docs.html" class="active">Docs</a>
+      <a href="https://github.com/Qatr-io/pacwai">GitHub</a>
+      <button class="theme-toggle" aria-label="toggle theme">◐</button>
+    </div>
+  </div>
+</nav>
+
+<div class="container docs-layout">
+  <aside class="docs-nav">
+    <span class="label">Documentation</span>
+    <a href="#overview">Overview</a>
+    <a href="#concepts">Concepts</a>
+    <a href="#quickstart">Quickstart</a>
+    <a href="#configuration">Configuration</a>
+    <a href="#observability">Observability</a>
+    <a href="#api">API</a>
+    <a href="#deployment">Deployment</a>
+    <a href="#security">Security model</a>
+    <a href="#roadmap">Roadmap</a>
+    <a href="#license">License</a>
+  </aside>
+
+  <main class="docs-content">
+
+    <section id="overview">
+      <h2>Overview</h2>
+      <p>
+        pacwai (<strong>Platform Agent Control Workspace AI</strong>) is a self-hosted, multi-tenant
+        control plane that orchestrates AI coding agents through the code lifecycle. You describe work as
+        <em>seeds</em>; pacwai drives each seed through a five-stage SDLC —
+        <span class="mono">ideate → plan → execute → review → merge</span> — with policy gates and human
+        approvals, and delivers the result as a pull request.
+      </p>
+      <h3>Design principles</h3>
+      <ul>
+        <li><strong>One binary, one Postgres.</strong> The REST API and the React console ship in a single
+        Go binary (<span class="mono">go:embed</span>); migrations run at boot. Deployable via Docker
+        Compose or Helm.</li>
+        <li><strong>App-level scoping.</strong> Cross-workspace isolation is enforced in the service layer
+        and covered by an end-to-end isolation matrix (no database row-level security).</li>
+        <li><strong>The personal domain follows the user.</strong> Personal agents, skills and API tokens
+        are user-scoped, never workspace-scoped, and stay private to their owner.</li>
+        <li><strong>Agents never hold credentials.</strong> Model calls go through your existing AI
+        gateway; Git delivery happens outside the sandbox (M2).</li>
+      </ul>
+    </section>
+
+    <section id="concepts">
+      <h2>Concepts</h2>
+      <table>
+        <tr><th>Concept</th><th>What it is</th></tr>
+        <tr><td class="mono">instance</td><td>The whole pacwai deployment. Instance admins manage users and workspaces.</td></tr>
+        <tr><td class="mono">user</td><td>A human account (email + argon2id password). Role: <span class="mono">admin</span> or <span class="mono">member</span>; status: <span class="mono">active</span> / <span class="mono">suspended</span>.</td></tr>
+        <tr><td class="mono">workspace</td><td>The tenancy boundary: teams, projects, agents, skills, policy definitions and settings live here.</td></tr>
+        <tr><td class="mono">team</td><td>A grouping inside a workspace; team membership composes with workspace roles.</td></tr>
+        <tr><td class="mono">project</td><td>The delivery unit: members (maintainer / developer / viewer), a repo reference (<span class="mono">repo_url</span> + provider), policy overrides and seeds. Visibility <span class="mono">private</span> or <span class="mono">workspace</span>.</td></tr>
+        <tr><td class="mono">agent</td><td>An SDLC worker: model, prompt and tools. Workspace agents (admin-managed) or personal agents (owner-only, follow you across workspaces).</td></tr>
+        <tr><td class="mono">skill</td><td>A reusable Markdown playbook an agent can load, attached to agents. Workspace or personal, same scoping rules.</td></tr>
+        <tr><td class="mono">policy definition</td><td>A named bundle of stage-gate rules: per SDLC stage, which agent runs it, approval requirements (min approvers, min role), attempt limits, timeouts. One default per scope (instance or workspace); projects override per stage.</td></tr>
+        <tr><td class="mono">seed</td><td>The SDLC work unit: title, body, specification, acceptance criteria, a task list, a resolved policy definition and a state machine.</td></tr>
+        <tr><td class="mono">task</td><td>A checklist item on a seed (<span class="mono">todo / doing / done</span>), optionally owned by an agent.</td></tr>
+        <tr><td class="mono">routine</td><td>A scheduled (cron) or on-demand agent run; each run plants a seed. M1 stores them, the scheduler executes from M2.</td></tr>
+        <tr><td class="mono">PAT</td><td>A personal access token (<span class="mono">pac_…</span>): shown once, stored as a SHA-256 hash, optional expiry.</td></tr>
+      </table>
+      <h3>Seed states (M1)</h3>
+      <p>
+        <span class="mono">staged → queued → stopped → closed</span>, with
+        <span class="mono">running / awaiting_approval / blocked / failed / merged</span> reserved for the
+        M2 orchestrator. Transitions that don't fit the state machine are rejected with 409.
+      </p>
+    </section>
+
+    <section id="quickstart">
+      <h2>Quickstart</h2>
+      <pre class="code">cd deploy/compose &amp;&amp; cp .env.example .env
+# edit .env: PACWAI_SECRET_KEY=$(openssl rand -hex 32)
+docker compose up -d
+# console: http://localhost:8080</pre>
+      <p>
+        <strong>Bootstrap:</strong> the first registered account becomes the <em>instance admin</em>, even
+        when open registration is disabled. Self-registration afterwards requires
+        <span class="mono">PACWAI_OPEN_REGISTER=true</span>; otherwise create users from
+        <em>Instance → Users</em>.
+      </p>
+      <p>Day one in the console:</p>
+      <ul>
+        <li>Create a <strong>workspace</strong> (instance admin), add members and teams.</li>
+        <li>Define an <strong>agent</strong> (model + prompt) and attach <strong>skills</strong>.</li>
+        <li>Create a <strong>policy definition</strong>: pick an agent per stage, set approval gates.</li>
+        <li>Create a <strong>project</strong> (visibility, repo reference), add members.</li>
+        <li>Plant a <strong>seed</strong> on the project — it resolves its policy automatically
+        (explicit → workspace default pointer → workspace default).</li>
+      </ul>
+      <p>The same flow is scriptable through the REST API:</p>
+      <pre class="code"># register (first account = instance admin)
+curl -s localhost:8080/api/v1/auth/register -d '{
+  "email": "ada@example.com",
+  "password": "long-enough-password",
+  "display_name": "Ada"
+}'
+
+# create a workspace (session cookie from the browser, or your PAT)
+curl -s localhost:8080/api/v1/instance/workspaces -d '{"slug": "acme", "name": "Acme"}'</pre>
+    </section>
+
+    <section id="configuration">
+      <h2>Configuration</h2>
+      <p>All configuration is environment variables; there is no config file.</p>
+      <table>
+        <tr><th>Variable</th><th>Required</th><th>Default</th><th>Description</th></tr>
+        <tr><td class="mono">PACWAI_DB_URL</td><td>yes</td><td>—</td><td>Postgres DSN, e.g. <span class="mono">postgres://user:pass@host:5432/pacwai?sslmode=disable</span>.</td></tr>
+        <tr><td class="mono">PACWAI_SECRET_KEY</td><td>yes</td><td>—</td><td>32+ chars. Signs session JWTs (HS256) and, from M2, encrypts stored secrets (AES-256-GCM). Losing or rotating it invalidates all sessions. Generate with <span class="mono">openssl rand -hex 32</span>.</td></tr>
+        <tr><td class="mono">PACWAI_HTTP_ADDR</td><td>no</td><td class="mono">:8080</td><td>Listen address.</td></tr>
+        <tr><td class="mono">PACWAI_OPEN_REGISTER</td><td>no</td><td class="mono">false</td><td>Keep self-registration open after the first account. The first account can always register (bootstrap).</td></tr>
+        <tr><td class="mono">PACWAI_COOKIE_SECURE</td><td>no</td><td class="mono">false</td><td>Mark the session cookie <span class="mono">Secure</span> — enable when serving over HTTPS.</td></tr>
+        <tr><td class="mono">PACWAI_SESSION_TTL</td><td>no</td><td>30 days</td><td>Session JWT lifetime, Go duration (e.g. <span class="mono">720h</span>).</td></tr>
+        <tr><td class="mono">PACWAI_LOG_FORMAT</td><td>no</td><td class="mono">text</td><td>Log output format: <span class="mono">text</span> (plain, syslog-friendly) or <span class="mono">json</span> (M2+).</td></tr>
+        <tr><td class="mono">PACWAI_LOG_LEVEL</td><td>no</td><td class="mono">info</td><td><span class="mono">debug | info | warn | error</span> (M2+).</td></tr>
+        <tr><td class="mono">PACWAI_LOG_SYSLOG</td><td>no</td><td class="mono">false</td><td>Send logs to syslog (RFC 5424) instead of stderr (M2+).</td></tr>
+        <tr><td class="mono">PACWAI_OTEL</td><td>no</td><td class="mono">false</td><td>Enable OpenTelemetry traces via OTLP, using the standard <span class="mono">OTEL_EXPORTER_OTLP_ENDPOINT</span> / <span class="mono">OTEL_SERVICE_NAME</span> vars (M2+).</td></tr>
+      </table>
+    </section>
+
+    <section id="observability">
+      <h2>Observability</h2>
+      <p>
+        pacwai reports to <strong>no one</strong> — no vendor analytics, no call-home, no beacons. All
+        observability goes to your own stack, and it is self-hosted by design:
+      </p>
+      <ul>
+        <li><strong>Metrics:</strong> a Prometheus <span class="mono">GET /metrics</span> endpoint —
+        per-route RED metrics (latency histogram, in-flight, status codes), domain counters (seeds by
+        status, runs, approvals, routines) and Go runtime metrics. The Helm chart ships K8s scrape
+        annotations.</li>
+        <li><strong>Logs:</strong> structured via <span class="mono">log/slog</span>;
+        <span class="mono">PACWAI_LOG_FORMAT=text|json</span>,
+        <span class="mono">PACWAI_LOG_LEVEL</span>, and an optional syslog sink
+        (<span class="mono">PACWAI_LOG_SYSLOG=1</span>, RFC 5424) instead of stderr.</li>
+        <li><strong>Traces:</strong> opt-in OpenTelemetry — <span class="mono">PACWAI_OTEL=1</span> plus
+        the standard <span class="mono">OTEL_EXPORTER_OTLP_ENDPOINT</span> / <span class="mono">OTEL_SERVICE_NAME</span>
+        variables; HTTP requests, SQL statements and runner phases are instrumented. Disabled by default:
+        with it off, pacwai makes no outbound reporting traffic at all.</li>
+      </ul>
+      <p class="muted">M2 scope (m2-plan S12); the current binary logs structured text to stderr and serves no metrics yet.</p>
+    </section>
+
+    <section id="api">
+      <h2>API</h2>
+      <p>REST under <span class="mono">/api/v1</span>. JSON in, JSON out.</p>
+      <h3>Authentication</h3>
+      <ul>
+        <li><strong>Sessions:</strong> <span class="mono">POST /auth/login</span> sets a stateless JWT
+        cookie (HS256, signed by <span class="mono">PACWAI_SECRET_KEY</span>).</li>
+        <li><strong>PATs:</strong> <span class="mono">Authorization: Bearer pac_…</span>. Tokens are
+        returned once at creation and stored as a SHA-256 hash.</li>
+      </ul>
+      <h3>Error semantics</h3>
+      <table>
+        <tr><th>Code</th><th>Meaning</th></tr>
+        <tr><td class="mono">404</td><td>Out of scope, or the resource does not exist for you. pacwai deliberately does not leak existence: a private project or another user's personal agent is a 404, not a 403.</td></tr>
+        <tr><td class="mono">409</td><td>Conflict or invalid state: wrong seed transition, last admin, referenced-by resources, duplicate slug.</td></tr>
+        <tr><td class="mono">422</td><td>Domain constraint: validation failure, locked object, missing required context.</td></tr>
+        <tr><td class="mono">403</td><td>Visible but not allowed for this actor.</td></tr>
+        <tr><td class="mono">413</td><td>Oversized request body.</td></tr>
+      </table>
+      <h3>Surface (M0–M1)</h3>
+      <pre class="mono" style="background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:16px 20px;overflow-x:auto;font-size:0.82rem;line-height:1.8">
+GET    /api/v1/healthz                      # liveness/readiness (DB ping)
+POST   /api/v1/auth/register | login | logout
+GET    /api/v1/me                           # + /me/agents, /me/skills (personal)
+GET    /api/v1/pats · POST · DELETE
+GET    /api/v1/workspaces                   # my workspaces
+# instance admin
+GET/POST  /api/v1/instance/workspaces
+GET/POST  /api/v1/instance/users · PATCH   /api/v1/instance/users/{id}
+GET/POST  /api/v1/instance/policy-definitions
+# workspace-scoped: /api/v1/workspaces/{ref}/…
+GET/PATCH  {ref}                            # workspace
+{ref}/projects · {ref}/routines · {ref}/agents · {ref}/skills
+{ref}/members · {ref}/teams · {ref}/sso-bindings (M3)
+{ref}/policy-definitions
+# project-scoped: /api/v1/projects/{id}/…
+members · policy-definitions/{pld}/stages · seeds · seeds/{seed}/tasks
+# global (role-checked): /api/v1/agents/{id}, /api/v1/skills/{id},
+#                        /api/v1/policy-definitions/{id}, /api/v1/teams/{id}</pre>
+    </section>
+
+    <section id="deployment">
+      <h2>Deployment</h2>
+      <h3>Docker image</h3>
+      <p>
+        Multi-stage build (<span class="mono">node → go → distroless/static</span>): the React console is
+        compiled and embedded into the Go binary. The container runs as the unprivileged
+        <span class="mono">nonroot</span> user (UID 65532) and exposes 8080.
+      </p>
+      <h3>Docker Compose</h3>
+      <p>
+        <span class="mono">deploy/compose</span> runs pacwai + PostgreSQL 16 with a healthcheck-gated
+        startup. <span class="mono">PACWAI_SECRET_KEY</span> is mandatory — the compose file refuses to
+        start without it.
+      </p>
+      <h3>Helm</h3>
+      <p>
+        <span class="mono">deploy/helm/pacwai</span> deploys the control plane for Kubernetes:
+      </p>
+      <ul>
+        <li>Deployment with <span class="mono">/api/v1/healthz</span> liveness &amp; readiness probes,
+        ClusterIP Service, optional Ingress.</li>
+        <li>Secrets (<span class="mono">PACWAI_SECRET_KEY</span>, DB credentials) generated at install and
+        <strong>preserved across upgrades</strong>; set values to pin them, or
+        <span class="mono">secret.create=false</span> + <span class="mono">secret.existingSecret</span>.</li>
+        <li>Bundled PostgreSQL (Deployment + PVC, <span class="mono">pg_isready</span> probes) by default,
+        or an external database via <span class="mono">postgres.enabled=false</span> +
+        <span class="mono">postgres.external.url</span>.</li>
+      </ul>
+      <pre class="code">helm install pacwai ./deploy/helm/pacwai -n pacwai --create-namespace
+# or with your own database:
+helm install pacwai ./deploy/helm/pacwai -n pacwai --create-namespace \
+  --set postgres.enabled=false \
+  --set postgres.external.url='postgres://user:pass@db:5432/pacwai?sslmode=require'</pre>
+      <p>
+        The M2 runner will extend the chart with a ServiceAccount + RBAC for per-workspace pod namespaces,
+        and the memory service with a StatefulSet + PVC.
+      </p>
+    </section>
+
+    <section id="security">
+      <h2>Security model</h2>
+      <h3>RBAC &amp; scoping</h3>
+      <ul>
+        <li>Roles per level: instance <span class="mono">admin/member</span>; workspace
+        <span class="mono">admin/member</span>; project <span class="mono">maintainer/developer/viewer</span>.
+        The project creator is auto-maintainer.</li>
+        <li>Workspace-scope is enforced in the service layer: an actor's effective role in the workspace
+        gates everything below it. Suspended or archived workspaces are invisible to regular members (404);
+        instance admins keep access to restore them.</li>
+        <li>Personal resources (agents, skills, PATs) are owner-only — 404 for everyone else, including
+        instance admins.</li>
+      </ul>
+      <h3>Credentials</h3>
+      <ul>
+        <li>Passwords: argon2id.</li>
+        <li>Sessions: stateless JWT (HS256) signed by <span class="mono">PACWAI_SECRET_KEY</span> — no
+        server-side session store; the key is the trust anchor.</li>
+        <li>PATs: 256-bit random, shown once, stored as SHA-256 hash, optional expiry.</li>
+        <li>From M2: AI provider keys and repo tokens encrypted at rest with AES-256-GCM, never logged,
+        never returned after creation.</li>
+      </ul>
+      <h3>Agent sandboxing (M2)</h3>
+      <ul>
+        <li>One Kubernetes pod per stage run, three phases: <em>prepare</em> (trusted: clone + credential
+        strip), <em>agent</em> (untrusted: zero credentials, ephemeral seed-scoped token), <em>finalize</em>
+        (trusted: validation, secret scan, push + PR via provider API).</li>
+        <li>Per-workspace pod namespaces with restrictive egress NetworkPolicies.</li>
+        <li>Per-project memory namespace (persistent); seeds work inside theirs; never shared across
+        projects — isolation by credential.</li>
+      </ul>
+    </section>
+
+    <section id="roadmap">
+      <h2>Roadmap</h2>
+      <table class="roadmap">
+        <tr><th>Milestone</th><th>Scope</th><th>Status</th></tr>
+        <tr><td class="mono">M0</td><td>Skeleton, auth, workspaces/teams/RBAC, console shell</td><td class="status done">done</td></tr>
+        <tr><td class="mono">M1</td><td>Projects, agents &amp; skills, policies, seeds &amp; tasks, routines, settings</td><td class="status done">done</td></tr>
+        <tr><td class="mono">M2</td><td>K8s runner, 5-stage orchestrator, approvals, Gitea delivery, project/seed memory, interactive agent sessions (personal coding agent), Web IDE (VS Code) + terminal per session, observability (Prometheus, logs, OTel traces), AI provider config</td><td class="status next">next</td></tr>
+        <tr><td class="mono">M3</td><td>SSO (OIDC), GitHub delivery, hash-chained audit, rate limiting</td><td class="status plan">planned</td></tr>
+      </table>
+      <p class="muted">
+        Full plans: <span class="mono">docs/m0-plan.md</span>, <span class="mono">docs/m1-plan.md</span>,
+        <span class="mono">docs/m2-plan.md</span>, design: <span class="mono">docs/design.md</span> in the
+        repository.
+      </p>
+    </section>
+
+    <section id="license">
+      <h2>License</h2>
+      <p>
+        pacwai is licensed under the <strong>GNU AGPL v3</strong> (see
+        <span class="mono">LICENSE</span>). Portions of the console's design system are derived from
+        <strong>GitSeed</strong> (Apache-2.0); the original copyright notices and license terms continue to
+        apply to the derived portions — see <span class="mono">NOTICE</span>.
+      </p>
+    </section>
+
+  </main>
+</div>
+
+<footer>
+  <div class="container">
+    <p>© <span id="year">2026</span> pacwai contributors · AGPL-3.0 · No trackers, no cookies, no telemetry.</p>
+    <div class="links">
+      <a href="https://github.com/Qatr-io/pacwai">GitHub</a>
+      <a href="index.html">Home</a>
+      <a href="https://github.com/Qatr-io/pacwai/security/advisories/new">Report a vulnerability</a>
+    </div>
+  </div>
+</footer>
+
+<script src="assets/site.js"></script>
+</body>
+</html>
