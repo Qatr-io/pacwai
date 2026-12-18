@@ -1,0 +1,7 @@
+DROP TABLE IF EXISTS sso_group_binding;
+DROP TABLE IF EXISTS team_member;
+DROP TABLE IF EXISTS team;
+DROP TABLE IF EXISTS workspace_member;
+DROP TABLE IF EXISTS workspace;
+DROP TABLE IF EXISTS pat;
+DROP TABLE IF EXISTS users;

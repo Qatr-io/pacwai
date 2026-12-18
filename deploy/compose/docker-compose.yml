@@ -1,0 +1,40 @@
+name: pacwai
+
+services:
+  pacwai:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      PACWAI_DB_URL: postgres://pacwai:pacwai@db:5432/pacwai?sslmode=disable
+      PACWAI_SECRET_KEY: ${PACWAI_SECRET_KEY:-dev-only-secret-key-change-me-32c}
+      PACWAI_OPEN_REGISTER: "true"
+      PACWAI_HTTP_ADDR: ":8080"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: pacwai
+      POSTGRES_PASSWORD: pacwai
+      POSTGRES_DB: pacwai
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pacwai"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --save "" --appendonly no
+
+volumes:
+  pgdata:

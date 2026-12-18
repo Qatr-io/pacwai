@@ -1,0 +1,88 @@
+@import "tailwindcss";
+@import "@heroui/react/styles";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+@layer base {
+  :root,
+  [data-theme="light"] {
+    --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    --font-heading: 'Outfit', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: 'JetBrains Mono', monospace;
+
+    /* Text hierarchy */
+    --text-primary: #18181b;
+    --text-secondary: #52525b;
+    --text-tertiary: #a1a1aa;
+
+    /* pacwai brand accent (teal, ported from GitSeed) */
+    --accent: #0d9488;
+    --accent-hover: #0f766e;
+    --accent-foreground: #ffffff;
+    --focus: #0d9488;
+    --color-accent: #0d9488;
+    --color-accent-soft: rgba(13, 148, 136, 0.15);
+
+    --surface: #ffffff;
+    --surface-subtle: #fafafa;
+    --border: #e4e4e7;
+  }
+
+  [data-theme="dark"] {
+    --text-primary: #f4f4f5;
+    --text-secondary: #a1a1aa;
+    --text-tertiary: #71717a;
+
+    --accent: #14b8a6;
+    --accent-hover: #2dd4bf;
+    --accent-foreground: #022c22;
+    --focus: #14b8a6;
+    --color-accent: #14b8a6;
+    --color-accent-soft: rgba(20, 184, 166, 0.2);
+
+    --surface: #09090b;
+    --surface-subtle: #18181b;
+    --border: #27272a;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    margin: 0;
+    min-height: 100vh;
+    background: var(--surface-subtle);
+    color: var(--text-primary);
+  }
+
+  .font-heading {
+    font-family: var(--font-heading);
+  }
+
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+/* Primary buttons use the brand accent everywhere */
+.button--primary {
+  --button-bg: var(--accent);
+  --button-bg-hover: var(--accent-hover);
+  --button-bg-pressed: var(--accent-hover);
+  --button-fg: var(--accent-foreground);
+}
+
+/* Shared input styling (Tailwind-only, matches GitSeed forms) */
+.pw-input {
+  @apply w-full rounded-xl border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900
+    px-3.5 py-2.5 text-sm text-zinc-900 dark:text-zinc-100 outline-none
+    placeholder:text-zinc-400 dark:placeholder:text-zinc-600
+    focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20 transition-colors;
+}
+
+.pw-label {
+  @apply block text-[13px] font-medium text-zinc-600 dark:text-zinc-400 mb-1.5;
+}
+
+.pw-card {
+  @apply rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900
+    shadow-sm;
+}

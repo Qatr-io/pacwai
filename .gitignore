@@ -1,0 +1,28 @@
+# Binaries & build output
+/pacwai
+bin/
+dist/
+*.exe
+
+# Go
+vendor/
+
+# Node / web
+web/node_modules/
+web/dist/
+*.tsbuildinfo
+
+# Env & secrets
+.env
+.env.*
+!.env.example
+
+# IDE
+.idea/
+.vscode/
+*.iml
+.DS_Store
+
+# Local data
+pgdata/
+*.log

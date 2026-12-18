@@ -1,0 +1,13 @@
+pacwai — Platform Agent Control Workspace AI
+
+This product includes portions derived from GitSeed
+(c) GitSeed contributors, licensed under the Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0):
+
+  * Console design system: CSS design tokens (text hierarchy, brand accent,
+    theming variables), layout conventions and component usage patterns,
+    as found in the GitSeed web console (apps/web).
+
+Apache-2.0 is compatible with the GNU AGPL v3 under which pacwai is licensed;
+the original copyright notices and license terms continue to apply to the
+derived portions.
