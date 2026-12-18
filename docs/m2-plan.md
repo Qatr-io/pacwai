@@ -1,0 +1,343 @@
+# pacwai — Plan M2 : exécution
+
+Runner K8s, orchestration des 5 stages, approbations, delivery Gitea.
+Le domaine M1 est prêt : les statuts de seed (`running`, `awaiting_approval`,
+`blocked`, `failed`, `merged`) et `project.repo_url`/`repo_provider` sont
+déjà réservés dans la migration 0002 — M2 est une **extension pure**, aucun
+backfill.
+
+Démo cible : **seed → 5 stages → PR Gitea approuvée**.
+
+## Périmètre (rappel design §5–§7)
+
+- 1 pod K8s par run, 3 phases : **prepare** (confiant : clone repo, contexte
+  de stage) → **agent** (sandbox : CLI agent, zéro credential git, token
+  éphémère `gsa_` scopé au seed) → **finalize** (confiant : validation
+  artefacts, secret-scan, push + PR via API provider).
+- Policy effective (seed, stage) = bundle du policy_definition du seed,
+  surchargé par les lignes `policy` du projet (résolution déjà implémentée M1).
+- `execute`/`merge` ne peuvent pas être désactivés.
+- `ideate` approuvé → `seed.specification` **verrouillée** (invariant).
+- Approbation : `min_approvers` distincts avec `min_approver_role` (rôle
+  projet), timeout → décision `timeout`, `changes_requested` → retour au
+  stage avec la note.
+- Delivery : Gitea via API (token scope `repository`). Pas de git hébergé.
+- **Mémoire par projet** (jamais partagée entre projets) : service
+  mémoire local dans la stack (StatefulSet + PVC), mémoire de seed
+  scopée dans celle du projet ; les agents sandboxés y accèdent via le
+  token éphémère `gsa_` étendu (S6).
+
+## Déploiement de base (fourni en amont de M2)
+
+- Chart Helm `deploy/helm/pacwai` : le control plane (Deployment avec
+  probes sur `GET /api/v1/healthz`, ConfigMap, Secret auto-généré
+  conservé aux upgrades via `lookup`) + PostgreSQL **bundlé**
+  (Deployment `Recreate` + PVC) ou **externe** (`postgres.enabled=false`
+  + `postgres.external.url`). CI : `docker build` + `helm lint`/`template`
+  (les deux variantes DB).
+- S5 s'y appuie : ServiceAccount + RBAC par namespace `pacwai-{ws-slug}` ;
+  S6 ajoute le StatefulSet + PVC du service mémoire à ce chart.
+
+## Slices
+
+### S1 — Model providers (endpoints AI)
+
+Le runner (S5) a besoin de savoir **où** appeler les modèles. pacwai n'est
+pas une gateway : il stocke la config des gateways externes.
+
+- Migration 0003 : table `model_provider` — id `mp_`, `workspace_id` FK
+  CASCADE **NULL = instance-level** (même pattern que `policy_definition`),
+  `name`, `slug`, `is_default bool` (un par scope, demote+promote transaction
+  comme M1), `base_url`, `api_key_encrypted bytea` (AES-256-GCM, clé =
+  `PACWAI_SECRET_KEY` — même futur pattern que le token `repo`), `created_by`,
+  `created_at`. UNIQUE (scope, slug).
+- Résolution : l'agent porte seulement `model` (nom passé tel quel au
+  gateway) ; le runner prend le provider `is_default` du scope de l'agent
+  (ws → instance). Pas de mapping modèle pour l'instant.
+- API : instance admin `CRUD /instance/model-providers` ; ws admin
+  `CRUD /workspaces/{ref}/model-providers` (override) ; GET → jamais la clé
+  (uniquement `api_key_set bool`) ; la clé est retournée **une fois** à la
+  création (pattern PAT) ; PATCH `api_key` = rotation.
+- Web : Instance → **AI providers** (liste, create/edit, clé montrée une
+  fois) + sélecteur « provider par défaut » dans Settings du workspace.
+- Tests : isolation (provider ws invisible cross-ws, 404), clé jamais
+  renvoyée, default unique par scope, rotation.
+
+### S2 — Migration 0004 : exécution + repos
+
+- Tables du design §3 M2 : `run` (`run_`, seed_id, stage, attempt, status
+  `pending|preparing|running|awaiting_approval|succeeded|failed|stopped|
+  timeout`, k8s_namespace/pod, model, agent_id, output jsonb), `run_event`
+  (append-only : `log|artifact|approval_request|approval_decision|error|
+  stage_output`), `approval` (`appr_`, status, requested_by/decided_by,
+  justification/decision_note, timeout_at), `repo` (ws-scoped :
+  provider `gitea|github`, base_url, owner, name, token chiffré, UNIQUE
+  (workspace, provider, owner, name)).
+- API repos (ws admin) : `CRUD /workspaces/{ref}/repos` ; token jamais
+  renvoyé (retourné une fois à la création) ; link to project via
+  `PATCH /projects/{id}` (`repo_url`, `repo_provider` — champs M1).
+- Package `internal/provider` : interface `CreateRepo, CreateBranch, Push,
+  CreatePR, ListPRs, SetStatus, Comment` ; impl **Gitea** + impl **mock**
+  (`PACWAI_GIT_PROVIDER=mock`, in-memory) pour CI/dev/local.
+
+### S3 — Scheduler
+
+- Tick loop (`PACWAI_SCHEDULER_INTERVAL`, défaut 15 s) :
+  - routines dues (`enabled`, `next_run_at <= now`) → `routine_run`
+    (`pending → running → succeeded|failed|timeout|cancelled` ; `cancelled`
+    via `overlap_policy=cancel_previous` ou stop de la routine),
+    `overlap_policy` skip,
+    `max_attempts`, `timeout_minutes`, recompute `next_run_at` ; une routine
+    crée un seed depuis `prompt_md` (`routine_run.seed_id`).
+  - seeds `queued` → dispatch à l'orchestrateur (S4).
+- `routine_run` devient observable (la liste M1 était vide — scheduler M2).
+- Stop idempotent : kill du pod + run `stopped` + seed `stopped`.
+
+### S4 — Orchestrateur (engine 5 stages)
+
+- Pour un seed `queued` : parcourir `ideate → plan → execute → review →
+  merge` :
+  - policy effective par stage (S1 M1) ; créer le run (attempt), seed
+    `running` + `current_stage` ; dispatch runner (S5) ;
+  - validation de l'artefact de sortie (schema JSON par stage) ;
+  - `attempts > max_attempts` → seed `blocked` (`blocked_reason`), retry
+    manuel maintainer ;
+  - `review` + `requires_approval` → `approval` (pending, `timeout_at`) +
+    seed `awaiting_approval` ; approved → stage suivant ;
+    `changes_requested` → re-run du stage avec la note ; timeout → décision
+    `timeout` (configurable : decline) ;
+  - `ideate` approuvé → `specification` verrouillée (plus de PATCH spec,
+    422) ;
+  - `merge` succeeded → seed `merged`.
+- Approvals API : liste en attente (ws), `POST /approvals/{id}/
+  {approve|decline|changes_requested}` avec `decision_note`, contrôle
+  `min_approvers` distincts + `min_approver_role` (rôle projet) +
+  anti self-approval selon la rule.
+
+### S5 — Runner K8s (3 phases)
+
+- Client K8s : namespace `pacwai-{workspace-slug}` (créé à la demande ;
+  le slug peut finir par `-` — le retirer avant composition, un namespace
+  K8s doit finir par un alphanumérique), 1
+  pod par run, phases **prepare → agent → finalize** (design §6) ;
+  NetworkPolicy par namespace : egress API du provider + gateway AI +
+  service mémoire (S6) uniquement.
+- **Phase 2** du secret : le pod agent ne reçoit ni clé gateway ni token
+  repo — un token éphémère `gsa_` (JWT HS256, scope seed/stage/projet,
+  TTL 1 h) autorise uniquement le report d'artefacts + timeline
+  (endpoints internes) + l'accès mémoire scopé projet+seed (S6).
+- **Mode mock** (`PACWAI_RUNNER_MODE=mock`, défaut sans cluster) : simule
+  prepare/agent/finalize en local avec des artefacts factices — c'est le
+  mode CI/smoke/dev ; le mode K8s réel reste testé manuellement (kind).
+
+### S6 — Mémoire projet & seed (service local dans la stack)
+
+- Service **self-hosted dans la stack** : `TencentDB-Agent-Memory`
+  (memory-core ; référence — mapping ACL/scopes, empreinte, PVC à
+  valider au S0), derrière l'interface `internal/memory` (remplaçable).
+  Déploiement K8s : **StatefulSet + PVC** (standalone mono-réplica,
+  persistance des données) ; dev/démo : service compose + volume nommé.
+  Ce n'est pas un « endpoint configuré dans l'agent » : pacwai
+  provisionne, scope et supervise l'accès. Sa clé LLM propre
+  (extraction mémoire) vient du `model_provider` (S1) — le pod agent
+  reste sans clé.
+- **Isolation par projet, stricte** : un namespace mémoire par projet
+  (ACL « team »/scope ← `proj_{project_id}`) ; mémoire de seed imbriquée
+  (`…/seed_{seed_id}`). Jamais de partage inter-projets — appliqué par
+  credential, pas par convention.
+- **Accès des agents sandboxés** : le runner émet par run un `gsa_`
+  éphémère étendu (claims `{project_id, seed_id, run_id}`, TTL 1 h) que
+  le service mémoire n'accepte que sur le namespace projet+seed du run ;
+  NetworkPolicy agent : egress mémoire inclus (S5).
+- **Usage par stage** : prepare injecte le contexte mémoire (projet +
+  seed) ; l'agent lit/écrit sa mémoire de travail ; finalize valide et
+  collecte. Mémoire projet = savoir durable (conventions, décisions,
+  issues de PR passées), survit entre les seeds ; mémoire seed = savoir
+  de travail, borné au seed.
+- **Persistance & rétention** : données sur PVC ; mémoire projet = durée
+  de vie du projet (GC du namespace à la suppression) ; mémoire seed GC
+  au seed `closed` (rétention configurable). Digestion seed → projet au
+  `merged` : voir décisions ouvertes.
+- **Console** : page « Memory » par projet (lecture/recherche, purge —
+  maintainer), minimal en M2.
+- **Tests** : mémoire **mock** en CI/smoke (in-memory, même pattern que
+  provider/runner mock) : matrice d'isolation inter-projets (token A
+  refusé sur B), seed scopé dans son projet, GC au `closed` ;
+  persistance PVC réelle testée manuellement (kind).
+
+### S7 — Delivery Gitea
+
+- Phase finalize : push de la branche + `CreatePR` + `SetStatus` +
+  `Comment` (interface S2) ; `pr_url` stocké dans `run.output` et remonté
+  sur le seed ; branches protectées, token scope `repository`.
+- `merge` stage = PR approuvée côté Gitea (polling `ListPRs`) → seed
+  `merged`.
+
+### S8 — Timeline & console
+
+- API : `GET /seeds/{id}/runs`, `GET /runs/{id}/events`, endpoints approvals
+  (S4), `GET /approvals?status=pending`.
+- Console :
+  - **Seed detail** : timeline par stage (runs, événements, artefacts,
+    lien PR), badges d'état M2 (`running`, `awaiting_approval`, `merged`) ;
+  - **Approvals** : file en attente, approve/decline/changes_requested avec
+    note ;
+  - **Routines** : runs (non vides depuis S3) avec statut/erreur ;
+  - **Repos** (ws) : liste, create, link projet ;
+  - **AI providers** (S1) : instance + override ws.
+  - **Memory** (projet) : lecture/recherche/purge (S6).
+  - **Seed detail** : bouton « Open IDE » (S10) ; mode lecture seule pour
+    les approbateurs sans rôle d'écriture.
+  - **Sessions** (S11) : page par projet — liste, chat agent, fichiers,
+    terminal PTY, « Open IDE » (S10), « Push to seed ».
+
+### S9 — Vérification M2
+
+- `smoke/smoke_m2.sh` (contrat M0/M1) : chaîne complète en mode mock —
+  seed → 5 stages → approval → `merged` + PR mock ; routine → run → seed ;
+  stop mid-run.
+- Matrice approvals : `min_approvers` (1 puis 2), `min_approver_role`,
+  self-approval refusée, `changes_requested` → retour stage, timeout.
+- Matrice scheduler : overlap skip, max_attempts, timeout, recompute
+  `next_run_at`.
+- Matrice mémoire : isolation inter-projets (token A → refus B), seed
+  scopé dans son projet, GC au `closed`, mock en smoke ; persistance PVC
+  manuelle (kind).
+- Matrice web IDE + PTY (S10) : token de session scopé (refus cross-session,
+  révocation au stop), viewer lecture seule (IDE + PTY), idle kill,
+  ré-attachement PTY.
+- Matrice agent sessions (S11) : isolation projet, push draft → seed,
+  stop/delete, viewers lecture seule.
+- `go test` : orchestrateur (transitions, spec lock, attempts), scheduler
+  (overlap/timeout), provider mock (parité interface), AES-GCM
+  roundtrip + clé jamais dans les réponses.
+- Playwright : timeline seed, file approvals, page repos, page providers.
+
+### S10 — Web IDE & terminal (sessions, pattern GitSeed)
+
+- **openvscode-server** (build OSS de VS Code) hébergé **par session**,
+  jamais par utilisateur global : instance lancée à la demande depuis la
+  console (« Open IDE »), dans le namespace `pacwai-{workspace-slug}`, sur
+  le checkout du workspace de la session. La session est **liée à
+  l'utilisateur créateur** (owner), pas au projet seul — les autres
+  membres du projet ne la voient pas (404), comme les agents personnels.
+- **Credentials = celles du user** : la session interactive tourne avec le
+  **PAT Git du user + son PAT provider** (stockés chiffrés par user,
+  retournés une fois à la création, injectés au lancement du container,
+  révoqués au stop/delete) — les commits et PR de la session sortent au
+  nom du user. Distinction clé du modèle : les **runs de stage** restent
+  zéro credential (agent non fiable, S5) ; la session interactive est le
+  travail du user, pas de l'agent.
+- **Profil VS Code préconfiguré** : extensions + `settings.json` par
+  user (table dédiée), appliqués au lancement de openvscode-server
+  (install des extensions via CLI au boot du container) ; image de base
+  avec un set commun d'extensions, profil user en overlay.
+- **Proxy par le control plane** : `/api/v1/vscode/{session_key}/{token}`
+  (HTTP + WebSocket, sub-resources comprises : scripts, WASM, workers,
+  extensions) — l'accès est gated par un **token cryptographique par
+  session** (claims `{session_key, user_id}`, révocable au stop/delete),
+  pas par le cookie de session ; route cookie séparée pour l'origine de
+  production vérifiée ; le token ne voyage jamais dans l'URL console
+  (handshake : la console demande une URL signée).
+- **Terminal PTY** : WebSocket par session vers le PTY du container
+  (l'UI du CLI agent elle-même : OpenCode, Claude Code, …) ; PTY live
+  ré-attachable (survit au départ du navigateur), transcript écrit,
+  viewers en lecture seule (regardent, ne tapent pas).
+- **Cycle de vie** : idle timeout (kill défaut 30 min) + TTL ; instances
+  jetables — le repo reste la source de vérité (finalize pousse), l'IDE
+  n'est qu'une vue de travail.
+- **Sandbox** : le container session n'a ni clé gateway ni token repo du
+  workspace — seulement les credentials du user (ci-dessus) ; egress =
+  même NetworkPolicy que l'agent (S5).
+- **Tests** : token A (projet A) refusé sur la session B ; token révoqué
+  au stop ; viewer lecture seule (IDE + PTY) ; idle kill ; ré-attachement
+  PTY ; proxy + matrice d'accès en smoke.
+
+### S11 — Agent sessions (agent de code personnel, web UI)
+
+- **Sessions interactives** par projet : chat avec un agent de code
+  (`POST /projects/{id}/agent-sessions` : agent, runtime, provider/modèle
+  (S1), repo + ref optionnels, titre, `is_saved`, message initial,
+  `propose_seeds`) — l'agent « personnel » du développeur, distinct des
+  stages de seed.
+- **Liée à l'utilisateur** : la session appartient à son créateur
+  (user_id) — owner-only par défaut (invariant « le domaine personnel
+  suit l'user », comme les agents personnels) ; le push-to-seed rend
+  l'œuvre visible côté projet, pas la session.
+- **Migration 0005** : `agent_session` (id `ses_`, user_id FK, project_id
+  FK, agent_id, ref, status, saved bool, timestamps), `user_secret`
+  (user_id FK, kind `git|provider`, token_encrypted bytea, UNIQUE
+  (user_id, kind) — PAT Git + PAT provider du user, AES-256-GCM comme
+  model_provider), `vscode_profile` (user_id PK, extensions jsonb,
+  settings jsonb).
+- **Workspace par session** : container dédié (clone à la ref), listing /
+  lecture / écriture / suppression de fichiers + discard des changements
+  via API ; éditeur web + terminal via S10.
+- **Push vers un seed** : `POST /{id}/push/draft` (diff) puis
+  `POST /{id}/push` → crée ou rattache un seed (titre, summary,
+  acceptance criteria) — le travail interactif entre dans le pipeline
+  approuvé.
+- **Cycle** : liste (`saved_only`, `limit`), get, PATCH (titre / save /
+  agent), stop (tue le container), delete ; transcripts PTY conservés.
+- **Console** : page « Sessions » par projet — liste, chat, fichiers,
+  terminal, « Open IDE » (S10), « Push to seed » ; page profil
+  « Mes credentials » (PAT Git / PAT provider, retournés une fois) +
+  « Mon VS Code » (extensions, settings).
+- **Tests** : isolation projet (session A invisible de B, 404), isolation
+  owner (session d'un autre user → 404 même maintainer), viewers lecture
+  seule, push draft → seed, stop/delete, transcript PTY, credentials user
+  jamais dans les réponses API.
+- **Attribution** : pattern inspiré de GitSeed (Apache-2.0) —
+  implémentation originale, aucun code copié (NOTICE inchangé).
+
+### S12 — Observabilité (métriques, logs, traces)
+
+- **Prometheus** : `GET /metrics` (même mux, path interne documenté) —
+  client_golang : métriques RED par route (histogram de durée, in-flight,
+  codes de statut), compteurs domaine (seeds par statut, runs, approvals,
+  routines), runtime Go. Chart : annotations de scrape K8s.
+- **Logs configurables** : `PACWAI_LOG_FORMAT=text|json` (défaut `text`,
+  `json` pour la prod), `PACWAI_LOG_LEVEL=debug|info|warn|error`, sink
+  `PACWAI_LOG_SYSLOG=1` (syslog RFC 5424) sinon stderr. `log/slog` déjà
+  en place — c'est du câblage de config.
+- **Traces OpenTelemetry (opt-in)** : `PACWAI_OTEL=1` + variables
+  standard `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_SERVICE_NAME` —
+  instrumentation chi (span par requête, propagation W3C), pgx (spans
+  SQL), phases du runner (spans prepare/agent/finalize). SDK OTel Go,
+  exporter OTLP ; **désactivé par défaut** — zéro trafic réseau quand
+  off (le « pas de call-home » reste vrai).
+- **Chart** : values `observability.*` (annotations scrape, activer
+  OTel).
+- **Tests** : `/metrics` expose les compteurs attendus ; logs `json`
+  parsables ; spans émis en mode OTel (exporter stdout en CI).
+
+## Conventions (reprises M0/M1)
+
+- Scope ws par path `{ref}` ; 404 = hors périmètre / pas de fuite ;
+  409 = pas de contexte / état invalide ; 422 = contrainte domaine ;
+  403 = autorisé à voir, pas à faire.
+- Services dans `internal/domain` ; runner dans `internal/runner`,
+  providers dans `internal/provider` ; secrets chiffrés AES-256-GCM,
+  jamais logués, jamais en réponse API, retournés une fois à la création.
+- CI : pas de cluster K8s ni de Gitea → tout en mode mock ; les modes réels
+  sont testés manuellement (kind + Gitea de démo).
+
+## Décisions ouvertes (trancher au S0 de M2)
+
+1. Client K8s : `client-go` ou API REST directe (légèreté de l'embed).
+2. Format du token `gsa_` : JWT HS256 scope `{seed_id, stage, run_id}`,
+   TTL 1 h, middlewares internes dédiés (pas de session humaine).
+3. Multi-gateways : S1 part sur un provider `is_default` par scope ;
+   l'ajout d'un `model_provider_id` sur l'agent n'est prévu que si un cas
+   réel apparaît (YAGNI).
+4. `kind` en CI (e2e K8s réel) : coûteux — à activer seulement si le mode
+   mock couvre déjà la chaîne (objectif).
+5. Mémoire : valider `TencentDB-Agent-Memory` au S0 (mapping ACL
+   projet/seed, footprint du standalone + PVC, clé LLM d'extraction) vs
+   alternative (ex. pgvector) ; digestion seed → projet au `merged`
+   (auto ou manuelle) ; quotas par projet.
+6. Répercuter la mémoire (S6) dans `design.md` §6–§7 au S0.
+7. Cycle de vie `DeleteTeam` : les projets d'une équipe supprimée
+   actuellement disparaissent en cascade (`project.team_id` ON DELETE
+   CASCADE) — envisager réaffectation des projets vers une autre équipe
+   de le workspace avant suppression, ou interdiction si projets non vides.

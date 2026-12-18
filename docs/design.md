@@ -52,6 +52,10 @@ Principes :
 - **Domaine personnel suit l'user** (invariant) : les objets personnels
   (clés API, agents/skills perso, PAT) sont user-scopés, jamais
   workspace-scopés, et suivent l'user dans tous ses workspaces.
+- **Pas de call-home, mais observabilité self-hosted** : aucun analytics
+  vendor ni beacon — l'instance exporte vers SA stack : `/metrics`
+  Prometheus, logs `text|json` (syslog optionnel), traces OpenTelemetry
+  opt-in (OTLP) (plan M2 S12).
 
 ## 3. Modèle de données
 
@@ -273,7 +277,8 @@ approval (
   id text PK,               -- appr_
   run_id FK CASCADE NOT NULL,
   stage text NOT NULL,
-  status text NOT NULL default 'pending' CHECK (status IN ('pending','approved','declined','timeout')),
+  status text NOT NULL default 'pending' CHECK (status IN
+    ('pending','approved','declined','changes_requested','timeout')),
   requested_by FK user.id, decided_by FK user.id NULL,
   justification text, decision_note text,
   decided_at timestamptz NULL,
@@ -289,6 +294,17 @@ repo (                      -- lien workspace/team → dépôt externe
   name text NOT NULL,
   secrets_encrypted bytea NOT NULL,  -- token repo, chiffré AES-GCM (PACWAI_SECRET_KEY)
   UNIQUE (workspace_id, provider, owner, name)
+)
+
+model_provider (            -- config des gateways AI externes (plan M2 S1)
+  id text PK,               -- mp_
+  workspace_id FK NULL,     -- NULL = instance-level (même pattern que policy_definition)
+  name text NOT NULL, slug text NOT NULL,
+  is_default bool NOT NULL default false,   -- un par scope, demote+promote transactionnel
+  base_url text NOT NULL,
+  api_key_encrypted bytea NOT NULL,  -- AES-GCM (PACWAI_SECRET_KEY), jamais en réponse API
+  created_by FK user.id, created_at,
+  UNIQUE NULLS NOT DISTINCT (workspace_id, slug)
 )
 ```
 
@@ -385,6 +401,16 @@ simplifié pour Go) :
 Namespaces : `pacwai-{workspace-slug}` ; NetworkPolicies par namespace
 (sortie API du provider + gateway AI uniquement).
 
+Web IDE & sessions interactives : openvscode-server (VS Code OSS) et un
+terminal PTY sont exposés **par session** via un proxy HTTP+WebSocket du
+control plane, gated par un token cryptographique par session (révocation
+au stop) ; l'agent de code personnel (chat, workspace, push vers seed)
+suit la même mécanique. Les sessions interactives sont **liées à
+l'utilisateur** : elles tournent avec ses credentials (PAT Git + PAT
+provider, chiffrés par user) et un profil VS Code préconfiguré
+(extensions, settings) — les runs de stage restent zéro credential ;
+pattern GitSeed, implémentation originale (plan M2 S10–S11).
+
 ## 7. Delivery git
 
 Provider interface (`internal/provider`) : `CreateRepo, CreateBranch, Push,
@@ -444,7 +470,7 @@ design portés de GitSeed, Apache-2.0 → NOTICE).
 ## 10. Sécurité
 
 - Argon2id (m=64Mo, t=3, p=4) ; JWT HS256 30 j cookie httpOnly + PAT `pac_`
-  (sha256 au repos) ; rate-limit sur /auth (M1, Redis).
+  (sha256 au repos) ; rate-limit sur /auth (M3).
 - Secrets (token repo, client_secret OIDC) : AES-256-GCM, clé =
   `PACWAI_SECRET_KEY` ; jamais logués, jamais dans les réponses API, jamais
   dans le container agent (phase 2).
