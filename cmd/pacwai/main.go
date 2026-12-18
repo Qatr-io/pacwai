@@ -102,6 +102,7 @@ func run() error {
 			AgentImage:      cfg.K8sAgentImage,
 			EgressCIDRs:     cfg.K8sEgressCIDRs,
 			APIURL:          cfg.K8sAPIURL,
+			StubEmitSecret:  cfg.K8sStubEmitSecret,
 		}))
 	default: // "mock" — unchanged default; smoke/dev need no cluster.
 		dom.SetRunner(runner.NewMock())

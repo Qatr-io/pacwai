@@ -428,12 +428,13 @@ func TestBuildPod(t *testing.T) {
 		token         = "gsa_token_under_test"
 	)
 	cfg := k8sTestCfg()
-	// buildPod reads exactly one Request field — RunID (the GSA token, API
-	// URL and run id are the agent's whole input). The seed context staging
-	// (body/spec/stage prompt → /context) is deliberately NOT here: it lands
-	// with the real prepare image (S5-c3), and pinning unread fixture fields
-	// would imply behavior the builder does not have.
-	req := Request{RunID: "run_deadbeef"}
+	// buildPod reads two Request fields — RunID and Stage (the GSA token,
+	// API URL and run id are the agent's whole input; the stage tells it
+	// WHICH artifact contract to emit). The seed context staging (body/
+	// spec/stage prompt → /context) is deliberately NOT here: the real
+	// staging lands with the git clone (S7), and oversized env values are
+	// an anti-pattern.
+	req := Request{RunID: "run_deadbeef", Stage: models.StageExecute}
 
 	pod := buildPod(req, ns, podName, token, cfg)
 	if pod == nil {
@@ -472,6 +473,7 @@ func TestBuildPod(t *testing.T) {
 		{"PACWAI_GSA_TOKEN", token},
 		{"PACWAI_API_URL", cfg.APIURL},
 		{"PACWAI_RUN_ID", req.RunID},
+		{"PACWAI_STAGE", string(req.Stage)},
 	} {
 		got, ok := envValue(agent, want.env)
 		if !ok {
@@ -505,6 +507,97 @@ func TestBuildPod(t *testing.T) {
 		t.Errorf("container agent does not mount the %q volume", contextVolume)
 	} else if p == "" {
 		t.Errorf("container agent mounts %q at an empty path", contextVolume)
+	}
+}
+
+// TestBuildPodSecurityContext pins the pod+container hardening (S5-c3
+// review prerequisite): the fake clientset enforces nothing — this is
+// the only place the contract is pinned before a real cluster.
+func TestBuildPodSecurityContext(t *testing.T) {
+	req := Request{RunID: "run_deadbeef", Stage: models.StageExecute}
+	pod := buildPod(req, "pacwai-acme", "run-deadbeef", "gsa_token_under_test", k8sTestCfg())
+
+	// Pod-level: the untrusted workload runs as nobody (65534, alpine's
+	// nobody) and the shared emptyDir must be group-writable for that
+	// uid (FSGroup), else the agent cannot write /context on a hardened
+	// cluster.
+	psc := pod.Spec.SecurityContext
+	if psc == nil {
+		t.Fatal("Pod.Spec.SecurityContext = nil, want pod-level hardening")
+	}
+	if psc.RunAsNonRoot == nil || !*psc.RunAsNonRoot {
+		t.Error("pod SecurityContext.RunAsNonRoot must be explicitly true")
+	}
+	if psc.RunAsUser == nil || *psc.RunAsUser != 65534 {
+		t.Errorf("pod SecurityContext.RunAsUser = %v, want 65534", psc.RunAsUser)
+	}
+	if psc.RunAsGroup == nil || *psc.RunAsGroup != 65534 {
+		t.Errorf("pod SecurityContext.RunAsGroup = %v, want 65534", psc.RunAsGroup)
+	}
+	if psc.FSGroup == nil || *psc.FSGroup != 65534 {
+		t.Errorf("pod SecurityContext.FSGroup = %v, want 65534 (emptyDir writable)", psc.FSGroup)
+	}
+	// Container-level hardening on BOTH containers: no privilege
+	// escalation, all capabilities dropped, read-only root filesystem
+	// (the only writable path is the shared emptyDir).
+	for _, c := range []corev1.Container{
+		containerByName(t, pod.Spec.InitContainers, "prepare"),
+		containerByName(t, pod.Spec.Containers, "agent"),
+	} {
+		csc := c.SecurityContext
+		if csc == nil {
+			t.Errorf("container %q: SecurityContext = nil, want container-level hardening", c.Name)
+			continue
+		}
+		if csc.AllowPrivilegeEscalation == nil || *csc.AllowPrivilegeEscalation {
+			t.Errorf("container %q: AllowPrivilegeEscalation must be explicitly false", c.Name)
+		}
+		if csc.ReadOnlyRootFilesystem == nil || !*csc.ReadOnlyRootFilesystem {
+			t.Errorf("container %q: ReadOnlyRootFilesystem must be explicitly true", c.Name)
+		}
+		if csc.Privileged != nil && *csc.Privileged {
+			t.Errorf("container %q: Privileged must not be true", c.Name)
+		}
+		dropAll := false
+		for _, cap := range csc.Capabilities.Drop {
+			if cap == corev1.Capability("ALL") {
+				dropAll = true
+			}
+		}
+		if !dropAll {
+			t.Errorf("container %q: Capabilities must drop ALL, have %v", c.Name, csc.Capabilities.Drop)
+		}
+	}
+}
+
+// TestBuildPodStubKnob pins the S5-c2/c3 E2E knob: the stub agent image
+// emits a diff carrying a fake AWS key when PACWAI_K8S_STUB_EMIT_SECRET is
+// on — that is how the server-side secret-scan gets verified end-to-end on
+// kind. The knob is a STUB-ONLY testing device (documented: it dies with
+// the stub in S7) and must be ABSENT by default — a stub that always
+// emitted secrets would fail every execute/merge run in production.
+func TestBuildPodStubKnob(t *testing.T) {
+	req := Request{RunID: "run_knob", Stage: models.StageExecute}
+	ns, podName := "pacwai-acme", "run-knob"
+
+	off := buildPod(req, ns, podName, "gsa_x", k8sTestCfg())
+	if v, ok := envValue(containerByName(t, off.Spec.Containers, "agent"), "PACWAI_STUB_EMIT_SECRET"); ok {
+		t.Errorf("StubEmitSecret=false must NOT set the env var (got %q)", v)
+	}
+
+	cfg := k8sTestCfg()
+	cfg.StubEmitSecret = true
+	on := buildPod(req, ns, podName, "gsa_x", cfg)
+	v, ok := envValue(containerByName(t, on.Spec.Containers, "agent"), "PACWAI_STUB_EMIT_SECRET")
+	if !ok {
+		t.Fatal("StubEmitSecret=true: agent env PACWAI_STUB_EMIT_SECRET is missing")
+	}
+	if v != "true" {
+		t.Errorf("PACWAI_STUB_EMIT_SECRET = %q, want \"true\"", v)
+	}
+	// The knob belongs to the AGENT stub only — prepare never sees it.
+	if _, ok := envValue(containerByName(t, on.Spec.InitContainers, "prepare"), "PACWAI_STUB_EMIT_SECRET"); ok {
+		t.Error("StubEmitSecret must not leak into the prepare initContainer")
 	}
 }
 

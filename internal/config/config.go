@@ -65,6 +65,11 @@ type Config struct {
 	// K8sAPIURL is the in-cluster base URL the agent pod calls back to
 	// with its GSA token (report path, design §6).
 	K8sAPIURL string
+	// K8sStubEmitSecret turns on the stub agent image's secret-emitting
+	// mode (PACWAI_STUB_EMIT_SECRET in the pod): the E2E verification of
+	// the server-side secret-scan (S5-c2) on kind. STUB-ONLY knob — it
+	// dies with the stub image in S7.
+	K8sStubEmitSecret bool
 }
 
 // Load reads configuration from the environment, applying defaults.
@@ -103,6 +108,13 @@ func Load() (*Config, error) {
 			return nil, fmt.Errorf("PACWAI_COOKIE_SECURE: %w", err)
 		}
 		cfg.CookieSecure = b
+	}
+	if v := os.Getenv("PACWAI_K8S_STUB_EMIT_SECRET"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("PACWAI_K8S_STUB_EMIT_SECRET: %w", err)
+		}
+		cfg.K8sStubEmitSecret = b
 	}
 	if v := os.Getenv("PACWAI_SESSION_TTL"); v != "" {
 		d, err := time.ParseDuration(v)

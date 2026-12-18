@@ -143,9 +143,57 @@ réel + push/PR sont **S7**) :
   Orchestration restart-safe : coordonnées du pod dans
   `run.k8s_namespace`/`k8s_pod` (colonnes déjà présentes — **aucune
   migration**). Sous-tranches : **c1** mécanique (builders purs + Start/Poll,
-  tests client-go `fake`, sans cluster) ; **c2** secret-scan serveur du diff
-  reporté (finalize) ; **c3** images minimales + vérification kind manuelle
-  (cluster jetable). Le mode K8s réel reste testé manuellement (kind).
+  tests client-go `fake`, sans cluster — **livré**) ; **c2** secret-scan
+  serveur du diff reporté (finalize — **livré**) ; **c3** images stub +
+  vérification kind manuelle (**livré** : cluster jetable, scénarios A/B
+  17/17 et 15/15). Le mode K8s réel reste testé manuellement (kind — CI
+  sans cluster).
+
+S5-c2 — secret-scan serveur (`internal/secretscan`, hook `runscan.go`) :
+les lignes AJOUTÉES du diff reporté sont scannées avant acceptation
+(lignes contexte/supprimées = contenu préexistant du repo, jamais
+scannées) ; table MVP (aws_access_key, github_pat, private_key_pem
+[PRIVATE uniquement], jwt, generic_assignment avec exclusion
+placeholder insensible à la casse — match-then-filter, RE2 n'a pas de
+lookahead) ; **redaction obligatoire** : un finding porte pattern+ligne,
+jamais le texte apparié (l'event run_event copie `Error()` verbatim —
+une fuite là serait une fuite de credential dans la timeline, pinned au
+fragment près). **Invariant `run.output`** (revue fusionnée) : la
+colonne n'est persistée que sur le chemin succès validé+scanné ; tout
+autre résolution terminale (`failed` / `stopped` / `timeout`) la nullle
+— le pod reporte via le chemin GSA AVANT tout verdict
+(`ReportRunArtifact`, garde `status='running'`), donc un output de run
+échoué est du contenu pod non scanné par définition (diff rejeté,
+diff schema-invalide, ou pod crashé après report). Le sweep de deadline
+tourne AVANT le drive dans le tick et ne peut pas scanner → fail-closed.
+Le diagnostic vit dans `run_event` (canal log), pas dans un blob non
+fiable. La couverture regression de ce câblage = scénario B kind
+(manuel) — pas de harnais DB en test unitaire (pattern maison : seam
+pur + E2E).
+
+S5-c3 — hardening pod + images stub + vérification kind : buildPod émet
+`PACWAI_STAGE` (le stub clef son contrat d'artefact) + securityContext
+pod/conteneurs (runAsNonRoot, uid/gid/fsGroup 65534 nobody, drop ALL,
+readOnlyRootFilesystem — l'emptyDir partagé est le seul chemin writable,
+group-writable via FSGroup). Knob `PACWAI_K8S_STUB_EMIT_SECRET`
+(stub-only, mort en S7, absent sauf activation explicite — pinned) :
+le stub émet un diff porteur d'AKIA aux stages execute/merge → c'est
+commençable que le scan serveur se vérifie E2E sur kind. Images
+`deploy/images/` : `pacwai-prepare` (alpine, placeholder exit-0 prouvant
+le cycle de vie init + le montage volume) et `pacwai-agent` (alpine +
+`agent.sh` : events log + un artefact par stage via busybox wget,
+reports jamais fatals — le moteur est le vérificateur). Vérification
+kind (cluster jetable `pacwai-s5`, kind v0.29.0 / node v1.33.1) :
+scénario A 17/17 — seed `merged` via 5 pods réels, namespace+label,
+netpol forme conforme, init Completed, securityContext appliqué sur le
+pod vivant, env = exactement GSA/API/RUN/STAGE, coordonnées DB, 10 logs
++ 5 artifacts ; scénario B 15/15 — scan E2E : `secret scan failed:
+aws_access_key@L5` sans fragment, `run.output` NULL ×3, seed bloqué
+après budget, ideate/plan intouchés, `blocked_reason` redacté.
+**kindnetd n'applique PAS les NetworkPolicies** : la FORME est vérifiée
+sur kind, l'enforcement = checklist cluster réel (Calico/Cilium). RBAC
+kind = cluster-admin ; le SA+Role de prod (verbs namespaces/netpols/pods
+get/create/delete) reste backlog pré-S7.
 
 Follow-ups de revue S5-c1 (backlog, horodatés) :
 - **AVANT S7 (requis)** : `sanitizeSlug` n'est pas injectif sur les slugs

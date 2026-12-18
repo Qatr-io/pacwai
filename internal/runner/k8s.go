@@ -58,6 +58,13 @@ type K8sConfig struct {
 	EgressCIDRs []string
 	// APIURL is the base URL the agent pod calls back to with its GSA.
 	APIURL string
+	// StubEmitSecret turns on the stub agent image's secret-emitting mode
+	// (the agent container gets PACWAI_STUB_EMIT_SECRET=true): the stub
+	// then reports a diff carrying a fake AWS key, which the server-side
+	// secret-scan (S5-c2) must reject — the end-to-end verification of
+	// that scan on kind. STUB-ONLY testing knob: it dies with the stub
+	// image when the real agent lands (S7).
+	StubEmitSecret bool
 }
 
 // RunStore is the run-row view the runner needs (domain.Service
@@ -193,17 +200,44 @@ const (
 
 // buildPod builds the run's pod: a "prepare" initContainer + the sandboxed
 // "agent" container holding exactly one credential — the run-scoped GSA
-// token — plus the API URL and run id it needs to report (design §6). The
-// service-account token is explicitly NOT mounted: an auto-mounted SA token
-// would make the one-credential claim false and hand the untrusted workload
-// whatever the namespace's default SA happens to be bound to. The prepare
-// image is a placeholder proving the shared-volume wiring; the real context
-// staging (seed body/spec/stage prompt → /context) lands with the S5-c3
-// image. RestartPolicy Never: a failed stage must not silently restart
-// inside the same pod (the engine owns retries, with a fresh run row).
+// token — plus the API URL, run id and stage it needs to report (design
+// §6). The service-account token is explicitly NOT mounted: an
+// auto-mounted SA token would make the one-credential claim false and hand
+// the untrusted workload whatever the namespace's default SA happens to be
+// bound to. The prepare image is a placeholder proving the shared-volume
+// wiring; the real context staging (seed body/spec/stage prompt →
+// /context) lands with the git clone (S7) — oversized env values are an
+// anti-pattern, the stage travels as one small env the stub keys its
+// artifact contract on. Both containers run hardened (non-root nobody, no
+// privilege escalation, capabilities dropped, read-only root filesystem;
+// the shared emptyDir is group-writable via FSGroup). RestartPolicy Never:
+// a failed stage must not silently restart inside the same pod (the engine
+// owns retries, with a fresh run row).
 func buildPod(req Request, ns, podName, gsaToken string, cfg K8sConfig) *corev1.Pod {
 	mounts := []corev1.VolumeMount{{Name: contextVolume, MountPath: contextMount}}
 	noAutomount := false
+	nonRoot := true
+	runAs := int64(65534) // nobody (alpine) — the stub images run as it
+	allowEscalation := false
+	readOnlyRoot := true
+	dropAll := corev1.Capability("ALL")
+	containerSC := &corev1.SecurityContext{
+		AllowPrivilegeEscalation: &allowEscalation,
+		ReadOnlyRootFilesystem:   &readOnlyRoot,
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{dropAll}},
+	}
+	agentEnv := []corev1.EnvVar{
+		{Name: "PACWAI_GSA_TOKEN", Value: gsaToken},
+		{Name: "PACWAI_API_URL", Value: cfg.APIURL},
+		{Name: "PACWAI_RUN_ID", Value: req.RunID},
+		{Name: "PACWAI_STAGE", Value: string(req.Stage)},
+	}
+	if cfg.StubEmitSecret {
+		// Stub-only E2E knob (see K8sConfig.StubEmitSecret): absent
+		// unless explicitly on — the secret-emitting stub must never be
+		// the default behavior.
+		agentEnv = append(agentEnv, corev1.EnvVar{Name: "PACWAI_STUB_EMIT_SECRET", Value: "true"})
+	}
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      podName,
@@ -216,21 +250,25 @@ func buildPod(req Request, ns, podName, gsaToken string, cfg K8sConfig) *corev1.
 		Spec: corev1.PodSpec{
 			RestartPolicy:                corev1.RestartPolicyNever,
 			AutomountServiceAccountToken: &noAutomount,
+			SecurityContext: &corev1.PodSecurityContext{
+				RunAsNonRoot: &nonRoot,
+				RunAsUser:    &runAs,
+				RunAsGroup:   &runAs,
+				FSGroup:      &runAs,
+			},
 			InitContainers: []corev1.Container{{
-				Name:         "prepare",
-				Image:        cfg.PrepareImage,
-				Command:      []string{"sh", "-c", "exit 0"},
-				VolumeMounts: mounts,
+				Name:            "prepare",
+				Image:           cfg.PrepareImage,
+				Command:         []string{"sh", "-c", "exit 0"},
+				VolumeMounts:    mounts,
+				SecurityContext: containerSC,
 			}},
 			Containers: []corev1.Container{{
-				Name:  "agent",
-				Image: cfg.AgentImage,
-				Env: []corev1.EnvVar{
-					{Name: "PACWAI_GSA_TOKEN", Value: gsaToken},
-					{Name: "PACWAI_API_URL", Value: cfg.APIURL},
-					{Name: "PACWAI_RUN_ID", Value: req.RunID},
-				},
-				VolumeMounts: mounts,
+				Name:            "agent",
+				Image:           cfg.AgentImage,
+				Env:             agentEnv,
+				VolumeMounts:    mounts,
+				SecurityContext: containerSC,
 			}},
 			Volumes: []corev1.Volume{{
 				Name:         contextVolume,
