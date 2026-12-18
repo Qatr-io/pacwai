@@ -29,6 +29,10 @@ type Config struct {
 	// SchedulerInterval is the background tick period (routines, timeout
 	// sweep, dispatch). Defaults to 15s.
 	SchedulerInterval time.Duration
+	// RunTimeout is the per-run execution deadline: executeStage stamps
+	// it at run insert and the tick's sweep times out live runs past it
+	// (S5-a). Defaults to 30m.
+	RunTimeout time.Duration
 }
 
 // Load reads configuration from the environment, applying defaults.
@@ -40,6 +44,7 @@ func Load() (*Config, error) {
 		OpenRegister:      false,
 		SessionTTL:        30 * 24 * time.Hour,
 		SchedulerInterval: 15 * time.Second,
+		RunTimeout:        30 * time.Minute,
 	}
 	if v := os.Getenv("PACWAI_OPEN_REGISTER"); v != "" {
 		b, err := strconv.ParseBool(v)
@@ -73,6 +78,22 @@ func Load() (*Config, error) {
 			return nil, fmt.Errorf("PACWAI_SCHEDULER_INTERVAL must be at least 1s")
 		}
 		cfg.SchedulerInterval = d
+	}
+	if v := os.Getenv("PACWAI_RUN_TIMEOUT"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return nil, fmt.Errorf("PACWAI_RUN_TIMEOUT: %w", err)
+		}
+		// Floor at 1s: a typo like 1ms would time out every run before
+		// the runner could even start it. For a real runner (S5-c K8s)
+		// keep this comfortably ABOVE PACWAI_SCHEDULER_INTERVAL — a
+		// deadline shorter than the tick is swept before the first
+		// in-flight poll can observe it. The mock resolves in-tick and
+		// is immune.
+		if d < time.Second {
+			return nil, fmt.Errorf("PACWAI_RUN_TIMEOUT must be at least 1s")
+		}
+		cfg.RunTimeout = d
 	}
 	if cfg.DBURL == "" {
 		return nil, fmt.Errorf("PACWAI_DB_URL is required")

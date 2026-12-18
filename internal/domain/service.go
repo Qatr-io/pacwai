@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -30,7 +31,10 @@ var repoURLRE = regexp.MustCompile(`^https?://`)
 type Service struct {
 	pool   *pgxpool.Pool
 	encKey []byte
-	runner runner.Runner // stage runner for the engine (S4); nil = engine idle
+	runner runner.Runner // stage runner for the engine; nil = engine idle
+	// runTimeout is the per-run deadline stamped at insert (S5-a);
+	// <=0 = default.
+	runTimeout time.Duration
 }
 
 // New builds the domain service. secretKey derives the AES key used to
@@ -43,9 +47,13 @@ func New(pool *pgxpool.Pool, secretKey string) (*Service, error) {
 	return &Service{pool: pool, encKey: key}, nil
 }
 
-// SetRunner wires the stage runner used by the engine (S4). Without it
+// SetRunner wires the stage runner used by the engine. Without it
 // the engine tick is a no-op and queued seeds simply wait.
 func (s *Service) SetRunner(r runner.Runner) { s.runner = r }
+
+// SetRunTimeout wires the per-run deadline stamped at run insert (S5-a);
+// <=0 keeps the engine default.
+func (s *Service) SetRunTimeout(d time.Duration) { s.runTimeout = d }
 
 // ---------- projects ----------
 

@@ -264,16 +264,16 @@ pas une gateway : il stocke la config des gateways externes.
   (user_id) — owner-only par défaut (invariant « le domaine personnel
   suit l'user », comme les agents personnels) ; le push-to-seed rend
   l'œuvre visible côté projet, pas la session.
-- **Migration 0009** : `agent_session` (id `ses_`, user_id FK, project_id
+- **Migration 0010** : `agent_session` (id `ses_`, user_id FK, project_id
   FK, agent_id, ref, status, saved bool, timestamps), `user_secret`
   (user_id FK, kind `git|provider`, token_encrypted bytea, UNIQUE
   (user_id, kind) — PAT Git + PAT provider du user, AES-256-GCM comme
   model_provider), `vscode_profile` (user_id PK, extensions jsonb,
   settings jsonb).
-  (Numérotation : 0006 = scheduler (S3), 0007 = approvals + 0008 =
-  garde live-runs (S4) ; le 0005 d'origine reste libre — les numéros
-  n'ont pas besoin d'être contigus et le loader de migrations refuse
-  les doublons.)
+  (Numérotation : 0006 = scheduler (S3), 0007 = approvals, 0008 =
+  garde live-runs (S4), 0009 = deadline des runs (S5) ; le 0005 d'origine
+  reste libre — les numéros n'ont pas besoin d'être contigus et le loader
+  de migrations refuse les doublons.)
 - **Workspace par session** : container dédié (clone à la ref), listing /
   lecture / écriture / suppression de fichiers + discard des changements
   via API ; éditeur web + terminal via S10.

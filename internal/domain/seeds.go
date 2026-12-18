@@ -329,7 +329,7 @@ func (s *Service) CloseSeed(ctx context.Context, seedID, projectID string) (*mod
 
 // stopSeedWork stops the seed's in-flight runs and resolves its pending
 // approvals (best effort — the engine's approval sweep is the backstop;
-// run-level timeouts land with the S5 runner).
+// a run whose runner died is landed by the run-deadline sweep, S5-a).
 func (s *Service) stopSeedWork(ctx context.Context, seedID string) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {

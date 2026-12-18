@@ -6,9 +6,10 @@
 // The scheduler tick calls Tick (the scheduler.Orchestrator seam). Each
 // stage step runs in its own transaction and re-locks the seed row, so a
 // concurrent human action (stop/close/retry) always wins over an
-// in-flight engine step. The S4 runner is synchronous (mock); S5 replaces
-// it with the K8s runner and run progression becomes asynchronous — the
-// step loop already treats an in-flight run as a stopping point.
+// in-flight engine step. The runner seam is asynchronous since S5-a
+// (Start/Poll): the mock resolves in the same tick, the K8s runner
+// (S5-c) stays in flight across ticks, and the run-deadline sweep times
+// out orphaned runs.
 package domain
 
 import (
@@ -18,6 +19,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -38,6 +40,14 @@ const (
 	defaultTimeoutMinutes    = 1440 // approval deadline: one day
 )
 
+// runnerPollTimeout bounds a single Poll call. The mock resolves
+// instantly; the bound matters for real runners (S5-c K8s API) so a
+// stalled poll cannot freeze the serial tick.
+const runnerPollTimeout = 2 * time.Second
+
+// defaultRunTimeout is the per-run deadline when unset (S5-a).
+const defaultRunTimeout = 30 * time.Minute
+
 func boolOr(v *bool, def bool) bool {
 	if v != nil {
 		return *v
@@ -52,6 +62,15 @@ func intOr(v *int, def int) int {
 	return def
 }
 
+// runTimeoutOr collapses the unset run timeout (<=0) to the default
+// (S5-a).
+func (s *Service) runTimeoutOr() time.Duration {
+	if s.runTimeout > 0 {
+		return s.runTimeout
+	}
+	return defaultRunTimeout
+}
+
 // engineBatch bounds how many seeds one tick processes.
 const engineBatch = 20
 
@@ -60,14 +79,19 @@ const engineBatch = 20
 // next tick continues where this one stopped).
 const driveStepCap = 32
 
-// Tick drives all active seeds: it sweeps approval timeouts, claims queued
-// seeds and advances running / awaiting_approval ones. It implements the
-// scheduler's Orchestrator seam.
+// Tick drives all active seeds: it sweeps approval and run-deadline
+// timeouts, claims queued seeds and advances running / awaiting_approval
+// ones. It implements the scheduler's Orchestrator seam.
 func (s *Service) Tick(ctx context.Context) error {
 	if s.runner == nil {
 		return nil // runner not wired: seeds stay queued
 	}
 	if err := s.sweepApprovalTimeouts(ctx); err != nil {
+		return err
+	}
+	// Run-deadline sweep before the active-seed pass: a run timed out
+	// here is retried in the same tick.
+	if err := s.sweepRunTimeouts(ctx); err != nil {
 		return err
 	}
 	queued, err := s.ListQueuedSeeds(ctx, engineBatch)
@@ -201,7 +225,27 @@ func (s *Service) driveStage(ctx context.Context, sd *models.Seed) (bool, error)
 	latest := runs[0]
 	switch latest.Status {
 	case models.RunPending, models.RunPreparing, models.RunRunning:
-		return true, nil // in flight (S5); the mock never leaves one behind
+		// A live run: poll the runner — the single poll site (executeStage
+		// starts and returns; this case lands the result on the drive
+		// loop's next iteration, same tick for the mock). A real runner
+		// (S5-c K8s) stays in flight across ticks until the pod reports.
+		pctx, cancel := context.WithTimeout(ctx, runnerPollTimeout)
+		outcome, out, perr := s.runner.Poll(pctx, latest.ID)
+		cancel()
+		switch {
+		case outcome == runner.OutcomeSucceeded && perr == nil:
+			if vErr := validateArtifact(stage, out); vErr != nil {
+				return false, s.applyRunResult(ctx, sd, rule, stage, latest.ID, nil, vErr)
+			}
+			return false, s.applyRunResult(ctx, sd, rule, stage, latest.ID, out, nil)
+		case outcome == runner.OutcomeFailed:
+			if perr == nil {
+				perr = fmt.Errorf("runner reported failure")
+			}
+			return false, s.applyRunResult(ctx, sd, rule, stage, latest.ID, nil, perr)
+		default:
+			return true, nil // in flight or transient poll error: next tick
+		}
 	case models.RunAwaitingApproval:
 		// The gate committed but the seed side did not (crash window):
 		// re-apply it.
@@ -310,30 +354,34 @@ func stageIndex(stage string) int {
 
 // ---------- stage execution ----------
 
-// executeStage creates one run attempt, executes it through the runner
-// (synchronous in S4) and applies the result in a single transaction:
-// success writes the artifact (and the ideate specification), then either
-// opens an approval gate or advances; failure retries or blocks.
+// executeStage creates one run attempt (stamping its deadline in the same
+// INSERT) and starts it through the runner. The outcome is applied by the
+// drive loop's in-flight path (same tick for the mock): success writes the
+// artifact (and the ideate specification), then either opens an approval
+// gate or advances; failure retries or blocks. A Start error fails the
+// attempt right here.
 func (s *Service) executeStage(ctx context.Context, sd *models.Seed, rule models.Policy, stage string, attempt int, note *string) error {
 	runID := models.NewRunID()
 	// The run row is created before the runner call so the runner never
-	// runs inside a transaction. A crash between here and the result tx
-	// leaves an orphaned 'running' run — the S5 run-timeout sweep is its
-	// safety net. The partial unique index (migration 0008) allows one
-	// live run per (seed, stage): a 0-row insert means another replica
-	// owns this step — back off and let the next tick reload.
+	// runs inside a transaction. The deadline is stamped in the same
+	// INSERT (atomic: no window can leave a deadline-less live run), so a
+	// crash between here and the result tx leaves an orphaned 'running'
+	// run that the run-deadline sweep (migration 0009) times out. The
+	// partial unique index (migration 0008) allows one live run per
+	// (seed, stage): a 0-row insert means another replica owns this step
+	// — back off and let the next tick reload.
 	tag, err := s.pool.Exec(ctx, `
-		INSERT INTO run (id, seed_id, stage, attempt, status, agent_id, started_at)
-		VALUES ($1,$2,$3,$4,'running',$5,now())
+		INSERT INTO run (id, seed_id, stage, attempt, status, agent_id, started_at, deadline)
+		VALUES ($1,$2,$3,$4,'running',$5,now(),now()+make_interval(secs => $6))
 		ON CONFLICT DO NOTHING`,
-		runID, sd.ID, stage, attempt, rule.AgentID)
+		runID, sd.ID, stage, attempt, rule.AgentID, int64(s.runTimeoutOr().Seconds()))
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
 		return nil // a live run for this stage already exists
 	}
-	out, rerr := s.runner.Run(ctx, runner.Request{
+	req := runner.Request{
 		RunID:         runID,
 		SeedID:        sd.ID,
 		ProjectID:     sd.ProjectID,
@@ -343,11 +391,24 @@ func (s *Service) executeStage(ctx context.Context, sd *models.Seed, rule models
 		SeedBodyMD:    sd.BodyMD,
 		Specification: sd.Specification,
 		Note:          note,
-	})
-	if rerr == nil {
-		rerr = validateArtifact(stage, out)
 	}
+	if serr := s.runner.Start(ctx, req); serr != nil {
+		return s.applyRunResult(ctx, sd, rule, stage, runID, nil, serr)
+	}
+	// No immediate poll here: both driveStage call sites return done=false,
+	// so the drive loop's next iteration — the SAME tick — enters the
+	// in-flight case, the single poll site (executeStage and driveStage
+	// must not grow separate poll semantics; S5-c hangs its terminal
+	// cleanup off that one path). The mock resolves instantly; a real
+	// runner stays in flight until the next poll observes it.
+	return nil
+}
 
+// applyRunResult applies one run's outcome in a single transaction: it
+// locks the seed row (a human stop/close/retry always wins), then writes
+// the artifact + gate/advance on success, or the failure + retry/block
+// path on error. rerr == nil implies out is a validated artifact.
+func (s *Service) applyRunResult(ctx context.Context, sd *models.Seed, rule models.Policy, stage, runID string, out map[string]any, rerr error) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -509,7 +570,7 @@ func (s *Service) executeStage(ctx context.Context, sd *models.Seed, rule models
 }
 
 // advanceStageTx is the transactional twin of advanceStage (used inside
-// the executeStage result tx). It reports whether the seed became merged.
+// the applyRunResult result tx). It reports whether the seed became merged.
 func (s *Service) advanceStageTx(ctx context.Context, tx pgx.Tx, seedID, stage string) (bool, error) {
 	idx := stageIndex(stage)
 	if idx < 0 {
@@ -792,6 +853,53 @@ func (s *Service) sweepApprovalTimeouts(ctx context.Context) error {
 	return tx.Commit(ctx)
 }
 
+// ---------- run deadline sweep ----------
+
+// sweepRunTimeouts times out live runs whose deadline passed — the
+// safety net for a runner that stalled or died (the mock resolves in
+// the same tick, so this fires for real runners and crash orphans).
+// The conditional UPDATE is the per-row claim between replicas: a
+// concurrent sweeper blocks on the row lock, then sees status='timeout'
+// and skips it. The seed side (retry/block) is left to driveStage's
+// default branch, which already handles 'timeout' runs.
+func (s *Service) sweepRunTimeouts(ctx context.Context) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// NULL deadline (rows from before migration 0009) is never swept:
+	// only engine-inserted runs carry one.
+	rows, err := tx.Query(ctx, `
+		UPDATE run SET status='timeout', finished_at=now()
+		WHERE status IN ('pending','preparing','running')
+		  AND deadline IS NOT NULL AND deadline < now()
+		RETURNING id`)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := insertRunEventTx(ctx, tx, id, models.RunEventError,
+			map[string]any{"error": "run deadline exceeded"}); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
 // ---------- policy resolution ----------
 
 // stageRules resolves the five effective stage rules of a seed's policy
@@ -944,10 +1052,12 @@ func (s *Service) RetrySeed(ctx context.Context, seedID, projectID string) (*mod
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	// Supersede the stage's failed runs; the timeline records why.
+	// Supersede the stage's failed AND timed-out runs (the attempt
+	// budget restarts — stopped runs are excluded from the count); the
+	// timeline records why.
 	rows, err := tx.Query(ctx, `
 		UPDATE run SET status='stopped', finished_at=now()
-		WHERE seed_id=$1 AND stage=$2 AND status='failed' RETURNING id`, d.ID, stage)
+		WHERE seed_id=$1 AND stage=$2 AND status IN ('failed','timeout') RETURNING id`, d.ID, stage)
 	if err != nil {
 		return nil, err
 	}

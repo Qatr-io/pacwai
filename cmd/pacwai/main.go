@@ -63,9 +63,11 @@ func run() error {
 	authenticator := auth.NewAuthenticator(sessions, svc.LookupPAT)
 	handler := api.New(pool, svc, dom, authenticator, sessions, cfg)
 
-	// S4 mock runner — the CI/smoke/dev mode; S5 adds PACWAI_RUNNER_MODE
-	// and the K8s runner.
+	// S5-a async runner seam (Start/Poll) + per-run deadline; the mock is
+	// the CI/smoke/dev mode. PACWAI_RUNNER_MODE and the K8s runner land
+	// with S5-c.
 	dom.SetRunner(runner.NewMock())
+	dom.SetRunTimeout(cfg.RunTimeout)
 
 	mux := http.NewServeMux()
 	mux.Handle("/api/", handler.Routes())

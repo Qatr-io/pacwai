@@ -243,6 +243,13 @@ wait_seed_stage() { # wait_seed_stage <seed_id> <stage> <status> — both must m
   done
   return 1
 }
+wait_db_run_status() { # wait_db_run_status <run_id> <status> — seed runs are not in the routine list, so poll the DB
+  for _ in $(seq 1 12); do
+    [ "$(sqlq "SELECT status FROM run WHERE id='$1'")" = "$2" ] && return 0
+    sleep 1
+  done
+  return 1
+}
 
 # --- fire: run created, seed queued from prompt_md ---
 force_due
@@ -615,6 +622,58 @@ sqlq "INSERT INTO run (id, seed_id, stage, attempt, status) VALUES ('run_dup_a',
 DUP=$(sqlq "INSERT INTO run (id, seed_id, stage, attempt, status) VALUES ('run_dup_b', '$SDA1', 'merge', 99, 'running')" 2>&1)
 echo "$DUP" | grep -q 'ux_run_live' && ck y y "duplicate live run rejected (ux_run_live)" || ck y n "dup: $DUP"
 sql "DELETE FROM run WHERE id IN ('run_dup_a','run_dup_b')"
+
+# --- O. run deadline sweep (S5-a): an orphaned live run times out, the
+# gated seed resumes past it. The deadline is stamped at insert by the
+# engine; the sweep is the safety net for a stalled/dead runner.
+PDLO=$(mkdef "S4 Sweep" s4-sweep)
+ck 200 "$(code -b "$A" -X PUT -H "$J" -d '{"requires_approval":true}' $B/policy-definitions/$PDLO/stages/ideate)" "S4 def: ideate gate (sweep)"
+SDO=$(mkseed "S4 Sweep" "sweep body" "$PDLO")
+[ -n "$SDO" ] && ck y y "sweep seed created" || ck y n "mkseed: $R"
+if wait_seed_status "$SDO" awaiting_approval; then ck y y "sweep seed parked"; else ck y n "sweep park: $(seedStatus "$SDO")"; fi
+# An orphaned live run for the NEXT stage: invisible to driveStage while
+# the seed is gated (deterministic), deadline already past.
+RUNO="run_sweep_o1"
+sql "INSERT INTO run (id, seed_id, stage, attempt, status, deadline) VALUES ('$RUNO', '$SDO', 'plan', 1, 'running', now() - interval '1 hour')"
+if wait_db_run_status "$RUNO" timeout; then ck y y "orphaned live run swept to timeout"; else ck y n "sweep: $(sqlq "SELECT status FROM run WHERE id='$RUNO'")"; fi
+E=$(sqlq "SELECT payload->>'error' FROM run_event WHERE run_id='$RUNO' AND kind='error'")
+echo "$E" | grep -qi 'deadline' && ck y y "timeout carries the deadline reason" || ck y n "event: $E"
+[ "$(seedStatus "$SDO")" = "awaiting_approval" ] && ck y y "sweep leaves the gated seed alone" || ck y n "seed: $(seedStatus "$SDO")"
+# Approve the gate: the seed advances to plan, sees the timed-out attempt
+# (it counts against the budget), retries and merges.
+AID=$(pendingOf "$SDO")
+ck 200 "$(code -b "$U2" -X POST -H "$J" -d '{}' $B/approvals/$AID/approve)" "dev2 approves (sweep seed)"
+if wait_seed_status "$SDO" merged; then ck y y "sweep seed merged after timeout retry"; else ck y n "merge: $(seedStatus "$SDO")"; fi
+ck 2 "$(sqlq "SELECT count(*) FROM run WHERE seed_id='$SDO' AND stage='plan'")" "plan stage: 2 attempts"
+ck timeout "$(sqlq "SELECT status FROM run WHERE id='$RUNO'")" "timed-out attempt stays timeout"
+S2=$(sqlq "SELECT status FROM run WHERE seed_id='$SDO' AND stage='plan' AND id!='$RUNO'")
+[ "$S2" = "succeeded" ] && ck y y "retry attempt succeeded" || ck y n "retry: $S2"
+ck 1 "$(sqlq "SELECT count(*) FROM run WHERE seed_id='$SDO' AND stage='merge' AND deadline > now()")" "engine stamps future deadlines at insert"
+
+# --- P. maintainer retry rescues a seed blocked by run TIMEOUTS (S5-a
+# review fix: the supersede covers 'timeout' runs, not just 'failed' —
+# otherwise the retry re-blocks instantly and the seed flaps).
+PDLQ=$(mkdef "S4 Retry" s4-retry)
+ck 200 "$(code -b "$A" -X PUT -H "$J" -d '{"requires_approval":true}' $B/policy-definitions/$PDLQ/stages/ideate)" "S4 def: ideate gate (retry)"
+ck 200 "$(code -b "$A" -X PUT -H "$J" -d '{"max_attempts":1}' $B/policy-definitions/$PDLQ/stages/plan)" "S4 def: plan max_attempts=1"
+SDP=$(mkseed "S4 Retry" "retry body" "$PDLQ")
+[ -n "$SDP" ] && ck y y "retry seed created" || ck y n "mkseed: $R"
+if wait_seed_status "$SDP" awaiting_approval; then ck y y "retry seed parked"; else ck y n "retry park: $(seedStatus "$SDP")"; fi
+# An orphaned live run on the plan stage, deadline past: swept to timeout.
+RUNP="run_retry_p1"
+sql "INSERT INTO run (id, seed_id, stage, attempt, status, deadline) VALUES ('$RUNP', '$SDP', 'plan', 1, 'running', now() - interval '1 hour')"
+if wait_db_run_status "$RUNP" timeout; then ck y y "retry orphan swept to timeout"; else ck y n "sweep: $(sqlq "SELECT status FROM run WHERE id='$RUNP'")"; fi
+# Approve: the seed advances to plan, the timed-out attempt exhausts the
+# budget (1) -> blocked.
+AID=$(pendingOf "$SDP")
+ck 200 "$(code -b "$U2" -X POST -H "$J" -d '{}' $B/approvals/$AID/approve)" "dev2 approves (retry seed)"
+if wait_seed_status "$SDP" blocked; then ck y y "seed blocked at plan (budget exhausted)"; else ck y n "block: $(seedStatus "$SDP")"; fi
+# The maintainer retry supersedes the TIMED-OUT run: the budget restarts
+# and the seed merges instead of re-blocking.
+ck 200 "$(code -b "$A" -X POST $B/projects/$PRJID/seeds/$SDP/retry)" "maintainer retries blocked seed"
+if wait_seed_status "$SDP" merged; then ck y y "retry rescues the seed (budget restarted)"; else ck y n "post-retry: $(seedStatus "$SDP")"; fi
+ck stopped "$(sqlq "SELECT status FROM run WHERE id='$RUNP'")" "timed-out run superseded (stopped)"
+ck 1 "$(sqlq "SELECT count(*) FROM run_event WHERE run_id='$RUNP' AND payload->>'error'='superseded by maintainer retry'")" "supersede recorded in the timeline"
 
 echo "----"
 echo "PASS=$pass FAIL=$fail"

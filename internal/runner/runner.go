@@ -1,7 +1,10 @@
-// Package runner executes one stage run of a seed. S4 ships the mock
-// runner — in-process, synchronous, deterministic artifacts (the dev/CI/
-// smoke mode) — and defines the seam the S5 K8s runner (three phases:
-// prepare → agent → finalize) plugs into behind PACWAI_RUNNER_MODE.
+// Package runner executes one stage run of a seed. S5-a made the seam
+// asynchronous (Start/Poll): the engine starts a run and polls it each
+// tick until a terminal outcome, so a runner may take minutes per run
+// without freezing the serial scheduler. The mock runner is in-process,
+// deterministic (the dev/CI/smoke mode) and resolves in the same tick as
+// its Start; the S5-c K8s runner (three phases: prepare → agent →
+// finalize) plugs in behind PACWAI_RUNNER_MODE.
 package runner
 
 import (
@@ -9,6 +12,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"sync"
 
 	"github.com/Qatr-io/pacwai/internal/models"
 )
@@ -28,26 +32,52 @@ type Request struct {
 	Note *string
 }
 
-// Runner executes stage runs. The engine calls Run synchronously inside
-// its tick and validates the returned artifact against the stage schema;
-// implementations must be safe for concurrent use. A non-nil error (or a
-// nil artifact) fails the attempt.
+// Outcome is the state of a started run.
+type Outcome int
+
+const (
+	OutcomeRunning   Outcome = iota // not finished yet — engine waits and re-polls
+	OutcomeSucceeded                // finished with artifact
+	OutcomeFailed                   // finished with error
+)
+
+// Runner executes stage runs asynchronously (see Start and Poll).
 type Runner interface {
-	Run(ctx context.Context, req Request) (map[string]any, error)
+	// Start accepts one stage execution (the run row already exists in
+	// the DB, status 'running'). Non-nil error = the attempt could not
+	// start. Implementations must be safe for concurrent use.
+	Start(ctx context.Context, req Request) error
+	// Poll reports the state of a started run. Idempotent: the engine
+	// calls it every tick until a terminal outcome.
+	Poll(ctx context.Context, runID string) (Outcome, map[string]any, error)
 }
 
 // Mock is the in-process runner: every stage "completes" immediately with
 // a deterministic, schema-valid artifact. It is the CI/smoke/dev mode
-// (plan S5 keeps a mock mode as the default without a cluster).
+// (the default without a cluster). State is kept in a mutex-guarded map
+// so Start/Poll are safe for concurrent use; Polling an unknown runID is
+// an error (state lost after a restart — the engine treats it as
+// transient and the deadline sweep is the safety net).
 //
 // Test hook: a seed body containing "[mock-fail:<stage>:<n>]" makes the
 // mock fail the first n attempts of that stage (e.g.
-// "[mock-fail:execute:3]" fails attempts 1–3 of execute). This lets the
-// smoke exercise the blocked path and the maintainer retry.
-type Mock struct{}
+// "[mock-fail:execute:3]" fails attempts 1–3 of execute). The failure is
+// delivered by Poll (OutcomeFailed + an error), never by Start, which
+// accepts every request. This lets the smoke exercise the blocked path
+// and the maintainer retry.
+type Mock struct {
+	mu  sync.Mutex
+	out map[string]mockResult
+}
+
+type mockResult struct {
+	outcome Outcome
+	art     map[string]any
+	err     error
+}
 
 // NewMock builds the mock runner.
-func NewMock() *Mock { return &Mock{} }
+func NewMock() *Mock { return &Mock{out: map[string]mockResult{}} }
 
 var failMarkerRE = regexp.MustCompile(`\[mock-fail:([a-z]+):([0-9]+)\]`)
 
@@ -64,11 +94,39 @@ func failAttempts(body, stage string) int {
 	return 0
 }
 
-// Run implements Runner: synchronous deterministic artifacts, with the
-// [mock-fail:<stage>:<n>] body hook for testing failure paths.
-func (m *Mock) Run(_ context.Context, req Request) (map[string]any, error) {
+// Start implements Runner: computes the deterministic outcome and stores
+// it under the runID (re-Starting the same runID overwrites — the engine
+// retries a stage with a fresh run row, but a reused id is last-write-
+// wins). It returns nil for any accepted request, even when the stored
+// outcome will be a failure: the failure is delivered by Poll.
+func (m *Mock) Start(_ context.Context, req Request) error {
+	outcome, art, err := mockRun(req)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.out[req.RunID] = mockResult{outcome: outcome, art: art, err: err}
+	return nil
+}
+
+// Poll implements Runner: idempotent state report of a started run. An
+// unknown runID (never started, or state lost after a restart) returns an
+// error with OutcomeRunning — the engine re-polls and the deadline sweep
+// is the safety net.
+func (m *Mock) Poll(_ context.Context, runID string) (Outcome, map[string]any, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	res, ok := m.out[runID]
+	if !ok {
+		return OutcomeRunning, nil, fmt.Errorf("mock runner: unknown run %q (never started or state lost after restart)", runID)
+	}
+	return res.outcome, res.art, res.err
+}
+
+// mockRun applies the deterministic S4 outcome logic: the fail-marker
+// hook fails the attempt, otherwise every stage produces its schema-valid
+// artifact.
+func mockRun(req Request) (Outcome, map[string]any, error) {
 	if n := failAttempts(req.SeedBodyMD, req.Stage); n > 0 && req.Attempt <= n {
-		return nil, fmt.Errorf("mock runner: forced failure of stage %s (attempt %d of %d)", req.Stage, req.Attempt, n)
+		return OutcomeFailed, nil, fmt.Errorf("mock runner: forced failure of stage %s (attempt %d of %d)", req.Stage, req.Attempt, n)
 	}
 	switch req.Stage {
 	case models.StageIdeate:
@@ -76,11 +134,11 @@ func (m *Mock) Run(_ context.Context, req Request) (map[string]any, error) {
 		if req.SeedBodyMD != "" {
 			spec += "\n" + req.SeedBodyMD + "\n"
 		}
-		return map[string]any{"specification_md": spec}, nil
+		return OutcomeSucceeded, map[string]any{"specification_md": spec}, nil
 	case models.StagePlan:
-		return map[string]any{"plan_md": "## Plan\n\nDeliver " + req.SeedTitle + " through the five stages."}, nil
+		return OutcomeSucceeded, map[string]any{"plan_md": "## Plan\n\nDeliver " + req.SeedTitle + " through the five stages."}, nil
 	default:
-		return map[string]any{
+		return OutcomeSucceeded, map[string]any{
 			"summary": fmt.Sprintf("%s stage completed for %q (attempt %d)", req.Stage, req.SeedTitle, req.Attempt),
 		}, nil
 	}
