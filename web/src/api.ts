@@ -257,6 +257,50 @@ export interface RoutineRun {
   error?: string
 }
 
+// ---------- M2 execution types (S8 timeline) ----------
+
+export interface Run {
+  id: string
+  seed_id: string
+  stage: string
+  attempt: number
+  status: string
+  k8s_namespace?: string | null
+  k8s_pod?: string | null
+  model?: string | null
+  agent_id?: string | null
+  started_at?: string | null
+  finished_at?: string | null
+  // Non-NULL only on scan-validated succeeded runs (the run.output
+  // invariant): failed/stopped/timeout runs carry NULL and their
+  // diagnostics live in the run events instead.
+  output?: Record<string, unknown> | null
+  created_at: string
+}
+
+export interface RunEvent {
+  id: number
+  run_id: string
+  kind: string
+  // Free-form per kind (log/stage_output: {message}; error: {error};
+  // artifact: the artefact map; approval_*: decision fields).
+  payload?: Record<string, unknown> | null
+  created_at: string
+}
+
+export interface RunApproval {
+  id: string
+  run_id: string
+  stage: string
+  status: string
+  requested_by?: string | null
+  decided_by?: string | null
+  justification?: string | null
+  decision_note?: string | null
+  decided_at?: string | null
+  timeout_at: string
+}
+
 export interface WorkspaceSettings {
   default_policy_definition_id: string | null
 }
@@ -457,6 +501,12 @@ export const api = {
     stage: (projectId: string, id: string) => post<{ seed: Seed }>(`/projects/${projectId}/seeds/${id}/stage`),
     stop: (projectId: string, id: string) => post<{ seed: Seed }>(`/projects/${projectId}/seeds/${id}/stop`),
     close: (projectId: string, id: string) => post<{ seed: Seed }>(`/projects/${projectId}/seeds/${id}/close`),
+    runs: (projectId: string, seedId: string) =>
+      get<{ runs: Run[] }>(`/projects/${projectId}/seeds/${seedId}/runs`),
+    runEvents: (projectId: string, seedId: string, runId: string) =>
+      get<{ events: RunEvent[] }>(`/projects/${projectId}/seeds/${seedId}/runs/${runId}/events`),
+    runApprovals: (projectId: string, seedId: string, runId: string) =>
+      get<{ approvals: RunApproval[] }>(`/projects/${projectId}/seeds/${seedId}/runs/${runId}/approvals`),
     tasks: {
       list: (projectId: string, seedId: string) =>
         get<{ tasks: SeedTask[] }>(`/projects/${projectId}/seeds/${seedId}/tasks`),

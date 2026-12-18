@@ -7,6 +7,7 @@ import { Link, useParams } from 'react-router-dom'
 import { api, type SeedTask } from '../api'
 import { useMe } from '../lib/hooks'
 import { ErrorBanner, Field, Spinner } from '../components/ui'
+import SeedTimeline from '../components/SeedTimeline'
 import { StatusChip } from './Project'
 
 const STAGES = ['ideate', 'plan', 'execute', 'review', 'merge']
@@ -57,6 +58,7 @@ export default function SeedPage() {
     qc.invalidateQueries({ queryKey: ['seed', projectId, seedId] })
     qc.invalidateQueries({ queryKey: ['project-seeds', projectId] })
     qc.invalidateQueries({ queryKey: ['seed-tasks', projectId, seedId] })
+    qc.invalidateQueries({ queryKey: ['seed-runs', projectId, seedId] })
   }
 
   const save = useMutation({
@@ -200,6 +202,8 @@ export default function SeedPage() {
           {s.id} · created by {s.created_by ?? '—'} · policy def {s.policy_definition_id ?? '—'}
         </p>
       </Card>
+
+      <SeedTimeline projectId={projectId!} seedId={seedId!} />
 
       <h2 className="mb-3 flex items-center justify-between text-[15px] font-semibold">
         <span>Tasks <span className="text-zinc-400">({tasks.length})</span></span>

@@ -262,6 +262,15 @@ Follow-ups de revue S5-c1 (backlog, horodatés) :
 
 - API : `GET /seeds/{id}/runs`, `GET /runs/{id}/events`, endpoints approvals
   (S4), `GET /approvals?status=pending`.
+- **Livré (S8a+S8b)** : API nichée sous le projet —
+  `GET /projects/{id}/seeds/{seedId}/runs`, `.../runs/{runId}/events`
+  (pagination keyset `?after=`/`?limit=`, cap 500/1000) et
+  `.../runs/{runId}/approvals` ; scan secret des payloads d'événements au
+  write (review M-1) ; console : page Seed = timeline (runs par stage,
+  événements, artefacts, approvals, auto-refresh tant qu'un run vit).
+  Le lien PR attend S7 (pas de PR en MVP mock) ; la file approvals, les
+  routines, les repos, les providers, la memory et les sessions restent
+  à venir.
 - Console :
   - **Seed detail** : timeline par stage (runs, événements, artefacts,
     lien PR), badges d'état M2 (`running`, `awaiting_approval`, `merged`) ;

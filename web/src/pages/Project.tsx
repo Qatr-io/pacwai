@@ -17,6 +17,11 @@ const STATUS_STYLE: Record<string, string> = {
   stopped: 'bg-zinc-200/70 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400',
   closed: 'bg-zinc-200/70 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400',
   merged: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+  // Run statuses (S8 timeline) — the same chip renders seeds and runs.
+  pending: 'bg-zinc-200/70 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400',
+  preparing: 'bg-amber-500/10 text-amber-700 dark:text-amber-300',
+  succeeded: 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+  timeout: 'bg-orange-500/10 text-orange-700 dark:text-orange-300',
 }
 
 function StatusChip({ status }: { status: string }) {
