@@ -104,16 +104,22 @@ value persisted in the existing Secret, else a fresh random one.
 
 {{/*
 PACWAI_DB_URL: bundled Postgres DSN or the provided external URL.
+Takes (dict "Root" . "Pass" <rendered password>) — the password is
+rendered ONCE by the caller and passed in: calling
+pacwai.postgresPassword from two templates would generate TWO different
+random passwords on a fresh install (randAlphaNum per call), leaving
+Postgres initdb'd with one and the DSN carrying the other — the bundled
+stack would never authenticate (found by the first kind deployment).
 */}}
 {{- define "pacwai.dbUrl" -}}
-{{- if .Values.postgres.enabled -}}
-{{- $pass := include "pacwai.postgresPassword" . -}}
-{{- printf "postgres://%s:%s@%s-postgres:%v/%s?sslmode=disable" .Values.postgres.user $pass (include "pacwai.fullname" .) .Values.postgres.port .Values.postgres.database -}}
+{{- $root := .Root -}}
+{{- if $root.Values.postgres.enabled -}}
+{{- printf "postgres://%s:%s@%s-postgres:%v/%s?sslmode=disable" $root.Values.postgres.user .Pass (include "pacwai.fullname" $root) $root.Values.postgres.port $root.Values.postgres.database -}}
 {{- else -}}
-{{- if not .Values.postgres.external.url -}}
+{{- if not $root.Values.postgres.external.url -}}
 {{- fail "pacwai: postgres.external.url is required when postgres.enabled=false" -}}
 {{- else -}}
-{{- .Values.postgres.external.url -}}
+{{- $root.Values.postgres.external.url -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

@@ -190,10 +190,18 @@ pod vivant, env = exactement GSA/API/RUN/STAGE, coordonnées DB, 10 logs
 + 5 artifacts ; scénario B 15/15 — scan E2E : `secret scan failed:
 aws_access_key@L5` sans fragment, `run.output` NULL ×3, seed bloqué
 après budget, ideate/plan intouchés, `blocked_reason` redacté.
-**kindnetd n'applique PAS les NetworkPolicies** : la FORME est vérifiée
-sur kind, l'enforcement = checklist cluster réel (Calico/Cilium). RBAC
-kind = cluster-admin ; le SA+Role de prod (verbs namespaces/netpols/pods
-get/create/delete) reste backlog pré-S7.
+**Correction (Deploy-1, 2026-12-18)** : kindnet *applique bien* les
+NetworkPolicies (table nft `kindnet-network-policies` + file userspace
+kindnetd ; bypass `meta skuid 0` pour le trafic root). L'enforcement a
+été observé sur kind : un pod de run (uid 65534) voyait ses SYN droppés
+(timeout) quand l'IP backend DNATée n'était pas dans les CIDRs egress,
+tandis qu'un pod témoin root passait (skuid 0). Conséquence pour
+`runner.k8s.egressCidrs` : quand `apiUrl` est un Service in-cluster, il
+faut y inclure le **CIDR Pods du cluster** (ici `10.244.0.0/24`, pas le
+bridge docker `172.19.0.0/16`) — kube-proxy DNAT le ClusterIP vers l'IP
+du pod backend *avant* que la policy ne voie le paquet. Le RBAC runner
+n'est plus un backlog : le chart fournit ClusterRole+ClusterRoleBinding
+(`runner.rbac`, verbs namespaces/netpols/pods get/create/delete).
 
 Follow-ups de revue S5-c1 (backlog, horodatés) :
 - **AVANT S7 (requis)** : `sanitizeSlug` n'est pas injectif sur les slugs

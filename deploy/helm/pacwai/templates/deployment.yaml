@@ -14,6 +14,11 @@ spec:
     metadata:
       labels:
         {{- include "pacwai.selectorLabels" . | nindent 8 }}
+        # Distinguishes the server pods from the bundled postgres pods,
+        # which share the selectorLabels (the postgres Service scopes
+        # itself with component: postgres; the main Service scopes itself
+        # with this label — without it the Service also selects postgres).
+        app.kubernetes.io/component: server
       {{- with .Values.podAnnotations }}
       annotations:
         {{- toYaml . | nindent 8 }}

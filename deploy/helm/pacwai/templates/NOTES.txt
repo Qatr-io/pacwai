@@ -20,3 +20,9 @@ pacwai {{ .Chart.AppVersion }} has been deployed ({{ .Values.replicaCount }} rep
 3. No ingress is configured — use the port-forward above, or re-run
    with --set ingress.enabled=true (plus hosts/tls) for a permanent URL.
 {{- end }}
+{{- if eq .Values.runner.mode "k8s" }}
+4. Runner mode k8s: run pods land in {{ .Values.runner.k8s.namespacePrefix }}-<workspace-slug>
+   namespaces. Inspect them with:
+
+   kubectl get pods --all-namespaces -l app=pacwai
+{{- end }}

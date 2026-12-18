@@ -1,0 +1,42 @@
+{{- if and (eq .Values.runner.mode "k8s") .Values.runner.rbac.create }}
+{{/*
+Runner RBAC (M2 S5/S8 deploy): the control-plane SA needs cross-namespace
+verbs — the runner creates one namespace + NetworkPolicy + pod per run
+namespace (pacwai-<workspace-slug>), OUTSIDE the release namespace, so a
+namespaced Role cannot express it. Verbs mirror the runner's exact API
+calls (internal/runner/k8s.go): namespaces get/create, networkpolicies
+create (AlreadyExists tolerated), pods get/create/delete (start, poll,
+stop/timeout supersede).
+*/}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "pacwai.fullname" . }}-runner
+  labels:
+    {{- include "pacwai.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "create"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "pacwai.fullname" . }}-runner
+  labels:
+    {{- include "pacwai.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "pacwai.fullname" . }}-runner
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "pacwai.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

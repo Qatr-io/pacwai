@@ -14,3 +14,6 @@ spec:
       protocol: TCP
   selector:
     {{- include "pacwai.selectorLabels" . | nindent 4 }}
+    # Exclude the bundled postgres pods (they share the selectorLabels;
+    # they carry component: postgres instead).
+    app.kubernetes.io/component: server

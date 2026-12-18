@@ -84,11 +84,49 @@ podSecurityContext:
 containerSecurityContext: {}
 
 serviceAccount:
-  create: false
+  # The K8s runner acts through this SA (in-cluster config): the chart's
+  # ClusterRole (runner.rbac) grants its verbs. Set false + name to bind
+  # an existing SA instead.
+  create: true
   name: ""
   annotations: {}
-# M2 (S5 runner) will need a ServiceAccount with per-workspace namespace
-# permissions — enable/extend then.
+
+# --- Runner (M2 S5) -----------------------------------------------------------
+# mock = in-process deterministic runner (dev/CI/smoke); k8s = one
+# sandboxed pod per run (the SDLC execution mode). k8s fails fast at
+# startup unless prepareImage, agentImage and apiUrl are set.
+runner:
+  mode: mock
+  k8s:
+    # Per-workspace namespace prefix: runs land in <prefix>-<slug>.
+    namespacePrefix: pacwai
+    # Stub images (S5-c3) — the real agent images replace them in S7.
+    prepareImage: ""
+    agentImage: ""
+    # Pod-reachable control-plane URL the pods report through (a pod's
+    # only credential is its run-scoped GSA token). In-cluster example:
+    # http://<fullname>.<namespace>.svc:<service.port>
+    apiUrl: ""
+    # Extra egress CIDRs the run pods may reach (the generated NetworkPolicy
+    # always allows DNS :53 UDP/TCP). When apiUrl points at an in-cluster
+    # Service, include BOTH the cluster's Service AND Pod CIDRs: kube-proxy
+    # DNATs the Service ClusterIP to the backend pod IP *before* the policy
+    # sees the packet, so a Service-CIDR-only allowlist silently drops the
+    # run pods' reports (SYN timeouts). On kind the Pod CIDR is the node's
+    # podCIDR (e.g. 10.244.0.0/24) — NOT the docker bridge (172.19.0.0/16).
+    # Trade-off: allowing the Pod CIDR lets run pods reach any cluster pod.
+    egressCidrs: []
+    # Stub-only knob (S5-c3): pods emit a secret-carrying diff so the
+    # server-side scan can be verified end-to-end. Dies with the stub
+    # in S7 — never enable against real agents.
+    stubEmitSecret: false
+  rbac:
+    # ClusterRole + ClusterRoleBinding granting the control-plane SA the
+    # runner's verbs: namespaces get/create (cluster-scoped resource),
+    # networkpolicies create, pods get/create/delete. The runner creates
+    # per-workspace namespaces and pods OUTSIDE the release namespace, so
+    # this cannot be a namespaced Role.
+    create: true
 
 ingress:
   enabled: false
