@@ -41,6 +41,10 @@ func (h *Handler) Routes() http.Handler {
 					r.Get("/", h.InstanceListPolicyDefs)
 					r.Post("/", h.InstanceCreatePolicyDef)
 				})
+				r.Route("/model-providers", func(r chi.Router) {
+					r.Get("/", h.InstanceListModelProviders)
+					r.Post("/", h.InstanceCreateModelProvider)
+				})
 			})
 
 			r.Route("/workspaces/{ref}", func(r chi.Router) {
@@ -63,6 +67,10 @@ func (h *Handler) Routes() http.Handler {
 				r.Route("/policy-definitions", func(r chi.Router) {
 					r.Get("/", h.ListWSPolicyDefs)
 					r.Post("/", h.CreateWSPolicyDef)
+				})
+				r.Route("/model-providers", func(r chi.Router) {
+					r.Get("/", h.ListWSModelProviders)
+					r.Post("/", h.CreateWSModelProvider)
 				})
 				r.Route("/agents", func(r chi.Router) {
 					r.Get("/", h.ListWSAgents)
@@ -110,6 +118,12 @@ func (h *Handler) Routes() http.Handler {
 					r.Put("/", h.UpsertBundleStageRule)
 					r.Delete("/", h.DeleteBundleStageRule)
 				})
+			})
+
+			r.Route("/model-providers/{id}", func(r chi.Router) {
+				r.Get("/", h.GetModelProvider)
+				r.Patch("/", h.PatchModelProvider)
+				r.Delete("/", h.DeleteModelProvider)
 			})
 
 			r.Route("/agents/{id}", func(r chi.Router) {

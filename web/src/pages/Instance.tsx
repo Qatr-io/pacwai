@@ -2,11 +2,12 @@ import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button, Card } from '@heroui/react'
 import { Modal } from '../components/Modal'
-import { Boxes, GitBranch, Plus, Shield, Users } from 'lucide-react'
+import { Boxes, Cpu, GitBranch, Plus, Shield, Users } from 'lucide-react'
 import { api } from '../api'
 import { useMe } from '../lib/hooks'
 import { ErrorBanner, Field, Spinner } from '../components/ui'
 import { PoliciesSection } from '../components/PolicyDefs'
+import { ProvidersSection } from '../components/Providers'
 
 export default function InstancePage() {
   const { user } = useMe()
@@ -24,10 +25,17 @@ export default function InstancePage() {
     queryKey: ['policy-defs', 'instance'],
     queryFn: () => api.instance.policyDefs.list(),
   })
+  const { data: iProviders } = useQuery({
+    // 'instance-scope' (not 'instance') so a workspace literally named
+    // "instance" cannot collide with this page's query key.
+    queryKey: ['model-providers', 'instance-scope'],
+    queryFn: () => api.instance.providers.list(),
+  })
 
   const [createUserOpen, setCreateUserOpen] = useState(false)
   const [createWsOpen, setCreateWsOpen] = useState(false)
   const [createDefOpen, setCreateDefOpen] = useState(false)
+  const [createProvOpen, setCreateProvOpen] = useState(false)
   const [cu, setCu] = useState({ email: '', password: '', display_name: '', org_role: 'member' })
   const [cw, setCw] = useState({ name: '', slug: '' })
   const [err, setErr] = useState('')
@@ -173,6 +181,26 @@ export default function InstancePage() {
       <p className="mt-2 text-[12px] text-zinc-400">
         Instance definitions are visible from every workspace. Per-stage agent bindings
         use workspace agents — edit them from a workspace if needed.
+      </p>
+
+      <h2 className="mb-3 mt-8 flex items-center justify-between text-[15px] font-semibold">
+        <span className="flex items-center gap-2">
+          <Cpu size={15} /> AI providers
+        </span>
+        <Button size="sm" variant="secondary" onPress={() => setCreateProvOpen(true)}>
+          <Plus size={14} /> New provider
+        </Button>
+      </h2>
+      <ProvidersSection
+        providers={iProviders?.model_providers ?? []}
+        onCreate={(d) => api.instance.providers.create(d)}
+        createOpen={createProvOpen}
+        setCreateOpen={setCreateProvOpen}
+      />
+      <p className="mt-2 text-[12px] text-zinc-400">
+        Instance-level AI gateway endpoints. The runner resolves the workspace default
+        first, then falls back to the instance default. API keys are stored encrypted
+        and shown once at creation.
       </p>
 
       <Modal isOpen={createUserOpen} onClose={() => setCreateUserOpen(false)} title="Create user">

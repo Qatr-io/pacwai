@@ -117,6 +117,25 @@ type PolicyDefinition struct {
 	CreatedAt   any     `json:"created_at"`
 }
 
+// NewModelProviderID / NewRepoID / ... generate prefixed IDs.
+func NewModelProviderID() string { return newDomainID("mp") }
+
+// ModelProvider is an AI gateway endpoint configuration (M2 S1).
+// WorkspaceID nil = instance-level. APIKeyEncrypted holds the AES-256-GCM
+// blob; the plaintext key is returned once at creation/rotation and never
+// in list/get responses (json:"-" keeps it out of every serialization).
+type ModelProvider struct {
+	ID              string  `json:"id"`
+	WorkspaceID     *string `json:"workspace_id"`
+	Name            string  `json:"name"`
+	Slug            string  `json:"slug"`
+	IsDefault       bool    `json:"is_default"`
+	BaseURL         string  `json:"base_url"`
+	APIKeyEncrypted []byte  `json:"-"`
+	CreatedBy       *string `json:"created_by"`
+	CreatedAt       any     `json:"created_at"`
+}
+
 // Policy is one stage rule of a definition (bundle level, project_id nil)
 // or a project override (project_id set). NULL rule fields inherit.
 type Policy struct {

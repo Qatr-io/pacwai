@@ -186,6 +186,18 @@ export interface BundleStage {
   rule: Policy | null
 }
 
+export interface ModelProvider {
+  id: string
+  workspace_id: string | null
+  name: string
+  slug: string
+  is_default: boolean
+  base_url: string
+  api_key_set: boolean
+  created_by: string | null
+  created_at: string
+}
+
 export interface Seed {
   id: string
   project_id: string
@@ -336,6 +348,11 @@ export const api = {
       create: (data: { name: string; slug: string; is_default?: boolean }) =>
         post<{ policy_definition: PolicyDefinition }>('/instance/policy-definitions', data),
     },
+    providers: {
+      list: () => get<{ model_providers: ModelProvider[] }>('/instance/model-providers'),
+      create: (data: { name: string; slug: string; base_url: string; api_key: string; is_default?: boolean }) =>
+        post<{ model_provider: ModelProvider; api_key: string }>('/instance/model-providers', data),
+    },
   },
 
   projects: {
@@ -415,6 +432,16 @@ export const api = {
       projectDelete: (projectId: string, defId: string, stage: string) =>
         del<{ ok: boolean }>(`/projects/${projectId}/policy-definitions/${defId}/stages/${stage}`),
     },
+  },
+
+  providers: {
+    wsList: (ref: string) => get<{ model_providers: ModelProvider[] }>(`/workspaces/${ref}/model-providers`),
+    wsCreate: (ref: string, data: { name: string; slug: string; base_url: string; api_key: string; is_default?: boolean }) =>
+      post<{ model_provider: ModelProvider; api_key: string }>(`/workspaces/${ref}/model-providers`, data),
+    get: (id: string) => get<{ model_provider: ModelProvider }>(`/model-providers/${id}`),
+    patch: (id: string, data: { name?: string; base_url?: string; api_key?: string; is_default?: boolean }) =>
+      patch<{ model_provider: ModelProvider; api_key?: string }>(`/model-providers/${id}`, data),
+    delete: (id: string) => del<{ ok: boolean }>(`/model-providers/${id}`),
   },
 
   seeds: {

@@ -53,7 +53,10 @@ func run() error {
 	}
 
 	svc := org.New(pool)
-	dom := domain.New(pool)
+	dom, err := domain.New(pool, cfg.SecretKey)
+	if err != nil {
+		return err
+	}
 	sessions := auth.NewSessions(cfg.SecretKey, cfg.SessionTTL)
 	authenticator := auth.NewAuthenticator(sessions, svc.LookupPAT)
 	handler := api.New(pool, svc, dom, authenticator, sessions, cfg)

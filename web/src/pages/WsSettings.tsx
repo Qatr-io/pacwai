@@ -23,17 +23,23 @@ export default function WsSettingsPage() {
     queryFn: () => api.policyDefs.wsList(slug!),
     enabled: !!slug,
   })
+  const { data: provsData } = useQuery({
+    queryKey: ['model-providers', slug],
+    queryFn: () => api.providers.wsList(slug!),
+    enabled: !!slug && (data?.role === 'admin' || user.org_role === 'admin'),
+  })
 
   const [name, setName] = useState<string | null>(null)
   const [status, setStatus] = useState<string | null>(null)
   const [defId, setDefId] = useState<string | null>(null)
+  const [provId, setProvId] = useState<string | null>(null)
   const [err, setErr] = useState('')
   const [saved, setSaved] = useState(false)
 
   const isWsAdmin = data?.role === 'admin' || user.org_role === 'admin'
 
   const save = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       const ws = data!.workspace
       const payload: { name?: string; status?: string; settings?: WorkspaceSettings } = {}
       const nextName = name ?? ws.name
@@ -45,20 +51,37 @@ export default function WsSettingsPage() {
       if (nextDef !== curDef) {
         payload.settings = { default_policy_definition_id: nextDef }
       }
+      // Default AI provider: promote/demote via the provider endpoint.
+      const wsProviders = provsData?.model_providers ?? []
+      const curProv = wsProviders.find((p) => p.is_default)?.id ?? ''
+      const nextProv = provId ?? curProv
+      if (nextProv !== curProv) {
+        if (nextProv === '') {
+          if (curProv) await api.providers.patch(curProv, { is_default: false })
+        } else {
+          await api.providers.patch(nextProv, { is_default: true })
+        }
+      }
       return api.workspaces.patch(slug!, payload)
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['workspace', slug] })
+      qc.invalidateQueries({ queryKey: ['model-providers', slug] })
       setErr('')
       setSaved(true)
       setTimeout(() => setSaved(false), 1500)
       setName(null)
       setStatus(null)
       setDefId(null)
+      setProvId(null)
     },
     onError: (e) => {
       setErr(e instanceof Error ? e.message : 'Request failed')
       setSaved(false)
+      // The provider-default switch may have applied before the workspace
+      // patch failed — resync so the selector never shows stale state.
+      qc.invalidateQueries({ queryKey: ['model-providers', slug] })
+      qc.invalidateQueries({ queryKey: ['workspace', slug] })
     },
   })
 
@@ -139,6 +162,29 @@ export default function WsSettingsPage() {
           <p className="mt-1.5 text-[12px] text-zinc-400">
             New seeds that do not pick a definition explicitly use this one.
             {defs.length === 0 && ' Create a policy definition first.'}
+          </p>
+        </div>
+
+        <div className="border-t border-zinc-100 pt-4 dark:border-zinc-800">
+          <p className="mb-1.5 text-[12px] font-semibold uppercase tracking-wider text-zinc-400">AI provider</p>
+          <Field label="Default model provider">
+            <select
+              className="pw-input"
+              value={provId ?? (provsData?.model_providers ?? []).find((p) => p.is_default)?.id ?? ''}
+              onChange={(e) => setProvId(e.target.value)}
+              disabled={!isWsAdmin}
+            >
+              <option value="">Instance default</option>
+              {(provsData?.model_providers ?? []).map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <p className="mt-1.5 text-[12px] text-zinc-400">
+            Stage runs use this workspace provider; “Instance default” falls back to the
+            instance-level provider (Instance admin → AI providers).
           </p>
         </div>
 

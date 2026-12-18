@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Qatr-io/pacwai/internal/crypto"
 	"github.com/Qatr-io/pacwai/internal/models"
 	"github.com/Qatr-io/pacwai/internal/org"
 )
@@ -26,11 +27,19 @@ var repoURLRE = regexp.MustCompile(`^https?://`)
 
 // Service implements the SDLC domain.
 type Service struct {
-	pool *pgxpool.Pool
+	pool   *pgxpool.Pool
+	encKey []byte
 }
 
-// New builds the domain service.
-func New(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
+// New builds the domain service. secretKey derives the AES key used to
+// encrypt stored secrets at rest (model provider API keys, M2 S1).
+func New(pool *pgxpool.Pool, secretKey string) (*Service, error) {
+	key, err := crypto.KeyFromSecret(secretKey)
+	if err != nil {
+		return nil, err
+	}
+	return &Service{pool: pool, encKey: key}, nil
+}
 
 // ---------- projects ----------
 
