@@ -424,6 +424,32 @@ ck 5 "$(sqlq "SELECT count(*) FROM run WHERE seed_id='$SDA1' AND status='succeed
 ck 5 "$(sqlq "SELECT count(*) FROM run_event e JOIN run r ON r.id=e.run_id WHERE r.seed_id='$SDA1' AND e.kind='artifact'")" "five artifact events"
 echo "$R" | grep -q '"specification":"## Specification' && ck y y "ideate wrote the specification" || ck y n "spec: $R"
 
+# --- A2. S8 timeline reads: seed runs, run events, run approvals ---
+RL=$(curl -s -b "$A" $B/projects/$PRJID/seeds/$SDA1/runs)
+ck 5 "$(echo "$RL" | grep -o '"id":"run_[^"]*"' | wc -l)" "timeline: five runs listed"
+ck ideate "$(echo "$RL" | grep -o '"stage":"[a-z]*"' | head -1 | cut -d'"' -f4)" "timeline: oldest first (ideate)"
+ck merge "$(echo "$RL" | grep -o '"stage":"[a-z]*"' | tail -1 | cut -d'"' -f4)" "timeline: newest last (merge)"
+ck 5 "$(echo "$RL" | grep -o '"status":"succeeded"' | wc -l)" "timeline: all succeeded"
+RUN1=$(echo "$RL" | grep -o '"id":"run_[^"]*"' | head -1 | cut -d'"' -f4)
+echo "$RL" | grep -q '"specification_md"' && ck y y "timeline: succeeded run carries output" || ck y n "list: $RL"
+EV=$(curl -s -b "$A" $B/projects/$PRJID/seeds/$SDA1/runs/$RUN1/events)
+ck 1 "$(echo "$EV" | grep -o '"kind":"artifact"' | wc -l)" "events: one artifact event (mock mode)"
+echo "$EV" | grep -q '"payload":{"specification_md"' && ck y y "events: artifact payload parsed" || ck y n "payload: $EV"
+# Keyset pagination (S8 review M-2): limit caps the page, after=<id>
+# pages past it, garbage is a 422.
+EV1=$(curl -s -b "$A" "$B/projects/$PRJID/seeds/$SDA1/runs/$RUN1/events?limit=1")
+ck 1 "$(echo "$EV1" | grep -o '"kind":"artifact"' | wc -l)" "events: limit=1 caps the page"
+LASTID=$(echo "$EV1" | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
+EVA=$(curl -s -b "$A" "$B/projects/$PRJID/seeds/$SDA1/runs/$RUN1/events?after=$LASTID")
+ck '{"events":[]}' "$(echo "$EVA" | tr -d ' \n')" "events: after=<last id> pages past"
+ck 422 "$(code -b "$A" "$B/projects/$PRJID/seeds/$SDA1/runs/$RUN1/events?limit=abc")" "events: invalid limit -> 422"
+FOREIGN=$(sqlq "SELECT r.id FROM run r JOIN seed s ON s.id=r.seed_id WHERE s.id<>'$SDA1' ORDER BY r.created_at LIMIT 1")
+ck 404 "$(code -b "$A" $B/projects/$PRJID/seeds/$SDA1/runs/$FOREIGN/events)" "events: foreign-seed run 404s"
+ck 404 "$(code -b "$A" $B/projects/$PRJID/seeds/$SDA1/runs/run_nope/events)" "events: unknown run 404s"
+ck 200 "$(code -b "$U2" $B/projects/$PRJID/seeds/$SDA1/runs)" "timeline: project member reads"
+AP=$(curl -s -b "$A" $B/projects/$PRJID/seeds/$SDA1/runs/$RUN1/approvals)
+ck '{"approvals":[]}' "$(echo "$AP" | tr -d ' \n')" "approvals: ungated run has none"
+
 # --- B. ideate gate: spec editable until approved, then locked; no self-approval ---
 SDB=$(mkseed "S4 Gate" "gate body" "$PDL5" "draft spec")
 [ -n "$SDB" ] && ck y y "gate seed created" || ck y n "mkseed: $R"
@@ -459,6 +485,10 @@ ck 200 "$(code -b "$U2" -X POST -H "$J" -d '{}' $B/approvals/$AID/approve)" "dev
 if wait_seed_status "$SDC" merged; then ck y y "review-approved seed merged"; else ck y n "merge: $(seedStatus "$SDC")"; fi
 ck approved "$(sqlq "SELECT status FROM approval WHERE id='$AID'")" "approval resolved: approved"
 ck 1 "$(sqlq "SELECT count(*) FROM approval_decision WHERE approval_id='$AID'")" "one decision recorded"
+RVID=$(sqlq "SELECT run_id FROM approval WHERE id='$AID'")
+APC=$(curl -s -b "$A" $B/projects/$PRJID/seeds/$SDC/runs/$RVID/approvals)
+echo "$APC" | grep -q "\"id\":\"$AID\"" && ck y y "run approvals: gate history lists it" || ck y n "approvals: $APC"
+echo "$APC" | grep -q '"status":"approved"' && ck y y "run approvals: resolved status" || ck y n "status: $APC"
 
 # --- D. min_approvers=2 quorum ---
 SDD=$(mkseed "S4 Two" "two body" "$PDL8")
@@ -527,6 +557,15 @@ if wait_seed_status "$SDH" blocked; then ck y y "execute failures block the seed
 R=$(curl -s -b "$A" $B/projects/$PRJID/seeds/$SDH)
 echo "$R" | grep -q '"blocked_reason":"stage execute failed after 3 attempt' && ck y y "blocked_reason records stage+attempts" || ck y n "reason: $R"
 ck 3 "$(sqlq "SELECT count(*) FROM run WHERE seed_id='$SDH' AND stage='execute' AND status='failed'")" "three failed execute attempts"
+# S8 timeline on a blocked seed: failed runs carry the error event and NO
+# output (the run.output invariant — failed output is un-scanned content).
+RLH=$(curl -s -b "$A" $B/projects/$PRJID/seeds/$SDH/runs)
+echo "$RLH" | grep -q '"output":null' && ck y y "timeline: failed runs carry no output" || ck y n "list: $RLH"
+FAILRUN=$(sqlq "SELECT id FROM run WHERE seed_id='$SDH' AND status='failed' ORDER BY attempt LIMIT 1")
+EVH=$(curl -s -b "$A" $B/projects/$PRJID/seeds/$SDH/runs/$FAILRUN/events)
+echo "$EVH" | grep -q '"kind":"error"' && ck y y "timeline: failed run carries error event" || ck y n "events: $EVH"
+echo "$EVH" | grep -q 'forced failure of stage execute' && ck y y "timeline: error payload visible" || ck y n "payload: $EVH"
+ck 0 "$(echo "$EVH" | grep -o '"kind":"artifact"' | wc -l)" "timeline: failed run has no artifact event"
 ck 200 "$(code -b "$A" -X POST $B/projects/$PRJID/seeds/$SDH/retry)" "maintainer retries"
 if wait_seed_status "$SDH" merged; then ck y y "retried seed merged"; else ck y n "merge: $(seedStatus "$SDH")"; fi
 ck 1 "$(sqlq "SELECT count(*) FROM run WHERE seed_id='$SDH' AND stage='execute' AND status='succeeded'")" "attempt 4 succeeded"
@@ -590,6 +629,12 @@ ck 201 "$(code -c "$EXT" -H "$J" -d '{"email":"ext@example.com","password":"pass
 ck 404 "$(code -b "$EXT" "$B/workspaces/acme/approvals")" "non-member lists ws approvals -> 404"
 AID=$(sqlq "SELECT id FROM approval ORDER BY id LIMIT 1")
 ck 404 "$(code -b "$EXT" -X POST -H "$J" -d '{}' $B/approvals/$AID/approve)" "non-member decides -> 404"
+# S8 timeline routes: the same opaque 404 for a non-workspace-member on
+# all three reads (projectScope runs before anything else).
+RUNX=$(sqlq "SELECT id FROM run WHERE seed_id='$SDA1' LIMIT 1")
+ck 404 "$(code -b "$EXT" $B/projects/$PRJID/seeds/$SDA1/runs)" "timeline: non-member runs -> 404"
+ck 404 "$(code -b "$EXT" $B/projects/$PRJID/seeds/$SDA1/runs/$RUNX/events)" "timeline: non-member events -> 404"
+ck 404 "$(code -b "$EXT" $B/projects/$PRJID/seeds/$SDA1/runs/$RUNX/approvals)" "timeline: non-member approvals -> 404"
 # dev5: workspace member, NOT a member of the private project -> the list
 # stays 200 but hides the private project's approvals (ada, admin, sees them).
 U5=/tmp/smoke_m2_u5; rm -f "$U5"
@@ -718,6 +763,13 @@ else
   ck 404 "$(code -X POST -H "Authorization: Bearer $TOK404" -H "$J" -d '{"output":{"summary":"x"}}' $B/internal/runs/$GHOST404/artifact)" "nonexistent run: artifact -> 404"
   ck 200 "$(code -X POST -H "Authorization: Bearer $TOK" -H "$J" -d '{"kind":"log","payload":{"msg":"pod log line"}}' $B/internal/runs/$GHOST/events)" "valid token: event"
   ck 1 "$(sqlq "SELECT count(*) FROM run_event WHERE run_id='$GHOST' AND kind='log' AND payload->>'msg'='pod log line'")" "event landed in the timeline"
+  # S8 review M-1: the timeline read surface made pod-reported payloads
+  # API-readable, so the write path secret-scans them — a secret-carrying
+  # log line is rejected (422, redacted message) and NOT stored; the run
+  # keeps going (fail-closed on the line, not the run).
+  ck 422 "$(code -X POST -H "Authorization: Bearer $TOK" -H "$J" -d '{"kind":"log","payload":{"message":"aws_key = AKIAIOSFODNN7EXAMPLE"}}' $B/internal/runs/$GHOST/events)" "secret log payload -> 422"
+  ck 0 "$(sqlq "SELECT count(*) FROM run_event WHERE run_id='$GHOST' AND payload::text LIKE '%AKIA%'")" "secret payload not stored"
+  ck 200 "$(code -X POST -H "Authorization: Bearer $TOK" -H "$J" -d '{"kind":"log","payload":{"message":"still logging after a rejection"}}' $B/internal/runs/$GHOST/events)" "clean log after rejection -> 200"
   ck 422 "$(code -X POST -H "Authorization: Bearer $TOK" -H "$J" -d '{"kind":"bogus","payload":{}}' $B/internal/runs/$GHOST/events)" "invalid kind -> 422"
   ck 422 "$(code -X POST -H "Authorization: Bearer $TOK" -H "$J" -d '{"kind":"log","payload":null}' $B/internal/runs/$GHOST/events)" "null payload -> 422"
   ck 200 "$(code -X POST -H "Authorization: Bearer $TOK" -H "$J" -d '{"output":{"summary":"pod finished"}}' $B/internal/runs/$GHOST/artifact)" "valid token: artifact"

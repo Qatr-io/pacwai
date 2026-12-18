@@ -496,3 +496,50 @@ func TestScanErrorTruncation(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// ScanText — the event-payload entry point (S8 review M-1)
+// ---------------------------------------------------------------------------
+
+// TestScanText pins the contract difference from Findings: ScanText scans
+// EVERY line (no '+' filter) — a bare secret line is a finding here, while
+// Findings would skip it as non-diff content. Placeholder exclusion and
+// one-finding-per-line still apply (same matchLine core).
+func TestScanText(t *testing.T) {
+	// A bare AKIA line (no '+' prefix): Findings skips it, ScanText must
+	// catch it — this is the log-dump leak the S8 read surface introduced.
+	bare := "aws_key = AKIAIOSFODNN7EXAMPLE"
+	if len(Findings(bare)) != 0 {
+		t.Errorf("Findings(%q) = %v, want no finding (no '+' prefix)", bare, Findings(bare))
+	}
+	got := ScanText(bare)
+	if len(got) != 1 || !hasFinding(got, "aws_access_key", 1) {
+		t.Errorf("ScanText(%q) = %v, want one aws_access_key@L1", bare, got)
+	}
+
+	// Multi-line: ascending line numbers within the whole text.
+	text := "starting run\nreplica = 1\n-----BEGIN RSA PRIVATE KEY-----\n"
+	got = ScanText(text)
+	if len(got) != 1 || !hasFinding(got, "private_key_pem", 3) {
+		t.Errorf("ScanText multi-line = %v, want one private_key_pem@L3", got)
+	}
+
+	// Placeholder values stay excluded (match-then-filter inherited).
+	if n := len(ScanText("api_key = XXXXXXXXXXXXXXXX")); n != 0 {
+		t.Errorf("ScanText placeholder = %d findings, want 0", n)
+	}
+
+	// Clean text: no findings (nil-or-empty is not the contract).
+	if n := len(ScanText("stub agent started stage execute")); n != 0 {
+		t.Errorf("ScanText clean = %d findings, want 0", n)
+	}
+
+	// One finding per line even when two rules match (table order wins):
+	// both aws_access_key (the AKIA token) and generic_assignment (the
+	// "api_key = " assignment) match this line — aws_access_key is first
+	// in the table and wins.
+	got = ScanText("api_key = AKIAIOSFODNN7EXAMPLE")
+	if len(got) != 1 || !hasFinding(got, "aws_access_key", 1) {
+		t.Errorf("ScanText double-match = %v, want exactly one aws_access_key finding", got)
+	}
+}

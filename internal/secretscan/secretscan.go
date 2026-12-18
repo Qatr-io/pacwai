@@ -154,6 +154,22 @@ func Findings(diff string) []Finding {
 	return findings
 }
 
+// ScanText scans EVERY line of arbitrary text for the MVP secret table —
+// the event-payload path (S8 review M-1): pod-reported log/stage_output
+// content reaches the timeline read surface, so unlike Findings there is
+// no added-line filter — the whole text is untrusted. Same match-then-
+// filter semantics, same one-finding-per-line rule, same redacted
+// Finding shape.
+func ScanText(text string) []Finding {
+	var findings []Finding
+	for i, line := range strings.Split(text, "\n") {
+		if name, ok := matchLine(line); ok {
+			findings = append(findings, Finding{Pattern: name, Line: i + 1})
+		}
+	}
+	return findings
+}
+
 // matchLine returns the name of the first table rule matching the added
 // line, applying the generic_assignment placeholder exclusion: match
 // first, then test the captured value against placeholderValueRe (RE2 has

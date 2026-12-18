@@ -199,6 +199,15 @@ func (h *Handler) Routes() http.Handler {
 						r.Post("/stop", h.StopSeed)
 						r.Post("/close", h.CloseSeed)
 						r.Post("/retry", h.RetrySeed)
+						// Timeline reads (S8): runs of the seed, then the
+						// per-run event stream and approval history.
+						r.Route("/runs", func(r chi.Router) {
+							r.Get("/", h.ListSeedRuns)
+							r.Route("/{runId}", func(r chi.Router) {
+								r.Get("/events", h.ListRunEvents)
+								r.Get("/approvals", h.ListRunApprovals)
+							})
+						})
 						r.Route("/tasks", func(r chi.Router) {
 							r.Get("/", h.ListSeedTasks)
 							r.Post("/", h.CreateSeedTask)
