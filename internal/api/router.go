@@ -13,6 +13,7 @@ func (h *Handler) Routes() http.Handler {
 	r.Use(middleware.WithValue(middleware.RequestIDKey, "pacwai"), middleware.Recoverer)
 
 	r.Route("/api/v1", func(r chi.Router) {
+		r.Get("/healthz", h.Health)
 		r.Post("/auth/register", h.Register)
 		r.Post("/auth/login", h.Login)
 
@@ -20,7 +21,6 @@ func (h *Handler) Routes() http.Handler {
 			r.Use(h.auth.Middleware, h.loadActor)
 
 			r.Post("/auth/logout", h.Logout)
-			r.Get("/me", h.Me)
 
 			r.Route("/pats", func(r chi.Router) {
 				r.Get("/", h.ListPats)
@@ -37,11 +37,41 @@ func (h *Handler) Routes() http.Handler {
 				r.Get("/users", h.InstanceListUsers)
 				r.Post("/users", h.InstanceCreateUser)
 				r.Patch("/users/{id}", h.InstancePatchUser)
+				r.Route("/policy-definitions", func(r chi.Router) {
+					r.Get("/", h.InstanceListPolicyDefs)
+					r.Post("/", h.InstanceCreatePolicyDef)
+				})
 			})
 
 			r.Route("/workspaces/{ref}", func(r chi.Router) {
 				r.Get("/", h.GetWorkspace)
 				r.Patch("/", h.PatchWorkspace)
+				r.Route("/projects", func(r chi.Router) {
+					r.Get("/", h.ListProjects)
+					r.Post("/", h.CreateProject)
+				})
+				r.Route("/routines", func(r chi.Router) {
+					r.Get("/", h.ListRoutines)
+					r.Post("/", h.CreateRoutine)
+					r.Route("/{id}", func(r chi.Router) {
+						r.Get("/", h.GetRoutine)
+						r.Patch("/", h.PatchRoutine)
+						r.Delete("/", h.DeleteRoutine)
+						r.Get("/runs", h.ListRoutineRuns)
+					})
+				})
+				r.Route("/policy-definitions", func(r chi.Router) {
+					r.Get("/", h.ListWSPolicyDefs)
+					r.Post("/", h.CreateWSPolicyDef)
+				})
+				r.Route("/agents", func(r chi.Router) {
+					r.Get("/", h.ListWSAgents)
+					r.Post("/", h.CreateWSAgent)
+				})
+				r.Route("/skills", func(r chi.Router) {
+					r.Get("/", h.ListWSSkills)
+					r.Post("/", h.CreateWSSkill)
+				})
 				r.Route("/members", func(r chi.Router) {
 					r.Get("/", h.ListWSMembers)
 					r.Post("/", h.AddWSMember)
@@ -56,6 +86,88 @@ func (h *Handler) Routes() http.Handler {
 					r.Get("/", h.ListSsoBindings)
 					r.Post("/", h.AddSsoBinding)
 					r.Delete("/{id}", h.DeleteSsoBinding)
+				})
+			})
+
+			r.Route("/me", func(r chi.Router) {
+				r.Get("/", h.Me)
+				r.Route("/agents", func(r chi.Router) {
+					r.Get("/", h.ListPersonalAgents)
+					r.Post("/", h.CreatePersonalAgent)
+				})
+				r.Route("/skills", func(r chi.Router) {
+					r.Get("/", h.ListPersonalSkills)
+					r.Post("/", h.CreatePersonalSkill)
+				})
+			})
+
+			r.Route("/policy-definitions/{id}", func(r chi.Router) {
+				r.Get("/", h.GetPolicyDef)
+				r.Patch("/", h.PatchPolicyDef)
+				r.Delete("/", h.DeletePolicyDef)
+				r.Get("/stages", h.ListDefBundleStages)
+				r.Route("/stages/{stage}", func(r chi.Router) {
+					r.Put("/", h.UpsertBundleStageRule)
+					r.Delete("/", h.DeleteBundleStageRule)
+				})
+			})
+
+			r.Route("/agents/{id}", func(r chi.Router) {
+				r.Get("/", h.GetAgent)
+				r.Patch("/", h.PatchAgent)
+				r.Delete("/", h.DeleteAgent)
+				r.Route("/skills", func(r chi.Router) {
+					r.Get("/", h.ListAgentSkills)
+					r.Post("/", h.AttachSkill)
+					r.Delete("/{skillId}", h.DetachSkill)
+				})
+			})
+
+			r.Route("/skills/{id}", func(r chi.Router) {
+				r.Get("/", h.GetSkill)
+				r.Patch("/", h.PatchSkill)
+				r.Post("/archive", h.ArchiveSkill)
+				r.Delete("/", h.DeleteSkill)
+			})
+
+			r.Route("/projects/{id}", func(r chi.Router) {
+				r.Get("/", h.GetProject)
+				r.Patch("/", h.PatchProject)
+				r.Delete("/", h.DeleteProject)
+				r.Route("/members", func(r chi.Router) {
+					r.Get("/", h.ListProjectMembers)
+					r.Post("/", h.AddProjectMember)
+					r.Patch("/{userId}", h.PatchProjectMember)
+					r.Delete("/{userId}", h.RemoveProjectMember)
+				})
+				r.Route("/policy-definitions/{pldId}", func(r chi.Router) {
+					r.Route("/stages", func(r chi.Router) {
+						r.Get("/", h.ListResolvedStages)
+					})
+					r.Route("/stages/{stage}", func(r chi.Router) {
+						r.Put("/", h.UpsertProjectStageRule)
+						r.Delete("/", h.DeleteProjectStageRule)
+					})
+				})
+				r.Route("/seeds", func(r chi.Router) {
+					r.Get("/", h.ListSeeds)
+					r.Post("/", h.CreateSeed)
+					r.Route("/{seedId}", func(r chi.Router) {
+						r.Get("/", h.GetSeed)
+						r.Patch("/", h.PatchSeed)
+						r.Delete("/", h.DeleteSeed)
+						r.Post("/stage", h.StageSeed)
+						r.Post("/stop", h.StopSeed)
+						r.Post("/close", h.CloseSeed)
+						r.Route("/tasks", func(r chi.Router) {
+							r.Get("/", h.ListSeedTasks)
+							r.Post("/", h.CreateSeedTask)
+							r.Route("/{taskId}", func(r chi.Router) {
+								r.Patch("/", h.PatchSeedTask)
+								r.Delete("/", h.DeleteSeedTask)
+							})
+						})
+					})
 				})
 			})
 

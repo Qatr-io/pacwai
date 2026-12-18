@@ -2,6 +2,7 @@ package org
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -16,9 +17,6 @@ import (
 	"github.com/Qatr-io/pacwai/internal/auth"
 	"github.com/Qatr-io/pacwai/internal/models"
 )
-
-// ErrLastAdmin guards removing/demoting the last living admin.
-var ErrLastAdmin = errors.New("cannot remove or demote the last admin")
 
 var slugRE = regexp.MustCompile(`^[a-z][a-z0-9-]{1,39}$`)
 
@@ -104,12 +102,12 @@ func (s *Service) GetUserByEmail(ctx context.Context, email string) (*User, erro
 func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, email, display_name, org_role, status, created_at
-		FROM users ORDER BY created_at`)
+		FROM users ORDER BY created_at, id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []User
+	out := []User{}
 	for rows.Next() {
 		var u User
 		if err := rows.Scan(&u.ID, &u.Email, &u.DisplayName, &u.OrgRole, &u.Status, &u.CreatedAt); err != nil {
@@ -126,22 +124,25 @@ func (s *Service) SetUserRole(ctx context.Context, id, role string) error {
 	if role != models.OrgRoleAdmin && role != models.OrgRoleMember {
 		return ErrInvalid.newf("invalid org role %q", role)
 	}
-	var curRole string
-	err := s.pool.QueryRow(ctx, `SELECT org_role FROM users WHERE id=$1`, id).Scan(&curRole)
+	var curRole, curStatus string
+	err := s.pool.QueryRow(ctx, `SELECT org_role, status FROM users WHERE id=$1`, id).Scan(&curRole, &curStatus)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound.newf("user not found")
 		}
 		return err
 	}
-	if curRole == models.OrgRoleAdmin && role != models.OrgRoleAdmin {
+	if curRole == models.OrgRoleAdmin && role != models.OrgRoleAdmin && curStatus == models.UserStatusActive {
+		// A suspended target holds no active admin power; demoting them
+		// cannot lock the instance out. Otherwise refuse when no other
+		// living admin exists.
 		var n int
 		if err := s.pool.QueryRow(ctx, `
 			SELECT count(*) FROM users
-			WHERE org_role='admin' AND status='active'`).Scan(&n); err != nil {
+			WHERE org_role='admin' AND status='active' AND id <> $1`, id).Scan(&n); err != nil {
 			return err
 		}
-		if n <= 1 {
+		if n == 0 {
 			return ErrInvalid.newf("cannot demote the last instance admin")
 		}
 	}
@@ -155,10 +156,14 @@ func (s *Service) SetUserRole(ctx context.Context, id, role string) error {
 	return nil
 }
 
-// SetUserStatus suspends or reactivates a user.
-func (s *Service) SetUserStatus(ctx context.Context, id, status string) error {
+// SetUserStatus suspends or reactivates a user. actorID guards against
+// changing one's own status (which could lock the actor out mid-request).
+func (s *Service) SetUserStatus(ctx context.Context, actorID, id, status string) error {
 	if status != models.UserStatusActive && status != models.UserStatusSuspended {
 		return ErrInvalid.newf("invalid status %q", status)
+	}
+	if id == actorID {
+		return ErrInvalid.newf("cannot change your own status")
 	}
 	tag, err := s.pool.Exec(ctx, `UPDATE users SET status=$2, updated_at=now() WHERE id=$1`, id, status)
 	if err != nil {
@@ -198,12 +203,12 @@ func (s *Service) CreatePAT(ctx context.Context, userID, name string, expiresAt 
 func (s *Service) ListPats(ctx context.Context, userID string) ([]models.PAT, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, user_id, name, expires_at, created_at
-		FROM pat WHERE user_id=$1 ORDER BY created_at DESC`, userID)
+		FROM pat WHERE user_id=$1 ORDER BY created_at DESC, id DESC`, userID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []models.PAT
+	out := []models.PAT{}
 	for rows.Next() {
 		var p models.PAT
 		if err := rows.Scan(&p.ID, &p.UserID, &p.Name, &p.ExpiresAt, &p.CreatedAt); err != nil {
@@ -301,7 +306,7 @@ func (s *Service) CreateWorkspace(ctx context.Context, slug, name, creatorID str
 // GetWorkspaceRef resolves a workspace by ID (wsp_…) or slug.
 func (s *Service) GetWorkspaceRef(ctx context.Context, ref string) (*models.Workspace, error) {
 	var w models.Workspace
-	q := `SELECT id, slug, name, status, created_by, created_at FROM workspace WHERE `
+	q := `SELECT id, slug, name, status, settings, created_by, created_at FROM workspace WHERE `
 	var arg any
 	if len(ref) > 4 && ref[:4] == "wsp_" {
 		q += "id=$1"
@@ -311,7 +316,7 @@ func (s *Service) GetWorkspaceRef(ctx context.Context, ref string) (*models.Work
 		arg = ref
 	}
 	err := s.pool.QueryRow(ctx, q, arg).
-		Scan(&w.ID, &w.Slug, &w.Name, &w.Status, &w.CreatedBy, &w.CreatedAt)
+		Scan(&w.ID, &w.Slug, &w.Name, &w.Status, &w.Settings, &w.CreatedBy, &w.CreatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound.newf("workspace not found")
@@ -325,8 +330,8 @@ func (s *Service) GetWorkspaceRef(ctx context.Context, ref string) (*models.Work
 func (s *Service) GetWorkspaceID(ctx context.Context, id string) (*models.Workspace, error) {
 	var w models.Workspace
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, slug, name, status, created_by, created_at FROM workspace WHERE id=$1`, id).
-		Scan(&w.ID, &w.Slug, &w.Name, &w.Status, &w.CreatedBy, &w.CreatedAt)
+		SELECT id, slug, name, status, settings, created_by, created_at FROM workspace WHERE id=$1`, id).
+		Scan(&w.ID, &w.Slug, &w.Name, &w.Status, &w.Settings, &w.CreatedBy, &w.CreatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound.newf("workspace not found")
@@ -339,21 +344,21 @@ func (s *Service) GetWorkspaceID(ctx context.Context, id string) (*models.Worksp
 // ListWorkspacesForUser returns the workspaces the user belongs to, with role.
 func (s *Service) ListWorkspacesForUser(ctx context.Context, userID string) ([]WorkspaceWithRole, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT w.id, w.slug, w.name, w.status, w.created_by, w.created_at, m.role,
+		SELECT w.id, w.slug, w.name, w.status, w.settings, w.created_by, w.created_at, m.role,
 		       (SELECT count(*) FROM team t WHERE t.workspace_id = w.id),
 		       (SELECT count(*) FROM workspace_member x WHERE x.workspace_id = w.id)
 		FROM workspace w
 		JOIN workspace_member m ON m.workspace_id = w.id AND m.user_id = $1
-		ORDER BY w.created_at`, userID)
+		ORDER BY w.created_at, w.id`, userID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []WorkspaceWithRole
+	out := []WorkspaceWithRole{}
 	for rows.Next() {
 		var e WorkspaceWithRole
 		if err := rows.Scan(&e.Workspace.ID, &e.Workspace.Slug, &e.Workspace.Name,
-			&e.Workspace.Status, &e.Workspace.CreatedBy, &e.Workspace.CreatedAt,
+			&e.Workspace.Status, &e.Workspace.Settings, &e.Workspace.CreatedBy, &e.Workspace.CreatedAt,
 			&e.Role, &e.TeamCount, &e.MemberCount); err != nil {
 			return nil, err
 		}
@@ -365,16 +370,16 @@ func (s *Service) ListWorkspacesForUser(ctx context.Context, userID string) ([]W
 // ListAllWorkspaces returns every workspace (instance admin).
 func (s *Service) ListAllWorkspaces(ctx context.Context) ([]models.Workspace, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, slug, name, status, created_by, created_at
-		FROM workspace ORDER BY created_at`)
+		SELECT id, slug, name, status, settings, created_by, created_at
+		FROM workspace ORDER BY created_at, id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []models.Workspace
+	out := []models.Workspace{}
 	for rows.Next() {
 		var w models.Workspace
-		if err := rows.Scan(&w.ID, &w.Slug, &w.Name, &w.Status, &w.CreatedBy, &w.CreatedAt); err != nil {
+		if err := rows.Scan(&w.ID, &w.Slug, &w.Name, &w.Status, &w.Settings, &w.CreatedBy, &w.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, w)
@@ -382,8 +387,9 @@ func (s *Service) ListAllWorkspaces(ctx context.Context) ([]models.Workspace, er
 	return out, rows.Err()
 }
 
-// PatchWorkspace updates name and/or status (workspace admin).
-func (s *Service) PatchWorkspace(ctx context.Context, id string, name *string, status *string) (*models.Workspace, error) {
+// PatchWorkspace updates name, status and/or settings (workspace admin).
+// Settings, when provided, replaces the whole settings object.
+func (s *Service) PatchWorkspace(ctx context.Context, id string, name *string, status *string, settings *models.WorkspaceSettings) (*models.Workspace, error) {
 	if name != nil && *name == "" {
 		return nil, ErrInvalid.newf("name must not be empty")
 	}
@@ -394,7 +400,7 @@ func (s *Service) PatchWorkspace(ctx context.Context, id string, name *string, s
 			return nil, ErrInvalid.newf("invalid status %q", *status)
 		}
 	}
-	if name == nil && status == nil {
+	if name == nil && status == nil && settings == nil {
 		return s.GetWorkspaceID(ctx, id)
 	}
 	sets := []string{}
@@ -412,12 +418,19 @@ func (s *Service) PatchWorkspace(ctx context.Context, id string, name *string, s
 			add("archived_at", time.Now())
 		}
 	}
+	if settings != nil {
+		b, err := json.Marshal(settings)
+		if err != nil {
+			return nil, err
+		}
+		add("settings", b)
+	}
 	args = append(args, id)
 	var w models.Workspace
 	err := s.pool.QueryRow(ctx,
 		`UPDATE workspace SET `+strings.Join(sets, ", ")+` WHERE id=$`+strconv.Itoa(len(args))+
-			` RETURNING id, slug, name, status, created_by, created_at`, args...).
-		Scan(&w.ID, &w.Slug, &w.Name, &w.Status, &w.CreatedBy, &w.CreatedAt)
+			` RETURNING id, slug, name, status, settings, created_by, created_at`, args...).
+		Scan(&w.ID, &w.Slug, &w.Name, &w.Status, &w.Settings, &w.CreatedBy, &w.CreatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound.newf("workspace not found")
@@ -445,7 +458,7 @@ func (s *Service) ListWorkspaceMembers(ctx context.Context, wsID string) ([]Memb
 	rows, err := s.pool.Query(ctx, `
 		SELECT `+memberQueryCols+`
 		FROM workspace_member m JOIN users u ON u.id = m.user_id
-		WHERE m.workspace_id=$1 ORDER BY m.created_at`, wsID)
+		WHERE m.workspace_id=$1 ORDER BY m.created_at, m.user_id`, wsID)
 	if err != nil {
 		return nil, err
 	}
@@ -454,7 +467,7 @@ func (s *Service) ListWorkspaceMembers(ctx context.Context, wsID string) ([]Memb
 }
 
 func scanMembers(rows pgx.Rows) ([]MemberDetail, error) {
-	var out []MemberDetail
+	out := []MemberDetail{}
 	for rows.Next() {
 		var d MemberDetail
 		if err := rows.Scan(&d.UserID, &d.Role, &d.Source, &d.Email, &d.DisplayName); err != nil {
@@ -502,31 +515,44 @@ func (s *Service) AddWorkspaceMember(ctx context.Context, wsID, email, role stri
 }
 
 const (
-	qCountWSAdmins   = `SELECT count(*) FROM workspace_member m
+	qCountWSAdmins = `SELECT count(*) FROM workspace_member m
 	JOIN users u ON u.id = m.user_id AND u.status = 'active'
-	WHERE m.workspace_id=$1 AND m.role='admin'`
+	WHERE m.workspace_id=$1 AND m.role='admin' AND m.user_id <> $2`
 	qCountTeamAdmins = `SELECT count(*) FROM team_member m
 	JOIN users u ON u.id = m.user_id AND u.status = 'active'
-	WHERE m.team_id=$1 AND m.role='admin'`
+	WHERE m.team_id=$1 AND m.role='admin' AND m.user_id <> $2`
 )
 
-func (s *Service) countLivingAdmins(ctx context.Context, query string, arg any) (int, error) {
+func (s *Service) countLivingAdmins(ctx context.Context, query, scopeID, excludeID string) (int, error) {
 	var n int
-	err := s.pool.QueryRow(ctx, query, arg).Scan(&n)
+	err := s.pool.QueryRow(ctx, query, scopeID, excludeID).Scan(&n)
 	return n, err
 }
 
-// guardLastAdmin returns ErrLastAdmin if the removal/demotion would leave
-// the scope without a living admin.
-func (s *Service) guardLastAdmin(ctx context.Context, query, scopeID, currentRole, newRole string) error {
+// guardLastAdmin returns a 422 (ErrInvalid) if removing/demoting userID
+// would leave the scope without a living admin. A suspended target holds no
+// active power, so the guard does not apply to them; the count excludes the
+// target and only active admins.
+func (s *Service) guardLastAdmin(ctx context.Context, query, scopeID, userID, currentRole, newRole string) error {
 	if currentRole != models.WSRoleAdmin || newRole == models.WSRoleAdmin {
 		return nil
 	}
-	n, err := s.countLivingAdmins(ctx, query, scopeID)
+	var status string
+	err := s.pool.QueryRow(ctx, `SELECT status FROM users WHERE id=$1`, userID).Scan(&status)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound.newf("user not found")
+		}
+		return err
+	}
+	if status != models.UserStatusActive {
+		return nil
+	}
+	n, err := s.countLivingAdmins(ctx, query, scopeID, userID)
 	if err != nil {
 		return err
 	}
-	if n <= 1 {
+	if n == 0 {
 		return ErrInvalid.newf("cannot remove or demote the last admin")
 	}
 	return nil
@@ -547,7 +573,7 @@ func (s *Service) PatchWorkspaceMember(ctx context.Context, wsID, userID, newRol
 		}
 		return err
 	}
-	if err := s.guardLastAdmin(ctx, qCountWSAdmins, wsID, curRole, newRole); err != nil {
+	if err := s.guardLastAdmin(ctx, qCountWSAdmins, wsID, userID, curRole, newRole); err != nil {
 		return err
 	}
 	_, err = s.pool.Exec(ctx, `
@@ -555,7 +581,9 @@ func (s *Service) PatchWorkspaceMember(ctx context.Context, wsID, userID, newRol
 	return err
 }
 
-// RemoveWorkspaceMember removes a member (last-admin guarded).
+// RemoveWorkspaceMember removes a member (last-admin guarded). Team and
+// project memberships inside the workspace cascade so no grant outlives the
+// workspace membership.
 func (s *Service) RemoveWorkspaceMember(ctx context.Context, wsID, userID string) error {
 	var role string
 	err := s.pool.QueryRow(ctx, `
@@ -567,12 +595,29 @@ func (s *Service) RemoveWorkspaceMember(ctx context.Context, wsID, userID string
 		}
 		return err
 	}
-	if err := s.guardLastAdmin(ctx, qCountWSAdmins, wsID, role, ""); err != nil {
+	if err := s.guardLastAdmin(ctx, qCountWSAdmins, wsID, userID, role, ""); err != nil {
 		return err
 	}
-	_, err = s.pool.Exec(ctx, `
-		DELETE FROM workspace_member WHERE workspace_id=$1 AND user_id=$2`, wsID, userID)
-	return err
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM team_member WHERE user_id=$1
+		AND team_id IN (SELECT id FROM team WHERE workspace_id=$2)`, userID, wsID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM project_member WHERE user_id=$1
+		AND project_id IN (SELECT id FROM project WHERE workspace_id=$2)`, userID, wsID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM workspace_member WHERE workspace_id=$1 AND user_id=$2`, wsID, userID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // ---------- teams ----------
@@ -636,12 +681,12 @@ func (s *Service) ListTeams(ctx context.Context, wsID string) ([]models.Team, er
 	rows, err := s.pool.Query(ctx, `
 		SELECT t.id, t.workspace_id, t.slug, t.name, t.created_by, t.created_at,
 		       (SELECT count(*) FROM team_member m WHERE m.team_id = t.id)
-		FROM team t WHERE t.workspace_id=$1 ORDER BY t.created_at`, wsID)
+		FROM team t WHERE t.workspace_id=$1 ORDER BY t.created_at, t.id`, wsID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []models.Team
+	out := []models.Team{}
 	for rows.Next() {
 		var t models.Team
 		if err := rows.Scan(&t.ID, &t.WorkspaceID, &t.Slug, &t.Name, &t.CreatedBy, &t.CreatedAt, &t.MemberCount); err != nil {
@@ -664,12 +709,12 @@ func (s *Service) ListTeamsForUser(ctx context.Context, userID string) ([]TeamFo
 		SELECT t.id, t.workspace_id, t.slug, t.name, t.created_by, t.created_at, m.role
 		FROM team t
 		JOIN team_member m ON m.team_id = t.id AND m.user_id = $1
-		ORDER BY t.created_at`, userID)
+		ORDER BY t.created_at, t.id`, userID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []TeamForUser
+	out := []TeamForUser{}
 	for rows.Next() {
 		var e TeamForUser
 		if err := rows.Scan(&e.Team.ID, &e.Team.WorkspaceID, &e.Team.Slug, &e.Team.Name,
@@ -737,7 +782,7 @@ func (s *Service) ListTeamMembers(ctx context.Context, teamID string) ([]MemberD
 	rows, err := s.pool.Query(ctx, `
 		SELECT `+memberQueryCols+`
 		FROM team_member m JOIN users u ON u.id = m.user_id
-		WHERE m.team_id=$1 ORDER BY m.created_at`, teamID)
+		WHERE m.team_id=$1 ORDER BY m.created_at, m.user_id`, teamID)
 	if err != nil {
 		return nil, err
 	}
@@ -792,7 +837,7 @@ func (s *Service) PatchTeamMember(ctx context.Context, teamID, userID, newRole s
 		}
 		return err
 	}
-	if err := s.guardLastAdmin(ctx, qCountTeamAdmins, teamID, curRole, newRole); err != nil {
+	if err := s.guardLastAdmin(ctx, qCountTeamAdmins, teamID, userID, curRole, newRole); err != nil {
 		return err
 	}
 	_, err = s.pool.Exec(ctx, `
@@ -812,7 +857,7 @@ func (s *Service) RemoveTeamMember(ctx context.Context, teamID, userID string) e
 		}
 		return err
 	}
-	if err := s.guardLastAdmin(ctx, qCountTeamAdmins, teamID, role, ""); err != nil {
+	if err := s.guardLastAdmin(ctx, qCountTeamAdmins, teamID, userID, role, ""); err != nil {
 		return err
 	}
 	_, err = s.pool.Exec(ctx, `
@@ -826,12 +871,12 @@ func (s *Service) RemoveTeamMember(ctx context.Context, teamID, userID string) e
 func (s *Service) ListSsoBindings(ctx context.Context, wsID string) ([]models.SsoGroupBinding, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, workspace_id, group_claim, team_id, role, created_at
-		FROM sso_group_binding WHERE workspace_id=$1 ORDER BY created_at`, wsID)
+		FROM sso_group_binding WHERE workspace_id=$1 ORDER BY created_at, id`, wsID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []models.SsoGroupBinding
+	out := []models.SsoGroupBinding{}
 	for rows.Next() {
 		var b models.SsoGroupBinding
 		if err := rows.Scan(&b.ID, &b.WorkspaceID, &b.GroupClaim, &b.TeamID, &b.Role, &b.CreatedAt); err != nil {

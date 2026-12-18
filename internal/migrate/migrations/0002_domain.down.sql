@@ -1,0 +1,13 @@
+-- 0002_domain down
+DROP TABLE IF EXISTS routine_run;
+DROP TABLE IF EXISTS routine;
+DROP TABLE IF EXISTS seed_task;
+DROP TABLE IF EXISTS seed;
+DROP TABLE IF EXISTS policy;
+DROP TABLE IF EXISTS policy_definition;
+DROP TABLE IF EXISTS agent_skill;
+DROP TABLE IF EXISTS skill;
+DROP TABLE IF EXISTS agent;
+DROP TABLE IF EXISTS project_member;
+DROP TABLE IF EXISTS project;
+ALTER TABLE workspace DROP COLUMN IF EXISTS settings;

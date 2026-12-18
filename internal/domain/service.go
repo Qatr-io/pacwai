@@ -1,0 +1,376 @@
+// Package domain implements the SDLC domain (M1): projects, agents, skills,
+// policies, seeds and routines on top of the organization domain.
+package domain
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Qatr-io/pacwai/internal/models"
+	"github.com/Qatr-io/pacwai/internal/org"
+)
+
+var slugRE = regexp.MustCompile(`^[a-z][a-z0-9-]{1,39}$`)
+
+// repoURLRE guards the project repository reference: M2's runner clones over
+// http(s), so anything else is rejected at write time (empty = unlink).
+var repoURLRE = regexp.MustCompile(`^https?://`)
+
+// Service implements the SDLC domain.
+type Service struct {
+	pool *pgxpool.Pool
+}
+
+// New builds the domain service.
+func New(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
+
+// ---------- projects ----------
+
+// ProjectWithRole is a project plus the actor's effective role.
+type ProjectWithRole struct {
+	Project models.Project `json:"project"`
+	Role    string         `json:"role"` // maintainer|developer|viewer, "" if only visible
+}
+
+// CreateProject creates a project owned by a team of the same workspace.
+// The handler enforces "team admin or workspace admin" before calling this.
+func (s *Service) CreateProject(ctx context.Context, wsID, teamID, name, slug, visibility, creatorID string) (*models.Project, error) {
+	if !slugRE.MatchString(slug) {
+		return nil, org.ErrInvalidf("invalid project slug %q (^[a-z][a-z0-9-]{1,39}$)", slug)
+	}
+	if name == "" {
+		return nil, org.ErrInvalidf("name must not be empty")
+	}
+	if visibility != models.ProjectVisibilityPrivate && visibility != models.ProjectVisibilityWorkspace {
+		return nil, org.ErrInvalidf("invalid visibility %q", visibility)
+	}
+	var tWSID string
+	if err := s.pool.QueryRow(ctx, `SELECT workspace_id FROM team WHERE id=$1`, teamID).Scan(&tWSID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, org.ErrNotFoundf("team not found")
+		}
+		return nil, err
+	}
+	if tWSID != wsID {
+		return nil, org.ErrNotFoundf("team not found in this workspace")
+	}
+	p := &models.Project{
+		ID:          models.NewProjectID(),
+		WorkspaceID: wsID,
+		TeamID:      teamID,
+		Name:        name,
+		Slug:        slug,
+		Visibility:  visibility,
+		CreatedBy:   &creatorID,
+	}
+	// Project and creator membership commit together so the project never
+	// exists without its maintainer grant.
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	_, err = tx.Exec(ctx, `
+		INSERT INTO project (id, workspace_id, team_id, name, slug, visibility, created_by)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		p.ID, p.WorkspaceID, p.TeamID, p.Name, p.Slug, p.Visibility, creatorID)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, org.ErrConflictf("project slug %q already taken in this workspace", slug)
+		}
+		return nil, fmt.Errorf("create project: %w", err)
+	}
+	// The creator becomes the project maintainer (if already a ws member;
+	// the caller is guaranteed to be a team/ws admin of this workspace).
+	var wsRole string
+	if err := tx.QueryRow(ctx, `SELECT role FROM workspace_member
+		WHERE workspace_id=$1 AND user_id=$2`, wsID, creatorID).Scan(&wsRole); err == nil {
+		_, _ = tx.Exec(ctx, `
+			INSERT INTO project_member (project_id, user_id, role) VALUES ($1,$2,$3)
+			ON CONFLICT (project_id, user_id) DO NOTHING`,
+			p.ID, creatorID, models.ProjRoleMaintainer)
+	}
+	return p, tx.Commit(ctx)
+}
+
+// ProjectRole returns the actor's role in a project ("" if not a member).
+func (s *Service) ProjectRole(ctx context.Context, projectID, userID string) (string, error) {
+	var role string
+	err := s.pool.QueryRow(ctx, `
+		SELECT role FROM project_member WHERE project_id=$1 AND user_id=$2`, projectID, userID).
+		Scan(&role)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", nil
+		}
+		return "", err
+	}
+	return role, nil
+}
+
+// GetProject loads a project by ID.
+func (s *Service) GetProject(ctx context.Context, id string) (*models.Project, error) {
+	var p models.Project
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, workspace_id, team_id, name, slug, repo_url, repo_provider,
+		       visibility, created_by, created_at
+		FROM project WHERE id=$1`, id).
+		Scan(&p.ID, &p.WorkspaceID, &p.TeamID, &p.Name, &p.Slug, &p.RepoURL,
+			&p.RepoProvider, &p.Visibility, &p.CreatedBy, &p.CreatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, org.ErrNotFoundf("project not found")
+		}
+		return nil, err
+	}
+	return &p, nil
+}
+
+// ListProjects lists the workspaces' projects the actor may see:
+// every project for admins, plus visibility=workspace and their own private
+// projects for members.
+func (s *Service) ListProjects(ctx context.Context, wsID, userID string, isAdmin bool) ([]ProjectWithRole, error) {
+	q := `
+		SELECT p.id, p.workspace_id, p.team_id, p.name, p.slug, p.repo_url, p.repo_provider,
+		       p.visibility, p.created_by, p.created_at,
+		       COALESCE((SELECT role FROM project_member m
+		                 WHERE m.project_id = p.id AND m.user_id = $2), '')
+		FROM project p WHERE p.workspace_id=$1`
+	if !isAdmin {
+		q += ` AND (p.visibility='workspace'
+		       OR EXISTS (SELECT 1 FROM project_member m2
+		                  WHERE m2.project_id = p.id AND m2.user_id = $2))`
+	}
+	q += ` ORDER BY p.created_at, p.id`
+	rows, err := s.pool.Query(ctx, q, wsID, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ProjectWithRole{}
+	for rows.Next() {
+		var e ProjectWithRole
+		if err := rows.Scan(&e.Project.ID, &e.Project.WorkspaceID, &e.Project.TeamID,
+			&e.Project.Name, &e.Project.Slug, &e.Project.RepoURL, &e.Project.RepoProvider,
+			&e.Project.Visibility, &e.Project.CreatedBy, &e.Project.CreatedAt, &e.Role); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// canSeeProject reports whether the actor may see the project at all
+// (admins always; members by role or workspace visibility).
+func canSeeProject(p *models.Project, role string, isAdmin bool) bool {
+	if isAdmin {
+		return true
+	}
+	if role != "" {
+		return true
+	}
+	return p.Visibility == models.ProjectVisibilityWorkspace
+}
+
+// GetProjectFor loads a project and enforces visibility (404 otherwise).
+func (s *Service) GetProjectFor(ctx context.Context, id, userID string, isAdmin bool) (*ProjectWithRole, error) {
+	p, err := s.GetProject(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	role, err := s.ProjectRole(ctx, id, userID)
+	if err != nil {
+		return nil, err
+	}
+	if !canSeeProject(p, role, isAdmin) {
+		return nil, org.ErrNotFoundf("project not found")
+	}
+	return &ProjectWithRole{Project: *p, Role: role}, nil
+}
+
+// PatchProjectFields are the updatable project fields.
+type PatchProject struct {
+	Name         *string
+	Visibility   *string
+	RepoURL      *string
+	RepoProvider *string
+}
+
+// PatchProject updates project fields (maintainer or ws admin — handler).
+func (s *Service) PatchProject(ctx context.Context, id string, f PatchProject) (*models.Project, error) {
+	if f.Name != nil && *f.Name == "" {
+		return nil, org.ErrInvalidf("name must not be empty")
+	}
+	if f.Visibility != nil && *f.Visibility != models.ProjectVisibilityPrivate &&
+		*f.Visibility != models.ProjectVisibilityWorkspace {
+		return nil, org.ErrInvalidf("invalid visibility %q", *f.Visibility)
+	}
+	if f.RepoURL != nil && *f.RepoURL != "" && !repoURLRE.MatchString(*f.RepoURL) {
+		return nil, org.ErrInvalidf("repo_url must start with http:// or https://")
+	}
+	sets, args := []string{}, []any{}
+	add := func(col string, v any) {
+		args = append(args, v)
+		sets = append(sets, fmt.Sprintf("%s=$%d", col, len(args)))
+	}
+	if f.Name != nil {
+		add("name", *f.Name)
+	}
+	if f.Visibility != nil {
+		add("visibility", *f.Visibility)
+	}
+	if f.RepoURL != nil {
+		add("repo_url", *f.RepoURL)
+	}
+	if f.RepoProvider != nil {
+		add("repo_provider", *f.RepoProvider)
+	}
+	if len(sets) == 0 {
+		return s.GetProject(ctx, id)
+	}
+	args = append(args, id)
+	var p models.Project
+	err := s.pool.QueryRow(ctx,
+		`UPDATE project SET `+strings.Join(sets, ", ")+` WHERE id=$`+strconv.Itoa(len(args))+
+			` RETURNING id, workspace_id, team_id, name, slug, repo_url, repo_provider,
+			          visibility, created_by, created_at`, args...).
+		Scan(&p.ID, &p.WorkspaceID, &p.TeamID, &p.Name, &p.Slug, &p.RepoURL,
+			&p.RepoProvider, &p.Visibility, &p.CreatedBy, &p.CreatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, org.ErrNotFoundf("project not found")
+		}
+		return nil, err
+	}
+	return &p, nil
+}
+
+// DeleteProject removes a project (cascades to members, seeds, runs).
+func (s *Service) DeleteProject(ctx context.Context, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM project WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return org.ErrNotFoundf("project not found")
+	}
+	return nil
+}
+
+// ---------- project members ----------
+
+type ProjectMemberDetail struct {
+	UserID      string `json:"user_id"`
+	Email       string `json:"email"`
+	DisplayName string `json:"display_name"`
+	Role        string `json:"role"`
+}
+
+func (s *Service) ListProjectMembers(ctx context.Context, projectID string) ([]ProjectMemberDetail, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT m.user_id, m.role, u.email, u.display_name
+		FROM project_member m JOIN users u ON u.id = m.user_id
+		WHERE m.project_id=$1 ORDER BY m.created_at, m.user_id`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ProjectMemberDetail{}
+	for rows.Next() {
+		var d ProjectMemberDetail
+		if err := rows.Scan(&d.UserID, &d.Role, &d.Email, &d.DisplayName); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+// AddProjectMember adds an existing workspace member to the project.
+func (s *Service) AddProjectMember(ctx context.Context, wsID, projectID, email, role string) (*ProjectMemberDetail, error) {
+	if !validProjRole(role) {
+		return nil, org.ErrInvalidf("invalid project role %q (maintainer|developer|viewer)", role)
+	}
+	var uID string
+	err := s.pool.QueryRow(ctx, `SELECT id FROM users WHERE email=$1`, email).Scan(&uID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, org.ErrNotFoundf("no user with email %q", email)
+		}
+		return nil, err
+	}
+	var wsRole string
+	err = s.pool.QueryRow(ctx, `SELECT role FROM workspace_member WHERE workspace_id=$1 AND user_id=$2`, wsID, uID).Scan(&wsRole)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, org.ErrInvalidf("user %q is not a member of this workspace", email)
+		}
+		return nil, err
+	}
+	_, err = s.pool.Exec(ctx, `
+		INSERT INTO project_member (project_id, user_id, role) VALUES ($1,$2,$3)`,
+		projectID, uID, role)
+	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, org.ErrConflictf("user %q is already a member", email)
+		}
+		return nil, err
+	}
+	var d ProjectMemberDetail
+	_ = s.pool.QueryRow(ctx, `SELECT user_id, role, email, display_name
+		FROM project_member m JOIN users u ON u.id=m.user_id
+		WHERE m.project_id=$1 AND m.user_id=$2`, projectID, uID).
+		Scan(&d.UserID, &d.Role, &d.Email, &d.DisplayName)
+	return &d, nil
+}
+
+func (s *Service) PatchProjectMember(ctx context.Context, projectID, userID, role string) error {
+	if !validProjRole(role) {
+		return org.ErrInvalidf("invalid project role %q (maintainer|developer|viewer)", role)
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE project_member SET role=$3 WHERE project_id=$1 AND user_id=$2`, projectID, userID, role)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return org.ErrNotFoundf("member not found")
+	}
+	return nil
+}
+
+func (s *Service) RemoveProjectMember(ctx context.Context, projectID, userID string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM project_member WHERE project_id=$1 AND user_id=$2`, projectID, userID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return org.ErrNotFoundf("member not found")
+	}
+	return nil
+}
+
+func validProjRole(role string) bool {
+	return role == models.ProjRoleMaintainer || role == models.ProjRoleDeveloper || role == models.ProjRoleViewer
+}
+
+// joinSets renders a SET clause body: "a=$1, b=$2".
+func joinSets(sets []string) string { return strings.Join(sets, ", ") }
+
+// itoa renders a placeholder position.
+func itoa(n int) string { return strconv.Itoa(n) }
+
+// ---------- helpers ----------
+
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}

@@ -65,46 +65,6 @@ func Run(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
-// RollbackOne undoes the most recent migration (used by `pacwai migrate down`).
-func RollbackOne(ctx context.Context, pool *pgxpool.Pool) error {
-	migs, err := load()
-	if err != nil {
-		return err
-	}
-	var (
-		latest int
-		found  bool
-	)
-	for _, m := range migs {
-		var applied bool
-		err := pool.QueryRow(ctx, `SELECT true FROM schema_migrations WHERE version=$1`, m.Version).Scan(&applied)
-		if err == nil && applied && m.Version > latest {
-			latest, found = m.Version, true
-		}
-	}
-	if !found {
-		return fmt.Errorf("no applied migrations")
-	}
-	for i := len(migs) - 1; i >= 0; i-- {
-		if migs[i].Version == latest {
-			tx, err := pool.Begin(ctx)
-			if err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, migs[i].DownSQL); err != nil {
-				tx.Rollback(ctx)
-				return fmt.Errorf("rollback %04d: %w", latest, err)
-			}
-			if _, err := tx.Exec(ctx, `DELETE FROM schema_migrations WHERE version=$1`, latest); err != nil {
-				tx.Rollback(ctx)
-				return err
-			}
-			return tx.Commit(ctx)
-		}
-	}
-	return fmt.Errorf("migration %d not found", latest)
-}
-
 func load() ([]Migration, error) {
 	entries, err := fs.ReadDir("migrations")
 	if err != nil {

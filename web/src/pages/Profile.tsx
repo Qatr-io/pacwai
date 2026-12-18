@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button, Card } from '@heroui/react'
 import { Modal } from '../components/Modal'
-import { Check, Copy, KeyRound, Plus, Trash2 } from 'lucide-react'
+import { BookOpen, Bot, Check, Copy, KeyRound, Plus, Trash2 } from 'lucide-react'
 import { api, type Pat } from '../api'
 import { useMe } from '../lib/hooks'
 import { ErrorBanner, Field, Spinner } from '../components/ui'
@@ -56,6 +56,76 @@ export default function ProfilePage() {
   })
 
   const pats = data?.pats ?? []
+
+  // Personal domain: agents + skills (owner-only, visible to nobody else).
+  const { data: pAgents } = useQuery({
+    queryKey: ['personal-agents'],
+    queryFn: () => api.agents.personalList(),
+  })
+  const { data: pSkills } = useQuery({
+    queryKey: ['personal-skills'],
+    queryFn: () => api.skills.personalList(),
+  })
+
+  const [agentOpen, setAgentOpen] = useState(false)
+  const [aName, setAName] = useState('')
+  const [aModel, setAModel] = useState('')
+  const [aDesc, setADesc] = useState('')
+  const [aPrompt, setAPrompt] = useState('')
+  const [aErr, setAErr] = useState('')
+  const createAgent = useMutation({
+    mutationFn: () =>
+      api.agents.personalCreate({
+        name: aName,
+        model: aModel,
+        description: aDesc || undefined,
+        system_prompt: aPrompt || undefined,
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['personal-agents'] })
+      setAgentOpen(false)
+      setAName('')
+      setAModel('')
+      setADesc('')
+      setAPrompt('')
+      setAErr('')
+    },
+    onError: (e) => setAErr(e instanceof Error ? e.message : 'Request failed'),
+  })
+  const delAgent = useMutation({
+    mutationFn: (id: string) => api.agents.delete(id),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['personal-agents'] }),
+  })
+
+  const [skillOpen, setSkillOpen] = useState(false)
+  const [sName, setSName] = useState('')
+  const [sSlug, setSSlug] = useState('')
+  const [sDesc, setSDesc] = useState('')
+  const [sBody, setSBody] = useState('')
+  const [sErr, setSErr] = useState('')
+  const createSkill = useMutation({
+    mutationFn: () =>
+      api.skills.personalCreate({
+        name: sName,
+        slug: sSlug || sName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'skill',
+        description: sDesc || undefined,
+        body_md: sBody,
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['personal-skills'] })
+      setSkillOpen(false)
+      setSName('')
+      setSSlug('')
+      setSDesc('')
+      setSBody('')
+      setSErr('')
+    },
+    onError: (e) => setSErr(e instanceof Error ? e.message : 'Request failed'),
+  })
+  const delSkill = useMutation({
+    mutationFn: (id: string) => api.skills.delete(id),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['personal-skills'] }),
+  })
 
   return (
     <div className="mx-auto max-w-3xl">
@@ -116,6 +186,80 @@ export default function ProfilePage() {
         </Card>
       )}
 
+      <div className="mb-3 mt-8 flex items-center justify-between">
+        <h2 className="flex items-center gap-2 text-[15px] font-semibold">
+          <Bot size={15} /> Personal agents
+        </h2>
+        <Button size="sm" onPress={() => setAgentOpen(true)}>
+          <Plus size={14} /> New agent
+        </Button>
+      </div>
+      <Card className="mb-6 divide-y divide-zinc-100 dark:divide-zinc-800">
+        {(pAgents?.agents ?? []).map((a) => (
+          <div key={a.id} className="flex items-center gap-3 px-5 py-3">
+            <div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-teal-500/10 text-teal-700 dark:text-teal-300">
+              <Bot size={14} />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-[13.5px] font-medium">
+                {a.name}
+                <span className="ml-2 font-mono text-[11.5px] text-zinc-400">{a.model}</span>
+              </p>
+              {a.description && <p className="truncate text-[12px] text-zinc-500">{a.description}</p>}
+            </div>
+            <button
+              aria-label="Delete agent"
+              className="rounded-lg p-1.5 text-zinc-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
+              onClick={() => { if (confirm(`Delete agent "${a.name}"?`)) delAgent.mutate(a.id) }}
+            >
+              <Trash2 size={14} />
+            </button>
+          </div>
+        ))}
+        {(pAgents?.agents ?? []).length === 0 && (
+          <p className="px-5 py-8 text-center text-sm text-zinc-500">
+            No personal agents yet. Personal agents are usable from any workspace you join.
+          </p>
+        )}
+      </Card>
+
+      <div className="mb-3 flex items-center justify-between">
+        <h2 className="flex items-center gap-2 text-[15px] font-semibold">
+          <BookOpen size={15} /> Personal skills
+        </h2>
+        <Button size="sm" onPress={() => setSkillOpen(true)}>
+          <Plus size={14} /> New skill
+        </Button>
+      </div>
+      <Card className="divide-y divide-zinc-100 dark:divide-zinc-800">
+        {(pSkills?.skills ?? []).map((s) => (
+          <div key={s.id} className="flex items-center gap-3 px-5 py-3">
+            <div className="grid h-8 w-8 shrink-0 place-items-center rounded-lg bg-violet-500/10 text-violet-700 dark:text-violet-300">
+              <BookOpen size={14} />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-[13.5px] font-medium">
+                {s.name}
+                <span className="ml-2 font-mono text-[11.5px] text-zinc-400">{s.slug}</span>
+              </p>
+              {s.description && <p className="truncate text-[12px] text-zinc-500">{s.description}</p>}
+            </div>
+            <button
+              aria-label="Delete skill"
+              className="rounded-lg p-1.5 text-zinc-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
+              onClick={() => { if (confirm(`Delete skill "${s.name}"?`)) delSkill.mutate(s.id) }}
+            >
+              <Trash2 size={14} />
+            </button>
+          </div>
+        ))}
+        {(pSkills?.skills ?? []).length === 0 && (
+          <p className="px-5 py-8 text-center text-sm text-zinc-500">
+            No personal skills yet.
+          </p>
+        )}
+      </Card>
+
       <Modal isOpen={createOpen} onClose={() => setCreateOpen(false)} title="New personal access token">
         <ErrorBanner message={err} />
         <div className="mt-4 space-y-4">
@@ -133,6 +277,54 @@ export default function ProfilePage() {
           <div className="flex justify-end gap-2 pt-1">
             <Button variant="secondary" size="sm" onPress={() => setCreateOpen(false)}>Cancel</Button>
             <Button size="sm" isPending={create.isPending} onPress={() => create.mutate()}>
+              Create
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal isOpen={agentOpen} onClose={() => setAgentOpen(false)} title="New personal agent">
+        <ErrorBanner message={aErr} />
+        <div className="mt-4 space-y-4">
+          <Field label="Name">
+            <input className="pw-input" value={aName} onChange={(e) => setAName(e.target.value)} placeholder="My reviewer" />
+          </Field>
+          <Field label="Model">
+            <input className="pw-input" value={aModel} onChange={(e) => setAModel(e.target.value)} placeholder="claude-sonnet-4-5" />
+          </Field>
+          <Field label="Description">
+            <input className="pw-input" value={aDesc} onChange={(e) => setADesc(e.target.value)} placeholder="Short description" />
+          </Field>
+          <Field label="System prompt">
+            <textarea className="pw-input min-h-28" value={aPrompt} onChange={(e) => setAPrompt(e.target.value)} />
+          </Field>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button variant="secondary" size="sm" onPress={() => setAgentOpen(false)}>Cancel</Button>
+            <Button size="sm" isPending={createAgent.isPending} isDisabled={!aName.trim() || !aModel.trim()} onPress={() => createAgent.mutate()}>
+              Create
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal isOpen={skillOpen} onClose={() => setSkillOpen(false)} title="New personal skill">
+        <ErrorBanner message={sErr} />
+        <div className="mt-4 space-y-4">
+          <Field label="Name">
+            <input className="pw-input" value={sName} onChange={(e) => setSName(e.target.value)} placeholder="My code style" />
+          </Field>
+          <Field label="Slug">
+            <input className="pw-input" value={sSlug} onChange={(e) => setSSlug(e.target.value)} placeholder="auto-generated from name" />
+          </Field>
+          <Field label="Description">
+            <input className="pw-input" value={sDesc} onChange={(e) => setSDesc(e.target.value)} placeholder="What the agent should do with it" />
+          </Field>
+          <Field label="Body (markdown)">
+            <textarea className="pw-input min-h-32 font-mono text-[12.5px]" value={sBody} onChange={(e) => setSBody(e.target.value)} />
+          </Field>
+          <div className="flex justify-end gap-2 pt-1">
+            <Button variant="secondary" size="sm" onPress={() => setSkillOpen(false)}>Cancel</Button>
+            <Button size="sm" isPending={createSkill.isPending} isDisabled={!sName.trim() || !sBody.trim()} onPress={() => createSkill.mutate()}>
               Create
             </Button>
           </div>

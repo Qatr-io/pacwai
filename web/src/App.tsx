@@ -9,6 +9,14 @@ import OverviewPage from './pages/Overview'
 import WorkspacePage from './pages/Workspace'
 import TeamsPage from './pages/Teams'
 import TeamPage from './pages/Team'
+import ProjectsPage from './pages/Projects'
+import ProjectPage from './pages/Project'
+import SeedPage from './pages/Seed'
+import AgentsPage from './pages/Agents'
+import SkillsPage from './pages/Skills'
+import PoliciesPage from './pages/Policies'
+import RoutinesPage from './pages/Routines'
+import WsSettingsPage from './pages/WsSettings'
 import ProfilePage from './pages/Profile'
 import InstancePage from './pages/Instance'
 
@@ -38,7 +46,7 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
   }
   return (
     <MeProvider value={data}>
-      <Layout user={data.user} workspaces={data.workspaces}>
+      <Layout user={data.user} workspaces={data.workspaces ?? []}>
         {children}
       </Layout>
     </MeProvider>
@@ -51,6 +59,14 @@ export default function App() {
       <Route path="/login" element={<LoginPage />} />
       <Route path="/" element={<RequireAuth><OverviewPage /></RequireAuth>} />
       <Route path="/w/:slug" element={<RequireAuth><WorkspacePage /></RequireAuth>} />
+      <Route path="/w/:slug/projects" element={<RequireAuth><ProjectsPage /></RequireAuth>} />
+      <Route path="/w/:slug/projects/:id" element={<RequireAuth><ProjectPage /></RequireAuth>} />
+      <Route path="/w/:slug/projects/:id/seeds/:seedId" element={<RequireAuth><SeedPage /></RequireAuth>} />
+      <Route path="/w/:slug/agents" element={<RequireAuth><AgentsPage /></RequireAuth>} />
+      <Route path="/w/:slug/skills" element={<RequireAuth><SkillsPage /></RequireAuth>} />
+      <Route path="/w/:slug/policies" element={<RequireAuth><PoliciesPage /></RequireAuth>} />
+      <Route path="/w/:slug/routines" element={<RequireAuth><RoutinesPage /></RequireAuth>} />
+      <Route path="/w/:slug/settings" element={<RequireAuth><WsSettingsPage /></RequireAuth>} />
       <Route path="/w/:slug/teams" element={<RequireAuth><TeamsPage /></RequireAuth>} />
       <Route path="/w/:slug/teams/:teamId" element={<RequireAuth><TeamPage /></RequireAuth>} />
       <Route path="/profile" element={<RequireAuth><ProfilePage /></RequireAuth>} />

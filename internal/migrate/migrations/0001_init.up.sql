@@ -72,5 +72,7 @@ CREATE TABLE sso_group_binding (
   team_id      text REFERENCES team(id) ON DELETE CASCADE,
   role         text NOT NULL,
   created_at   timestamptz NOT NULL DEFAULT now(),
-  UNIQUE (workspace_id, group_claim, team_id)
+  -- NULLS NOT DISTINCT: team_id NULL is the workspace-default binding and
+  -- must be unique per (workspace, group_claim) like any other value.
+  UNIQUE NULLS NOT DISTINCT (workspace_id, group_claim, team_id)
 );

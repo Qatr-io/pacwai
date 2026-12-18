@@ -30,6 +30,8 @@ const post = <T>(p: string, data?: unknown) =>
   request<T>(p, { method: 'POST', body: data === undefined ? undefined : JSON.stringify(data) })
 const patch = <T>(p: string, data?: unknown) =>
   request<T>(p, { method: 'PATCH', body: JSON.stringify(data) })
+const put = <T>(p: string, data?: unknown) =>
+  request<T>(p, { method: 'PUT', body: JSON.stringify(data) })
 const del = <T>(p: string) => request<T>(p, { method: 'DELETE' })
 
 // ---------- types ----------
@@ -48,6 +50,7 @@ export interface Workspace {
   slug: string
   name: string
   status: string
+  settings?: WorkspaceSettings
   created_by: string | null
   created_at: string
 }
@@ -100,6 +103,152 @@ export interface SsoBinding {
   created_at: string
 }
 
+// ---------- M1 domain types ----------
+
+export interface Project {
+  id: string
+  workspace_id: string
+  team_id: string
+  name: string
+  slug: string
+  repo_url?: string
+  repo_provider?: string
+  visibility: string
+  created_by: string | null
+  created_at: string
+}
+
+export interface ProjectWithRole {
+  project: Project
+  role: string
+}
+
+export interface Agent {
+  id: string
+  workspace_id: string | null
+  name: string
+  description: string
+  model: string
+  system_prompt: string
+  tool_config?: unknown
+  owner_user_id: string | null
+  created_by: string | null
+  created_at: string
+}
+
+export interface Skill {
+  id: string
+  workspace_id: string | null
+  slug: string
+  name: string
+  description: string
+  body_md: string
+  owner_user_id: string | null
+  archived_at?: string
+  created_by: string | null
+  created_at: string
+}
+
+export interface PolicyDefinition {
+  id: string
+  workspace_id: string | null
+  name: string
+  slug: string
+  is_default: boolean
+  created_by: string | null
+  created_at: string
+}
+
+export interface Policy {
+  id: string
+  policy_definition_id: string
+  project_id: string | null
+  stage: string
+  agent_id?: string | null
+  enabled?: boolean | null
+  requires_approval?: boolean | null
+  min_approvers?: number | null
+  min_approver_role?: string | null
+  allow_auto_approve?: boolean | null
+  allow_self_approval?: boolean | null
+  max_attempts?: number | null
+  timeout_minutes?: number | null
+}
+
+export interface ResolvedStage {
+  stage: string
+  rule: Policy
+  inherited: boolean
+}
+
+export interface BundleStage {
+  stage: string
+  rule: Policy | null
+}
+
+export interface Seed {
+  id: string
+  project_id: string
+  title: string
+  body_md: string
+  specification?: string
+  current_stage?: string
+  status: string
+  blocked_reason?: string
+  policy_definition_id?: string
+  started_by?: string
+  created_by: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface SeedTask {
+  id: string
+  seed_id: string
+  title: string
+  description: string
+  status: string
+  agent_id?: string
+  position: number
+  created_by: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface Routine {
+  id: string
+  workspace_id: string
+  project_id?: string
+  name: string
+  slug: string
+  cron: string
+  prompt_md: string
+  agent_id: string
+  max_cost_per_run?: number
+  overlap_policy: string
+  max_attempts: number
+  timeout_minutes: number
+  enabled: boolean
+  next_run_at?: string | null
+  consecutive_failures: number
+  created_by: string | null
+  created_at: string
+}
+
+export interface RoutineRun {
+  id: string
+  routine_id: string
+  status: string
+  seed_id?: string
+  started_at?: string
+  finished_at?: string
+  error?: string
+}
+
+export interface WorkspaceSettings {
+  default_policy_definition_id: string | null
+}
+
 // ---------- auth ----------
 
 export interface MeResponse {
@@ -129,7 +278,7 @@ export const api = {
     create: (data: { slug: string; name: string }) =>
       post<{ workspace: Workspace }>('/instance/workspaces', data),
     get: (ref: string) => get<{ workspace: Workspace; role: string }>(`/workspaces/${ref}`),
-    patch: (ref: string, data: { name?: string; status?: string }) =>
+    patch: (ref: string, data: { name?: string; status?: string; settings?: WorkspaceSettings }) =>
       patch<{ workspace: Workspace }>(`/workspaces/${ref}`, data),
 
     members: {
@@ -182,5 +331,133 @@ export const api = {
     }) => post<{ user: User }>('/instance/users', data),
     patchUser: (id: string, data: { org_role?: string; status?: string }) =>
       patch<{ ok: boolean }>(`/instance/users/${id}`, data),
+    policyDefs: {
+      list: () => get<{ policy_definitions: PolicyDefinition[] }>('/instance/policy-definitions'),
+      create: (data: { name: string; slug: string; is_default?: boolean }) =>
+        post<{ policy_definition: PolicyDefinition }>('/instance/policy-definitions', data),
+    },
+  },
+
+  projects: {
+    list: (ref: string) => get<{ projects: ProjectWithRole[] }>(`/workspaces/${ref}/projects`),
+    create: (ref: string, data: { team_id: string; name: string; slug: string }) =>
+      post<{ project: Project }>(`/workspaces/${ref}/projects`, data),
+    get: (id: string) => get<{ project: Project; role: string }>(`/projects/${id}`),
+    patch: (id: string, data: { name?: string; repo_url?: string; repo_provider?: string; visibility?: string }) =>
+      patch<{ project: Project }>(`/projects/${id}`, data),
+    delete: (id: string) => del<{ ok: boolean }>(`/projects/${id}`),
+    members: {
+      list: (id: string) => get<{ members: Member[] }>(`/projects/${id}/members`),
+      add: (id: string, data: { email: string; role: string }) =>
+        post<{ member: Member }>(`/projects/${id}/members`, data),
+      patch: (id: string, userId: string, role: string) =>
+        patch<{ ok: boolean }>(`/projects/${id}/members/${userId}`, { role }),
+      remove: (id: string, userId: string) =>
+        del<{ ok: boolean }>(`/projects/${id}/members/${userId}`),
+    },
+  },
+
+  agents: {
+    wsList: (ref: string) => get<{ agents: Agent[] }>(`/workspaces/${ref}/agents`),
+    wsCreate: (ref: string, data: {
+      name: string; model: string; description?: string; system_prompt?: string
+    }) => post<{ agent: Agent }>(`/workspaces/${ref}/agents`, data),
+    personalList: () => get<{ agents: Agent[] }>('/me/agents'),
+    personalCreate: (data: {
+      name: string; model: string; description?: string; system_prompt?: string
+    }) => post<{ agent: Agent }>('/me/agents', data),
+    get: (id: string) => get<{ agent: Agent }>(`/agents/${id}`),
+    patch: (id: string, data: {
+      name?: string; model?: string; description?: string; system_prompt?: string
+    }) => patch<{ agent: Agent }>(`/agents/${id}`, data),
+    delete: (id: string) => del<{ ok: boolean }>(`/agents/${id}`),
+    skills: {
+      list: (id: string) => get<{ skills: Skill[] }>(`/agents/${id}/skills`),
+      attach: (id: string, skillId: string) =>
+        post<{ ok: boolean }>(`/agents/${id}/skills`, { skill_id: skillId }),
+      detach: (id: string, skillId: string) =>
+        del<{ ok: boolean }>(`/agents/${id}/skills/${skillId}`),
+    },
+  },
+
+  skills: {
+    wsList: (ref: string) => get<{ skills: Skill[] }>(`/workspaces/${ref}/skills`),
+    wsCreate: (ref: string, data: { slug: string; name: string; description?: string; body_md: string }) =>
+      post<{ skill: Skill }>(`/workspaces/${ref}/skills`, data),
+    personalList: () => get<{ skills: Skill[] }>('/me/skills'),
+    personalCreate: (data: { slug: string; name: string; description?: string; body_md: string }) =>
+      post<{ skill: Skill }>('/me/skills', data),
+    get: (id: string) => get<{ skill: Skill }>(`/skills/${id}`),
+    patch: (id: string, data: { name?: string; description?: string; body_md?: string }) =>
+      patch<{ skill: Skill }>(`/skills/${id}`, data),
+    archive: (id: string) => post<{ ok: boolean }>(`/skills/${id}/archive`),
+    delete: (id: string) => del<{ ok: boolean }>(`/skills/${id}`),
+  },
+
+  policyDefs: {
+    wsList: (ref: string) => get<{ policy_definitions: PolicyDefinition[] }>(`/workspaces/${ref}/policy-definitions`),
+    wsCreate: (ref: string, data: { name: string; slug: string; is_default?: boolean }) =>
+      post<{ policy_definition: PolicyDefinition }>(`/workspaces/${ref}/policy-definitions`, data),
+    get: (id: string) => get<{ policy_definition: PolicyDefinition }>(`/policy-definitions/${id}`),
+    patch: (id: string, data: { name?: string; is_default?: boolean }) =>
+      patch<{ policy_definition: PolicyDefinition }>(`/policy-definitions/${id}`, data),
+    delete: (id: string) => del<{ ok: boolean }>(`/policy-definitions/${id}`),
+    stages: {
+      list: (id: string) => get<{ stages: BundleStage[] }>(`/policy-definitions/${id}/stages`),
+      bundlePut: (id: string, stage: string, rule: Partial<Policy>) =>
+        put<{ policy: Policy }>(`/policy-definitions/${id}/stages/${stage}`, rule),
+      bundleDelete: (id: string, stage: string) =>
+        del<{ ok: boolean }>(`/policy-definitions/${id}/stages/${stage}`),
+      projectList: (projectId: string, defId: string) =>
+        get<{ stages: ResolvedStage[] }>(`/projects/${projectId}/policy-definitions/${defId}/stages`),
+      projectPut: (projectId: string, defId: string, stage: string, rule: Partial<Policy>) =>
+        put<{ policy: Policy }>(`/projects/${projectId}/policy-definitions/${defId}/stages/${stage}`, rule),
+      projectDelete: (projectId: string, defId: string, stage: string) =>
+        del<{ ok: boolean }>(`/projects/${projectId}/policy-definitions/${defId}/stages/${stage}`),
+    },
+  },
+
+  seeds: {
+    list: (projectId: string) => get<{ seeds: Seed[] }>(`/projects/${projectId}/seeds`),
+    create: (projectId: string, data: {
+      title: string; body_md?: string; specification?: string; policy_definition_id?: string
+    }) => post<{ seed: Seed }>(`/projects/${projectId}/seeds`, data),
+    get: (projectId: string, id: string) => get<{ seed: Seed }>(`/projects/${projectId}/seeds/${id}`),
+    patch: (projectId: string, id: string, data: {
+      title?: string; body_md?: string; specification?: string
+    }) => patch<{ seed: Seed }>(`/projects/${projectId}/seeds/${id}`, data),
+    delete: (projectId: string, id: string) => del<{ ok: boolean }>(`/projects/${projectId}/seeds/${id}`),
+    stage: (projectId: string, id: string) => post<{ seed: Seed }>(`/projects/${projectId}/seeds/${id}/stage`),
+    stop: (projectId: string, id: string) => post<{ seed: Seed }>(`/projects/${projectId}/seeds/${id}/stop`),
+    close: (projectId: string, id: string) => post<{ seed: Seed }>(`/projects/${projectId}/seeds/${id}/close`),
+    tasks: {
+      list: (projectId: string, seedId: string) =>
+        get<{ tasks: SeedTask[] }>(`/projects/${projectId}/seeds/${seedId}/tasks`),
+      create: (projectId: string, seedId: string, data: {
+        title: string; description?: string; status?: string; agent_id?: string
+      }) => post<{ task: SeedTask }>(`/projects/${projectId}/seeds/${seedId}/tasks`, data),
+      patch: (projectId: string, seedId: string, taskId: string, data: {
+        title?: string; description?: string; status?: string; agent_id?: string; position?: number
+      }) => patch<{ task: SeedTask }>(`/projects/${projectId}/seeds/${seedId}/tasks/${taskId}`, data),
+      delete: (projectId: string, seedId: string, taskId: string) =>
+        del<{ ok: boolean }>(`/projects/${projectId}/seeds/${seedId}/tasks/${taskId}`),
+    },
+  },
+
+  routines: {
+    list: (ref: string) => get<{ routines: Routine[] }>(`/workspaces/${ref}/routines`),
+    create: (ref: string, data: {
+      name: string; slug: string; cron?: string; prompt_md: string; agent_id: string
+      project_id?: string; overlap_policy?: string; max_attempts?: number
+      timeout_minutes?: number; enabled?: boolean
+    }) => post<{ routine: Routine }>(`/workspaces/${ref}/routines`, data),
+    get: (ref: string, id: string) => get<{ routine: Routine }>(`/workspaces/${ref}/routines/${id}`),
+    patch: (ref: string, id: string, data: {
+      name?: string; cron?: string; prompt_md?: string; agent_id?: string
+      project_id?: string; overlap_policy?: string; max_attempts?: number
+      timeout_minutes?: number; enabled?: boolean
+    }) => patch<{ routine: Routine }>(`/workspaces/${ref}/routines/${id}`, data),
+    delete: (ref: string, id: string) => del<{ ok: boolean }>(`/workspaces/${ref}/routines/${id}`),
+    runs: (ref: string, id: string) => get<{ runs: RoutineRun[] }>(`/workspaces/${ref}/routines/${id}/runs`),
   },
 }

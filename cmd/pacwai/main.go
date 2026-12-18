@@ -18,6 +18,7 @@ import (
 	"github.com/Qatr-io/pacwai/internal/config"
 	"github.com/Qatr-io/pacwai/internal/console"
 	"github.com/Qatr-io/pacwai/internal/db"
+	"github.com/Qatr-io/pacwai/internal/domain"
 	"github.com/Qatr-io/pacwai/internal/migrate"
 	"github.com/Qatr-io/pacwai/internal/org"
 )
@@ -52,9 +53,10 @@ func run() error {
 	}
 
 	svc := org.New(pool)
+	dom := domain.New(pool)
 	sessions := auth.NewSessions(cfg.SecretKey, cfg.SessionTTL)
 	authenticator := auth.NewAuthenticator(sessions, svc.LookupPAT)
-	handler := api.New(svc, authenticator, sessions, cfg)
+	handler := api.New(pool, svc, dom, authenticator, sessions, cfg)
 
 	mux := http.NewServeMux()
 	mux.Handle("/api/", handler.Routes())

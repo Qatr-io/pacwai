@@ -20,7 +20,9 @@ export default function LoginPage() {
 
   const mutation = useMutation({
     mutationFn: (data: { email: string; password: string; display_name: string }) =>
-      mode === 'login' ? api.login(data) : api.register(data),
+      mode === 'login'
+        ? api.login({ email: data.email, password: data.password })
+        : api.register(data),
     onSuccess: () => {
       qc.invalidateQueries()
       navigate('/')

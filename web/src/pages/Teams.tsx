@@ -39,7 +39,7 @@ export default function TeamsPage() {
   if (isPending) return <Spinner />
   if (error) return <ErrorBanner message={error.message} />
 
-  const teams = data!.teams
+  const teams = data!.teams ?? []
 
   return (
     <div className="mx-auto max-w-4xl">

@@ -12,7 +12,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-COPY --from=web /web/dist ./internal/console/dist
+COPY --from=web /internal/console/dist ./internal/console/dist
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/pacwai ./cmd/pacwai
 
 # ---- runtime ----

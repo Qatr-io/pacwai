@@ -38,7 +38,7 @@ func VerifyPassword(hash, password string) bool {
 		return false
 	}
 	var (
-		memory  uint32
+		memory              uint32
 		iterations, threads uint32
 	)
 	if _, err := fmt.Sscanf(parts[2], "m=%d,t=%d,p=%d", &memory, &iterations, &threads); err != nil {

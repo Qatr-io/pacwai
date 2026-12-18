@@ -7,6 +7,7 @@ import { Link, useParams } from 'react-router-dom'
 import { api } from '../api'
 import { useMe } from '../lib/hooks'
 import { ErrorBanner, Field, RoleChip, Spinner } from '../components/ui'
+import { WsNav } from '../components/WsNav'
 
 export default function WorkspacePage() {
   const { slug } = useParams()
@@ -83,6 +84,8 @@ export default function WorkspacePage() {
           </Link>
         </div>
       </div>
+
+      <WsNav slug={slug!} />
 
       <Card className="mb-6 px-5 py-4">
         <p className="text-[13px] text-zinc-500">

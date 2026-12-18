@@ -25,6 +25,9 @@ const (
 	ErrForbidden
 )
 
+// ErrNotFoundf builds a 404 domain error.
+func ErrNotFoundf(format string, args ...any) error { return ErrNotFound.newf(format, args...) }
+
 // ErrInvalidf builds a 422 domain error.
 func ErrInvalidf(format string, args ...any) error { return ErrInvalid.newf(format, args...) }
 

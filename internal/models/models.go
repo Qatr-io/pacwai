@@ -17,11 +17,11 @@ const (
 	SourceManual = "manual"
 	SourceSSO    = "sso"
 
-	UserStatusActive     = "active"
-	UserStatusSuspended  = "suspended"
-	WSStatusActive       = "active"
-	WSStatusSuspended    = "suspended"
-	WSStatusArchived     = "archived"
+	UserStatusActive    = "active"
+	UserStatusSuspended = "suspended"
+	WSStatusActive      = "active"
+	WSStatusSuspended   = "suspended"
+	WSStatusArchived    = "archived"
 )
 
 func newID(prefix string) string {
@@ -74,47 +74,38 @@ type PAT struct {
 
 // Workspace is a tenant: a set of teams, projects, shared agents and settings.
 type Workspace struct {
-	ID        string `json:"id"`
-	Slug      string `json:"slug"`
-	Name      string `json:"name"`
-	Status    string `json:"status"`
-	CreatedBy *string `json:"created_by"`
-	CreatedAt any    `json:"created_at"`
+	ID        string            `json:"id"`
+	Slug      string            `json:"slug"`
+	Name      string            `json:"name"`
+	Status    string            `json:"status"`
+	Settings  WorkspaceSettings `json:"settings"`
+	CreatedBy *string           `json:"created_by"`
+	CreatedAt any               `json:"created_at"`
 }
 
-// WorkspaceMember binds a user to a workspace with a role.
-type WorkspaceMember struct {
-	WorkspaceID string `json:"workspace_id"`
-	UserID      string `json:"user_id"`
-	Role        string `json:"role"`
-	Source      string `json:"source"`
+// WorkspaceSettings is the workspace configuration. M1: default policy
+// definition for new seeds; M2/M3 extend it.
+type WorkspaceSettings struct {
+	DefaultPolicyDefinitionID *string `json:"default_policy_definition_id"`
 }
 
 // Team is a human grouping inside a workspace.
 type Team struct {
-	ID           string  `json:"id"`
-	WorkspaceID  string  `json:"workspace_id"`
-	Slug         string  `json:"slug"`
-	Name         string  `json:"name"`
-	CreatedBy    *string `json:"created_by"`
-	CreatedAt    any     `json:"created_at"`
-	MemberCount  *int    `json:"member_count,omitempty"`
-}
-
-// TeamMember binds a user to a team with a role.
-type TeamMember struct {
-	TeamID  string `json:"team_id"`
-	UserID  string `json:"user_id"`
-	Role    string `json:"role"`
-	Source  string `json:"source"`
+	ID          string  `json:"id"`
+	WorkspaceID string  `json:"workspace_id"`
+	Slug        string  `json:"slug"`
+	Name        string  `json:"name"`
+	CreatedBy   *string `json:"created_by"`
+	CreatedAt   any     `json:"created_at"`
+	MemberCount *int    `json:"member_count,omitempty"`
 }
 
 // SsoGroupBinding maps an OIDC group claim to a membership (M3 activates it).
 type SsoGroupBinding struct {
-	ID           string  `json:"id"`
-	WorkspaceID  string  `json:"workspace_id"`
-	GroupClaim   string  `json:"group_claim"`
-	TeamID       *string `json:"team_id"`
-	Role         string  `json:"role"`
-	CreatedAt    any     `json:"created_at"`
+	ID          string  `json:"id"`
+	WorkspaceID string  `json:"workspace_id"`
+	GroupClaim  string  `json:"group_claim"`
+	TeamID      *string `json:"team_id"`
+	Role        string  `json:"role"`
+	CreatedAt   any     `json:"created_at"`
 }

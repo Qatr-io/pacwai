@@ -37,11 +37,12 @@ func (h *Handler) GetWorkspace(w http.ResponseWriter, r *http.Request) {
 }
 
 type patchWSReq struct {
-	Name   *string `json:"name"`
-	Status *string `json:"status"`
+	Name     *string                   `json:"name"`
+	Status   *string                   `json:"status"`
+	Settings *models.WorkspaceSettings `json:"settings"`
 }
 
-// PatchWorkspace renames a workspace or changes its status (admin only).
+// PatchWorkspace renames a workspace, changes its status or settings (admin only).
 func (h *Handler) PatchWorkspace(w http.ResponseWriter, r *http.Request) {
 	scope, err := h.resolveScope(r, chi.URLParam(r, "ref"))
 	if err != nil {
@@ -57,7 +58,25 @@ func (h *Handler) PatchWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	ws, err := h.svc.PatchWorkspace(r.Context(), scope.Workspace.ID, req.Name, req.Status)
+	if req.Settings != nil && req.Settings.DefaultPolicyDefinitionID != nil && *req.Settings.DefaultPolicyDefinitionID == "" {
+		req.Settings.DefaultPolicyDefinitionID = nil
+	}
+	if req.Settings != nil && req.Settings.DefaultPolicyDefinitionID != nil {
+		d, err := h.dom.GetPolicyDef(r.Context(), *req.Settings.DefaultPolicyDefinitionID)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		if d.WorkspaceID != nil && *d.WorkspaceID != scope.Workspace.ID {
+			writeErr(w, org.ErrNotFoundf("policy definition not found"))
+			return
+		}
+		if d.WorkspaceID == nil && !h.isInstanceAdmin(r) {
+			writeErr(w, org.ErrNotFoundf("policy definition not found"))
+			return
+		}
+	}
+	ws, err := h.svc.PatchWorkspace(r.Context(), scope.Workspace.ID, req.Name, req.Status, req.Settings)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -516,6 +535,10 @@ func (h *Handler) InstanceCreateUser(w http.ResponseWriter, r *http.Request) {
 	if req.OrgRole == "" {
 		req.OrgRole = models.OrgRoleMember
 	}
+	if req.OrgRole != models.OrgRoleMember && req.OrgRole != models.OrgRoleAdmin {
+		writeErr(w, org.ErrInvalidf("invalid org_role %q (admin|member)", req.OrgRole))
+		return
+	}
 	hash, err := hashPassword(req.Password)
 	if err != nil {
 		writeErr(w, err)
@@ -549,7 +572,7 @@ func (h *Handler) InstancePatchUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.Status != nil {
-		if err := h.svc.SetUserStatus(r.Context(), id, *req.Status); err != nil {
+		if err := h.svc.SetUserStatus(r.Context(), actorID(r), id, *req.Status); err != nil {
 			writeErr(w, err)
 			return
 		}

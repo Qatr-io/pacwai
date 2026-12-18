@@ -1,0 +1,160 @@
+import { useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Button, Card } from '@heroui/react'
+import { ChevronRight, Save, Settings } from 'lucide-react'
+import { Link, useParams } from 'react-router-dom'
+import { api, type WorkspaceSettings } from '../api'
+import { useMe } from '../lib/hooks'
+import { ErrorBanner, Field, RoleChip, Spinner } from '../components/ui'
+import { WsNav } from '../components/WsNav'
+
+export default function WsSettingsPage() {
+  const { slug } = useParams()
+  const { user } = useMe()
+  const qc = useQueryClient()
+
+  const { data, isPending, error } = useQuery({
+    queryKey: ['workspace', slug],
+    queryFn: () => api.workspaces.get(slug!),
+    enabled: !!slug,
+  })
+  const { data: defsData } = useQuery({
+    queryKey: ['policy-defs', slug],
+    queryFn: () => api.policyDefs.wsList(slug!),
+    enabled: !!slug,
+  })
+
+  const [name, setName] = useState<string | null>(null)
+  const [status, setStatus] = useState<string | null>(null)
+  const [defId, setDefId] = useState<string | null>(null)
+  const [err, setErr] = useState('')
+  const [saved, setSaved] = useState(false)
+
+  const isWsAdmin = data?.role === 'admin' || user.org_role === 'admin'
+
+  const save = useMutation({
+    mutationFn: () => {
+      const ws = data!.workspace
+      const payload: { name?: string; status?: string; settings?: WorkspaceSettings } = {}
+      const nextName = name ?? ws.name
+      const nextStatus = status ?? ws.status
+      if (nextName !== ws.name) payload.name = nextName
+      if (nextStatus !== ws.status) payload.status = nextStatus
+      const nextDef = defId ?? ws.settings?.default_policy_definition_id ?? ''
+      const curDef = ws.settings?.default_policy_definition_id ?? ''
+      if (nextDef !== curDef) {
+        payload.settings = { default_policy_definition_id: nextDef }
+      }
+      return api.workspaces.patch(slug!, payload)
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['workspace', slug] })
+      setErr('')
+      setSaved(true)
+      setTimeout(() => setSaved(false), 1500)
+      setName(null)
+      setStatus(null)
+      setDefId(null)
+    },
+    onError: (e) => {
+      setErr(e instanceof Error ? e.message : 'Request failed')
+      setSaved(false)
+    },
+  })
+
+  if (isPending) return <Spinner />
+  if (error) return <ErrorBanner message={error.message} />
+
+  const ws = data!.workspace
+  const defs = defsData?.policy_definitions ?? []
+
+  return (
+    <div className="mx-auto max-w-4xl">
+      <div className="mb-4 flex items-center justify-between">
+        <div>
+          <nav className="mb-1 flex items-center gap-1.5 text-[12px] text-zinc-500">
+            <Link to="/" className="hover:text-teal-600">Workspaces</Link>
+            <ChevronRight size={12} />
+            <span>{ws.name}</span>
+          </nav>
+          <h1 className="flex items-center gap-2 font-heading text-xl font-bold tracking-tight">
+            <Settings size={18} className="text-teal-600 dark:text-teal-400" /> Settings
+          </h1>
+        </div>
+        <div className="text-[12.5px] text-zinc-500">
+          Your role: <RoleChip role={data!.role} />
+        </div>
+      </div>
+      <WsNav slug={slug!} />
+
+      <ErrorBanner message={err} />
+
+      <Card className="mb-6 space-y-4 px-5 py-4">
+        <div>
+          <p className="mb-1.5 text-[12px] font-semibold uppercase tracking-wider text-zinc-400">General</p>
+          <div className="grid grid-cols-2 gap-4">
+            <Field label="Name">
+              <input
+                className="pw-input"
+                value={name ?? ws.name}
+                onChange={(e) => setName(e.target.value)}
+                disabled={!isWsAdmin}
+              />
+            </Field>
+            <Field label="Status">
+              <select
+                className="pw-input"
+                value={status ?? ws.status}
+                onChange={(e) => setStatus(e.target.value)}
+                disabled={!isWsAdmin}
+              >
+                <option value="active">active</option>
+                <option value="suspended">suspended</option>
+                <option value="archived">archived</option>
+              </select>
+            </Field>
+          </div>
+          <p className="mt-1 font-mono text-[11.5px] text-zinc-400">
+            /{ws.slug} · created {new Date(ws.created_at).toLocaleDateString()}
+          </p>
+        </div>
+
+        <div className="border-t border-zinc-100 pt-4 dark:border-zinc-800">
+          <p className="mb-1.5 text-[12px] font-semibold uppercase tracking-wider text-zinc-400">Default policy</p>
+          <Field label="Default policy definition">
+            <select
+              className="pw-input"
+              value={defId ?? ws.settings?.default_policy_definition_id ?? ''}
+              onChange={(e) => setDefId(e.target.value)}
+              disabled={!isWsAdmin || defs.length === 0}
+            >
+              <option value="">No default</option>
+              {defs.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.name} ({d.workspace_id ? 'workspace' : 'instance'})
+                </option>
+              ))}
+            </select>
+          </Field>
+          <p className="mt-1.5 text-[12px] text-zinc-400">
+            New seeds that do not pick a definition explicitly use this one.
+            {defs.length === 0 && ' Create a policy definition first.'}
+          </p>
+        </div>
+
+        {isWsAdmin && (
+          <div className="flex items-center justify-end gap-2 border-t border-zinc-100 pt-4 dark:border-zinc-800">
+            {saved && <span className="text-[12.5px] font-medium text-teal-600">Saved.</span>}
+            <Button
+              size="sm"
+              isPending={save.isPending}
+              onPress={() => save.mutate()}
+            >
+              <Save size={14} /> Save
+            </Button>
+          </div>
+        )}
+      </Card>
+    </div>
+  )
+}

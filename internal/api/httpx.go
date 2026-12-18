@@ -5,11 +5,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
+	"strings"
 
 	"github.com/Qatr-io/pacwai/internal/auth"
 	"github.com/Qatr-io/pacwai/internal/config"
+	"github.com/Qatr-io/pacwai/internal/domain"
 	"github.com/Qatr-io/pacwai/internal/org"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type ctxKey int
@@ -20,15 +26,17 @@ const (
 
 // Handler bundles dependencies for the HTTP handlers.
 type Handler struct {
+	pool     *pgxpool.Pool
 	svc      *org.Service
+	dom      *domain.Service
 	auth     *auth.Authenticator
 	sessions *auth.Sessions
 	cfg      *config.Config
 }
 
 // New builds the handler set.
-func New(svc *org.Service, a *auth.Authenticator, sessions *auth.Sessions, cfg *config.Config) *Handler {
-	return &Handler{svc: svc, auth: a, sessions: sessions, cfg: cfg}
+func New(pool *pgxpool.Pool, svc *org.Service, dom *domain.Service, a *auth.Authenticator, sessions *auth.Sessions, cfg *config.Config) *Handler {
+	return &Handler{pool: pool, svc: svc, dom: dom, auth: a, sessions: sessions, cfg: cfg}
 }
 
 // actorUser returns the authenticated user injected by loadActor.
@@ -78,13 +86,65 @@ func writeErr(w http.ResponseWriter, err error) {
 		status = http.StatusUnprocessableEntity
 		code = "invalid"
 	}
-	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": err.Error()}})
+	var fieldErr *json.UnmarshalFieldError
+	if errors.As(err, &fieldErr) {
+		status = http.StatusUnprocessableEntity
+		code = "invalid"
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		status = http.StatusRequestEntityTooLarge
+		code = "too_large"
+	}
+	// Last-resort mapping for raw pg errors that escaped domain handling:
+	// keep status codes meaningful and never leak constraint names.
+	var pgErr *pgconn.PgError
+	if dErr == nil && errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "23503", "23505": // foreign_key_violation, unique_violation
+			status, code = http.StatusConflict, "conflict"
+		case "23514": // check_violation
+			status, code = http.StatusUnprocessableEntity, "invalid"
+		}
+	}
+	message := err.Error()
+	switch {
+	case status == http.StatusInternalServerError:
+		// Unexpected error: log the details server-side and return a
+		// generic message (raw errors can carry SQL / constraint names).
+		slog.Error("request failed", "err", err)
+		message = "internal server error"
+	case jsonErr != nil || fieldErr != nil:
+		message = "invalid request body" // don't leak struct/field names
+	case pgErr != nil:
+		if code == "conflict" {
+			message = "resource conflict"
+		} else {
+			message = "invalid value"
+		}
+	}
+	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": message}})
 }
 
 func decodeJSON(r *http.Request, v any) error {
 	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
 	dec.DisallowUnknownFields()
-	return dec.Decode(v)
+	if err := dec.Decode(v); err != nil {
+		// Go >=1.24 reports unknown fields as a plain errorString, so match
+		// on the message and map it to a 422 domain error.
+		if strings.HasPrefix(err.Error(), "json: unknown field") {
+			return org.ErrInvalidf("invalid request body: %s", err.Error())
+		}
+		var syntaxErr *json.SyntaxError
+		if errors.As(err, &syntaxErr) {
+			return org.ErrInvalidf("invalid request body: %s", err.Error())
+		}
+		if errors.Is(err, io.EOF) {
+			return org.ErrInvalidf("invalid request body: empty")
+		}
+		return err
+	}
+	return nil
 }
 
 // loadActor loads the authenticated user into context and enforces status.

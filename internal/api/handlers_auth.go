@@ -134,17 +134,17 @@ func (h *Handler) Me(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"user":      u,
+		"user":       u,
 		"workspaces": ws,
-		"teams":     teams,
+		"teams":      teams,
 	})
 }
 
 // ---------- PATs (personal domain) ----------
 
 type patReq struct {
-	Name         string `json:"name"`
-	ExpiresInDays int   `json:"expires_in_days"` // 0 = never
+	Name          string `json:"name"`
+	ExpiresInDays int    `json:"expires_in_days"` // 0 = never
 }
 
 // CreatePat mints a personal access token (returned once).

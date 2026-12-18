@@ -1,0 +1,31 @@
+# VCS & metadata
+.git
+.github
+*.md
+LICENSE
+NOTICE
+Makefile
+Dockerfile
+
+# Build artifacts
+bin/
+/pacwai
+dist/
+*.log
+
+# Local env
+.env
+.env.*
+
+# Web build context (rebuilt inside the image)
+web/node_modules/
+web/dist/
+
+# Console build output (embedded, rebuilt in the web stage)
+internal/console/dist/
+
+# Dev-only
+smoke/
+.idea/
+.vscode/
+*.tsbuildinfo

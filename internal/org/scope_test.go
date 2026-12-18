@@ -8,9 +8,9 @@ import (
 
 func TestScopeIsWSAdmin(t *testing.T) {
 	cases := []struct {
-		name    string
-		scope   Scope
-		want    bool
+		name  string
+		scope Scope
+		want  bool
 	}{
 		{"member is not admin", Scope{WSRole: models.WSRoleMember}, false},
 		{"ws admin", Scope{WSRole: models.WSRoleAdmin}, true},

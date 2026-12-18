@@ -42,6 +42,12 @@ func (s *Service) ResolveWorkspace(ctx context.Context, actorID, ref, actorOrgRo
 	if actorOrgRole == models.OrgRoleAdmin {
 		return &Scope{Workspace: *ws, WSRole: models.WSRoleAdmin, InstanceAdmin: true}, nil
 	}
+	if ws.Status != models.WSStatusActive {
+		// Suspended/archived workspaces are invisible to regular members
+		// (same 404 as non-members); instance admins keep access above so
+		// they can restore the workspace.
+		return nil, ErrNotFound.newf("workspace not found")
+	}
 	role, err := s.WorkspaceMembership(ctx, ws.ID, actorID)
 	if err != nil {
 		return nil, err
