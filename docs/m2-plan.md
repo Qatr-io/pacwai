@@ -114,21 +114,58 @@ pas une gateway : il stocke la config des gateways externes.
   `min_approvers` distincts + `min_approver_role` (rôle projet) +
   anti self-approval selon la rule.
 
-### S5 — Runner K8s (3 phases)
+### S5 — Runner (seam async, jetons GSA, K8s)
 
-- Client K8s : namespace `pacwai-{workspace-slug}` (créé à la demande ;
-  le slug peut finir par `-` — le retirer avant composition, un namespace
-  K8s doit finir par un alphanumérique), 1
-  pod par run, phases **prepare → agent → finalize** (design §6) ;
-  NetworkPolicy par namespace : egress API du provider + gateway AI +
-  service mémoire (S6) uniquement.
-- **Phase 2** du secret : le pod agent ne reçoit ni clé gateway ni token
-  repo — un token éphémère `gsa_` (JWT HS256, scope seed/stage/projet,
-  TTL 1 h) autorise uniquement le report d'artefacts + timeline
-  (endpoints internes) + l'accès mémoire scopé projet+seed (S6).
-- **Mode mock** (`PACWAI_RUNNER_MODE=mock`, défaut sans cluster) : simule
-  prepare/agent/finalize en local avec des artefacts factices — c'est le
-  mode CI/smoke/dev ; le mode K8s réel reste testé manuellement (kind).
+Découpé en sous-tranches (le design §6 « 3 phases » est respecté ; clone
+réel + push/PR sont **S7**) :
+
+- **S5-a — seam runner asynchrone + deadline par run** (livré) :
+  `Runner.Start`/`Poll` (Outcome) ; deadline tamponnée à l'INSERT du run +
+  sweep des runs dépassés → `timeout` (migration 0009). Le mock résout en
+  intra-tick ; un vrai runner reste en vol jusqu'au poll suivant (site de
+  poll unique dans `driveStage`).
+- **S5-b' — jetons `gsa_` scopés run + endpoints internes de report**
+  (livré) : le pod sandbox ne reçoit QU'un jeton éphémère `gsa_` (JWT HS256,
+  claims `run_id`/`seed_id`/`project_id`/`stage`, TTL = deadline du run + 5 m
+  — et non le « 1 h » du design qui supposait le timeout 30 m par défaut).
+  `POST /api/v1/internal/runs/{run_id}/events` + `/artifact` : hors auth
+  session (middleware `requireGSA`, Bearer `gsa_` uniquement), scope run
+  verrouillé — un jeton du run A n'écrit jamais le run B. Le pod a **zéro**
+  credential git / gateway (design §6 phase 2).
+- **S5-c — runner K8s** (`PACWAI_RUNNER_MODE=mock|k8s`, défaut `mock` ; mode
+  k8s sans kubeconfig joignable → erreur de démarrage explicite, jamais de
+  fallback silencieux) : 1 pod par run — initContainer **prepare** (staging du
+  contexte de stage : seed, specification, prompt) + container **agent**
+  (stub MVP : pas de gateway AI en périmètre). Namespace
+  `pacwai-{workspace-slug}` créé à la demande (slug K8s-safe : minuscules,
+  `[a-z0-9-]`, ≤63, finissant alphanumérique) ; NetworkPolicy ingress
+  deny-all + egress DNS + CIDRs opérateur (IPBlock, pas de FQDN).
+  Orchestration restart-safe : coordonnées du pod dans
+  `run.k8s_namespace`/`k8s_pod` (colonnes déjà présentes — **aucune
+  migration**). Sous-tranches : **c1** mécanique (builders purs + Start/Poll,
+  tests client-go `fake`, sans cluster) ; **c2** secret-scan serveur du diff
+  reporté (finalize) ; **c3** images minimales + vérification kind manuelle
+  (cluster jetable). Le mode K8s réel reste testé manuellement (kind).
+
+Follow-ups de revue S5-c1 (backlog, horodatés) :
+- **AVANT S7 (requis)** : `sanitizeSlug` n'est pas injectif sur les slugs
+  DB-legaux (`"ab"` vs `"ab-"` → même namespace) — perimètre d'impact
+  aujourd'hui contenue (ingress deny-all + scope GSA), mais les Secrets
+  repo de S7 escaladent. Fix : resserrer `slugRE` à la création (mig +
+  validation org) ou queue de hash du slug brut dans `namespaceFor`.
+- **AVANT S7 (requis)** : reaping des pods (fenêtre orpheline : pod créé +
+  `SetRunPod` échoué → pod vivant hors run résolu) — le sweep de deadline
+  résout le run mais pas le pod ; avec des credentials repo dans les pods,
+  un run timout garderait la capacité de push.
+- **c3 (prérequis)** : securityContext pod (runAsNonRoot, drop ALL,
+  readOnlyRootFilesystem — couplé au choix d'image) + vérif RBAC
+  (SelfSubjectAccessReview ou manuel kind : namespaces/netpols/pods
+  get-create-delete) + confirmation que le CNI applique la NetworkPolicy
+  (le fake clientset ne l'applique pas).
+- Documenté acceptés : egress DNS 0.0.0.0/0:53 (tunneling DNS — à revisit
+  avec l'agent réel), CIDRs opérateur all-ports, dérive NetworkPolicy non
+  réconciliée (recrée uniquement si le namespace est supprimé), GSA via env
+  var (hardening : Secret K8s).
 
 ### S6 — Mémoire projet & seed (service local dans la stack)
 
@@ -328,9 +365,13 @@ pas une gateway : il stocke la config des gateways externes.
 
 ## Décisions ouvertes (trancher au S0 de M2)
 
-1. Client K8s : `client-go` ou API REST directe (légèreté de l'embed).
-2. Format du token `gsa_` : JWT HS256 scope `{seed_id, stage, run_id}`,
-   TTL 1 h, middlewares internes dédiés (pas de session humaine).
+1. ~~Client K8s : `client-go` ou API REST directe~~ → **tranché (S5-c1) :
+   `client-go` v0.37.1** (fake clientset testable hors cluster, typage
+   complet, house pattern).
+2. ~~Format du token `gsa_`~~ → **tranché (S5-b') : JWT HS256 compact**
+   (claims typ/run_id/seed_id/project_id/stage, exp requis) ; TTL =
+   deadline du run + 5 m (pas « 1 h » — aligné sur le timeout réel) ;
+   middlewares internes dédiés (`requireGSA`), scope run verrouillé.
 3. Multi-gateways : S1 part sur un provider `is_default` par scope ;
    l'ajout d'un `model_provider_id` sur l'agent n'est prévu que si un cas
    réel apparaît (YAGNI).

@@ -6,8 +6,12 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
@@ -23,6 +27,9 @@ import (
 	"github.com/Qatr-io/pacwai/internal/org"
 	"github.com/Qatr-io/pacwai/internal/runner"
 	"github.com/Qatr-io/pacwai/internal/scheduler"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
 )
 
 func main() {
@@ -63,10 +70,42 @@ func run() error {
 	authenticator := auth.NewAuthenticator(sessions, svc.LookupPAT)
 	handler := api.New(pool, svc, dom, authenticator, sessions, cfg)
 
-	// S5-a async runner seam (Start/Poll) + per-run deadline; the mock is
-	// the CI/smoke/dev mode. PACWAI_RUNNER_MODE and the K8s runner land
-	// with S5-c.
-	dom.SetRunner(runner.NewMock())
+	// S5-a async runner seam (Start/Poll) + per-run deadline.
+	// PACWAI_RUNNER_MODE selects the runner (config.Load validated it):
+	// "mock" (default — the in-process deterministic CI/smoke/dev mode)
+	// or "k8s" (S5-c: one namespace + pod per run behind a run-scoped
+	// GSA). The k8s path fails fast here if the cluster is unreachable —
+	// a silent mock fallback would mislabel every run's provenance.
+	switch cfg.RunnerMode {
+	case "k8s":
+		clientset, err := k8sClientset()
+		if err != nil {
+			return err
+		}
+		// Ping before serving: a misconfigured kubeconfig must not
+		// surface as runs that never leave 'preparing'.
+		if _, err := clientset.Discovery().ServerVersion(); err != nil {
+			return fmt.Errorf("PACWAI_RUNNER_MODE=k8s but the cluster is unreachable: %w", err)
+		}
+		// Egress sanity (review M-3): a config whose API URL is not inside
+		// an allowed egress CIDR produces pods that can never report —
+		// every run would silently burn its deadline. Warn, never fatal
+		// (DNS may be transiently unavailable; the operator may have a
+		// reason we cannot see).
+		warnAPIEgress(cfg)
+		// *domain.Service satisfies runner.RunStore (asserted at compile
+		// time in domain/runstore.go) — the run row carries everything
+		// the runner needs across restarts.
+		dom.SetRunner(runner.NewK8s(clientset, auth.NewGSAMinter(cfg.SecretKey), dom, runner.K8sConfig{
+			NamespacePrefix: cfg.K8sNamespacePrefix,
+			PrepareImage:    cfg.K8sPrepareImage,
+			AgentImage:      cfg.K8sAgentImage,
+			EgressCIDRs:     cfg.K8sEgressCIDRs,
+			APIURL:          cfg.K8sAPIURL,
+		}))
+	default: // "mock" — unchanged default; smoke/dev need no cluster.
+		dom.SetRunner(runner.NewMock())
+	}
 	dom.SetRunTimeout(cfg.RunTimeout)
 
 	mux := http.NewServeMux()
@@ -104,4 +143,61 @@ func run() error {
 		}
 		return err
 	}
+}
+
+// warnAPIEgress best-effort checks that PACWAI_K8S_API_URL is reachable
+// through the configured egress CIDRs (the NetworkPolicy gates the pod's
+// report path). Warnings only — startup must not die on a DNS hiccup.
+func warnAPIEgress(cfg *config.Config) {
+	if len(cfg.K8sEgressCIDRs) == 0 {
+		slog.Warn("PACWAI_K8S_EGRESS_CIDRS is empty: agent pods can only reach DNS — the API URL is likely unreachable and runs will time out at their deadline",
+			"api_url", cfg.K8sAPIURL)
+		return
+	}
+	u, err := url.Parse(cfg.K8sAPIURL)
+	if err != nil {
+		slog.Warn("PACWAI_K8S_API_URL is not a valid URL — skipping the egress reachability check", "err", err)
+		return
+	}
+	host := u.Hostname()
+	ips, err := net.LookupHost(host)
+	if err != nil {
+		slog.Warn("could not resolve the PACWAI_K8S_API_URL host for the egress check — skipping", "host", host, "err", err)
+		return
+	}
+	for _, raw := range ips {
+		ip, err := netip.ParseAddr(raw)
+		if err != nil {
+			continue
+		}
+		for _, c := range cfg.K8sEgressCIDRs {
+			if p, err := netip.ParsePrefix(c); err == nil && p.Contains(ip) {
+				return // at least one resolved address is inside an allowed CIDR
+			}
+		}
+	}
+	slog.Warn("PACWAI_K8S_API_URL resolves outside every PACWAI_K8S_EGRESS_CIDR — agent pods may be unable to report and runs may time out",
+		"api_url", cfg.K8sAPIURL)
+}
+
+// k8sClientset builds the Kubernetes clientset for PACWAI_RUNNER_MODE=k8s:
+// in-cluster service-account config first, falling back to the user's
+// kubeconfig for local development — KUBECONFIG (a list, like kubectl)
+// first, then ~/.kube/config.
+func k8sClientset() (kubernetes.Interface, error) {
+	rc, err := rest.InClusterConfig()
+	if err != nil {
+		loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
+		cc := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
+			loadingRules, &clientcmd.ConfigOverrides{})
+		rc, err = cc.ClientConfig()
+		if err != nil {
+			return nil, fmt.Errorf("PACWAI_RUNNER_MODE=k8s: no in-cluster config and no usable kubeconfig: %w", err)
+		}
+	}
+	clientset, err := kubernetes.NewForConfig(rc)
+	if err != nil {
+		return nil, fmt.Errorf("PACWAI_RUNNER_MODE=k8s: build clientset: %w", err)
+	}
+	return clientset, nil
 }

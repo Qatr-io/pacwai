@@ -244,6 +244,15 @@ func (s *Service) driveStage(ctx context.Context, sd *models.Seed) (bool, error)
 			}
 			return false, s.applyRunResult(ctx, sd, rule, stage, latest.ID, nil, perr)
 		default:
+			if perr != nil {
+				// In-flight is silent; a poll ERROR would otherwise
+				// vanish into the next tick and surface only as the
+				// deadline sweep's "run deadline exceeded" 30m later.
+				// In k8s mode this is where RBAC/network faults show
+				// up (review M-4) — log it, keep the retry semantics.
+				slog.Warn("engine: run poll error (retrying next tick)",
+					"run_id", latest.ID, "err", perr)
+			}
 			return true, nil // in flight or transient poll error: next tick
 		}
 	case models.RunAwaitingApproval:

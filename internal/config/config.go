@@ -3,10 +3,17 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
+
+// k8sLabelRE is the DNS-1123 label constraint (RFC 1123): the shape every
+// Kubernetes namespace name must have.
+var k8sLabelRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 
 // Config holds all runtime configuration.
 type Config struct {
@@ -33,18 +40,55 @@ type Config struct {
 	// it at run insert and the tick's sweep times out live runs past it
 	// (S5-a). Defaults to 30m.
 	RunTimeout time.Duration
+	// RunnerMode selects the stage runner wired into the engine: "mock"
+	// (default; the in-process deterministic CI/smoke/dev mode) or
+	// "k8s" (S5-c: one namespace + pod per run behind a run-scoped GSA).
+	RunnerMode string
+	// K8s runner settings (S5-c). Only required when RunnerMode is
+	// "k8s"; ignored (never validated) in mock mode.
+
+	// K8sNamespacePrefix is the prefix of every per-workspace run
+	// namespace ("pacwai" → "pacwai-{slug}"). Defaults to "pacwai".
+	K8sNamespacePrefix string
+	// K8sPrepareImage is the initContainer image that stages the run
+	// context before the agent starts.
+	K8sPrepareImage string
+	// K8sAgentImage is the agent container image.
+	K8sAgentImage string
+	// K8sEgressCIDRs are the egress allowances (on top of DNS) the
+	// per-namespace NetworkPolicy grants the agent pod. Each CIDR is
+	// allowed on ALL ports; the CIDR serving K8sAPIURL (typically the
+	// cluster Service CIDR for an in-cluster URL) MUST be included or
+	// pods can never report — startup warns when it does not look
+	// reachable (cmd/pacwai warnAPIEgress).
+	K8sEgressCIDRs []string
+	// K8sAPIURL is the in-cluster base URL the agent pod calls back to
+	// with its GSA token (report path, design §6).
+	K8sAPIURL string
 }
 
 // Load reads configuration from the environment, applying defaults.
 func Load() (*Config, error) {
 	cfg := &Config{
-		DBURL:             os.Getenv("PACWAI_DB_URL"),
-		SecretKey:         os.Getenv("PACWAI_SECRET_KEY"),
-		HTTPAddr:          envOr("PACWAI_HTTP_ADDR", ":8080"),
-		OpenRegister:      false,
-		SessionTTL:        30 * 24 * time.Hour,
-		SchedulerInterval: 15 * time.Second,
-		RunTimeout:        30 * time.Minute,
+		DBURL:              os.Getenv("PACWAI_DB_URL"),
+		SecretKey:          os.Getenv("PACWAI_SECRET_KEY"),
+		HTTPAddr:           envOr("PACWAI_HTTP_ADDR", ":8080"),
+		OpenRegister:       false,
+		SessionTTL:         30 * 24 * time.Hour,
+		SchedulerInterval:  15 * time.Second,
+		RunTimeout:         30 * time.Minute,
+		RunnerMode:         envOr("PACWAI_RUNNER_MODE", "mock"),
+		K8sNamespacePrefix: envOr("PACWAI_K8S_NAMESPACE_PREFIX", "pacwai"),
+		K8sPrepareImage:    os.Getenv("PACWAI_K8S_PREPARE_IMAGE"),
+		K8sAgentImage:      os.Getenv("PACWAI_K8S_AGENT_IMAGE"),
+		K8sAPIURL:          os.Getenv("PACWAI_K8S_API_URL"),
+	}
+	if v := os.Getenv("PACWAI_K8S_EGRESS_CIDRS"); v != "" {
+		for _, part := range strings.Split(v, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				cfg.K8sEgressCIDRs = append(cfg.K8sEgressCIDRs, p)
+			}
+		}
 	}
 	if v := os.Getenv("PACWAI_OPEN_REGISTER"); v != "" {
 		b, err := strconv.ParseBool(v)
@@ -94,6 +138,38 @@ func Load() (*Config, error) {
 			return nil, fmt.Errorf("PACWAI_RUN_TIMEOUT must be at least 1s")
 		}
 		cfg.RunTimeout = d
+	}
+	// Runner mode (S5-c): the engine always has a runner, so an unknown
+	// mode is a configuration error, not a runtime surprise.
+	switch cfg.RunnerMode {
+	case "mock", "k8s":
+	default:
+		return nil, fmt.Errorf("PACWAI_RUNNER_MODE must be mock or k8s (got %q)", cfg.RunnerMode)
+	}
+	// K8s requirements apply only in k8s mode: the mock runner needs
+	// none of these and the dev/smoke default must stay config-free.
+	if cfg.RunnerMode == "k8s" {
+		// The prefix is composed into every namespace name unsanitized,
+		// so it must itself be a DNS-1123 label — and short enough that
+		// the runner's truncation budget stays positive (63 − prefix −
+		// 2 joiners − 4 hash hex digits > 0).
+		if !k8sLabelRE.MatchString(cfg.K8sNamespacePrefix) || len(cfg.K8sNamespacePrefix) > 56 {
+			return nil, fmt.Errorf("PACWAI_K8S_NAMESPACE_PREFIX must be a DNS-1123 label (lowercase alphanumeric and '-', starting and ending alphanumeric) of at most 56 characters (got %q)", cfg.K8sNamespacePrefix)
+		}
+		if cfg.K8sPrepareImage == "" {
+			return nil, fmt.Errorf("PACWAI_K8S_PREPARE_IMAGE is required when PACWAI_RUNNER_MODE=k8s")
+		}
+		if cfg.K8sAgentImage == "" {
+			return nil, fmt.Errorf("PACWAI_K8S_AGENT_IMAGE is required when PACWAI_RUNNER_MODE=k8s")
+		}
+		if cfg.K8sAPIURL == "" {
+			return nil, fmt.Errorf("PACWAI_K8S_API_URL is required when PACWAI_RUNNER_MODE=k8s")
+		}
+		for _, c := range cfg.K8sEgressCIDRs {
+			if _, err := netip.ParsePrefix(c); err != nil {
+				return nil, fmt.Errorf("PACWAI_K8S_EGRESS_CIDRS: %q: %w", c, err)
+			}
+		}
 	}
 	if cfg.DBURL == "" {
 		return nil, fmt.Errorf("PACWAI_DB_URL is required")
