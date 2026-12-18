@@ -34,7 +34,7 @@ Gitea or GitHub.
 
 | Layer | Tech |
 |---|---|
-| Backend | Go 1.25, chi v5, single binary, embedded console (`go:embed`) |
+| Backend | Go 1.27, chi v5, single binary, embedded console (`go:embed`) |
 | Database | PostgreSQL 16, versioned SQL migrations |
 | Console | React 19, Vite, Tailwind CSS 4, HeroUI, TanStack Query |
 | Runners | Kubernetes, one pod per stage run (M2) |
@@ -43,16 +43,31 @@ Gitea or GitHub.
 ## Quickstart (dev)
 
 ```sh
+cp deploy/compose/.env.example deploy/compose/.env
+# edit deploy/compose/.env: set PACWAI_SECRET_KEY (openssl rand -hex 32)
 docker compose -f deploy/compose/docker-compose.yml up -d
 # console: http://localhost:8080
 # first registered user becomes the instance admin
 ```
 
+## Deployment (Kubernetes)
+
+Helm chart in `deploy/helm/pacwai` (see its README):
+
+```sh
+helm install pacwai ./deploy/helm/pacwai -n pacwai --create-namespace
+kubectl -n pacwai port-forward svc/pacwai 8080:8080
+```
+
+Bundled PostgreSQL by default; point `postgres.external.url` at your own
+database for production. The image (`Dockerfile`, multi-stage, distroless)
+builds with `docker build -t pacwai .`.
+
 ## Development
 
 ```sh
 make run        # backend + web (vite dev proxy)
-make test       # go test ./... + web build check
+make test       # go vet + go test ./...
 make build      # production binary with embedded console
 ```
 
@@ -61,9 +76,9 @@ make build      # production binary with embedded console
 | Milestone | Status |
 |---|---|
 | M0 — skeleton, auth, workspaces/teams/RBAC, console shell | done |
-| M1 — projects, agents, skills, policies, seeds, routines | |
+| M1 — projects, agents, skills, policies, seeds, routines | done |
 | M2 — K8s runner, 5-stage orchestration, approvals, Gitea delivery | |
-| M3 — SSO OIDC, GitHub, hash-chained audit, Helm | |
+| M3 — SSO OIDC, GitHub, hash-chained audit | |
 
 See [docs/design.md](docs/design.md) for the full design.
 

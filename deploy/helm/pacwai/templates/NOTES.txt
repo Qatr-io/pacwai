@@ -1,0 +1,22 @@
+pacwai {{ .Chart.AppVersion }} has been deployed ({{ .Values.replicaCount }} replica{{ if ne (int .Values.replicaCount) 1 }}s{{ end }}).
+
+1. Get the console:
+
+   kubectl -n {{ .Release.Namespace }} port-forward \
+     svc/{{ include "pacwai.fullname" . }} 8080:{{ .Values.service.port }}
+
+   then open http://localhost:8080
+
+2. Accounts:
+{{- if .Values.config.openRegister }}
+   - The first registered account becomes the instance admin.
+   - Open registration stays enabled afterwards.
+{{- else }}
+   - The first registered account becomes the instance admin (bootstrap).
+   - Self-registration is closed afterwards — create users from
+     Instance -> Users (or PACWAI_OPEN_REGISTER: "true" in the ConfigMap).
+{{- end }}
+{{- if not .Values.ingress.enabled }}
+3. No ingress is configured — use the port-forward above, or re-run
+   with --set ingress.enabled=true (plus hosts/tls) for a permanent URL.
+{{- end }}

@@ -1,0 +1,13 @@
+apiVersion: v2
+name: pacwai
+description: >-
+  pacwai — open-source multi-tenant AI agent control plane.
+  Single binary (REST API + embedded console) + PostgreSQL.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - ai-agents
+  - control-plane
+  - multi-tenant
+  - orchestration

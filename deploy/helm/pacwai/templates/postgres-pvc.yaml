@@ -1,0 +1,18 @@
+{{- if .Values.postgres.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "pacwai.fullname" . }}-postgres-data
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "pacwai.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ .Values.postgres.data.size | quote }}
+  {{- if .Values.postgres.data.storageClass }}
+  storageClassName: {{ .Values.postgres.data.storageClass | quote }}
+  {{- end }}
+{{- end }}

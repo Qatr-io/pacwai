@@ -1,0 +1,104 @@
+# Default values for pacwai.
+
+replicaCount: 1
+
+image:
+  repository: qatr/pacwai
+  # Defaults to the chart appVersion when empty.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+service:
+  type: ClusterIP
+  port: 8080
+
+# --- Runtime (non-sensitive) configuration ---------------------------------
+config:
+  # Bootstrap note: the FIRST registered account always becomes the
+  # instance admin, even when this is false. This flag only keeps
+  # self-registration open for subsequent sign-ups.
+  openRegister: false
+  # Mark the session cookie Secure — enable when serving over HTTPS.
+  cookieSecure: false
+  # Session JWT lifetime (Go duration, e.g. "720h"). Empty = 30 days.
+  sessionTTL: ""
+
+# --- Secrets (Kubernetes Secret) --------------------------------------------
+secret:
+  # Set to false to reuse an existing Secret (see existingSecret).
+  create: true
+  # Name of an existing Secret carrying PACWAI_DB_URL and
+  # PACWAI_SECRET_KEY (required when create=false).
+  existingSecret: ""
+  # Annotations for the generated Secret (sealed-secrets, external-secrets…).
+  annotations: {}
+  values:
+    # 32+ char key: signs sessions, encrypts stored credentials.
+    # Empty = generated at install, preserved across upgrades
+    # (rotating it invalidates every session).
+    secretKey: ""
+    # Password for the bundled Postgres. Empty = generated at install.
+    postgresPassword: ""
+
+# --- Database -----------------------------------------------------------------
+# Bundled PostgreSQL by default (mirrors deploy/compose). For production
+# clusters set postgres.enabled=false and point postgres.external.url at
+# your own database — keep that URL in a values file OUT of version
+# control (or --set-file / sealed values), it lands in the Secret.
+postgres:
+  enabled: true
+  image: postgres:16-alpine
+  port: 5432
+  database: pacwai
+  user: pacwai
+  data:
+    size: 10Gi
+    # Empty = cluster default StorageClass.
+    storageClass: ""
+  external:
+    # Used when postgres.enabled=false.
+    # e.g. postgres://pacwai:secret@db.example.com:5432/pacwai?sslmode=require
+    url: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+# The image runs as the distroless `nonroot` user (65532).
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext: {}
+
+serviceAccount:
+  create: false
+  name: ""
+  annotations: {}
+# M2 (S5 runner) will need a ServiceAccount with per-workspace namespace
+# permissions — enable/extend then.
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: pacwai.local
+      path: /
+      pathType: Prefix
+  tls: []
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
