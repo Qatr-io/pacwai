@@ -422,6 +422,15 @@ func (s *Service) executeStage(ctx context.Context, sd *models.Seed, rule models
 // the artifact + gate/advance on success, or the failure + retry/block
 // path on error. rerr == nil implies out is a validated artifact.
 func (s *Service) applyRunResult(ctx context.Context, sd *models.Seed, rule models.Policy, stage, runID string, out map[string]any, rerr error) error {
+	// Secret-scan (S5-c2): an artifact whose diff carries a secret fails
+	// the run through the rerr path below — whose output invariant
+	// neutralizes the pod's pre-verdict report. Pure check first: no DB
+	// work for a doomed run.
+	if rerr == nil {
+		if serr := scanRunArtifact(out); serr != nil {
+			rerr = serr
+		}
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -440,8 +449,11 @@ func (s *Service) applyRunResult(ctx context.Context, sd *models.Seed, rule mode
 		return err
 	}
 	if seedStatus != models.SeedRunning {
+		// Human actions win (the run is not failed, no retry follows) —
+		// but the pod's report must not persist either: same output
+		// invariant as the failure path below (un-scanned content).
 		if _, err := tx.Exec(ctx, `
-			UPDATE run SET status='stopped', finished_at=now()
+			UPDATE run SET status='stopped', finished_at=now(), output=NULL
 			WHERE id=$1 AND status='running'`, runID); err != nil {
 			return err
 		}
@@ -450,8 +462,17 @@ func (s *Service) applyRunResult(ctx context.Context, sd *models.Seed, rule mode
 
 	if rerr != nil {
 		msg := rerr.Error()
+		// run.output invariant (S5-c2 review): the column persists ONLY
+		// the scan-validated success artifact (written below). Every
+		// other terminal resolution nulls it — the pod reports through
+		// the GSA path BEFORE any verdict exists (ReportRunArtifact,
+		// status='running' guard), so a failed run's output is
+		// un-scanned pod-controlled content: a scan-rejected diff, a
+		// schema-invalid one, or a plausible-looking one from a pod
+		// that failed after reporting. Diagnostics live in run_event
+		// (the log channel), not in an untrusted blob.
 		tag, err := tx.Exec(ctx, `
-			UPDATE run SET status='failed', finished_at=now()
+			UPDATE run SET status='failed', finished_at=now(), output=NULL
 			WHERE id=$1 AND status='running'`, runID)
 		if err != nil {
 			return err
@@ -875,6 +896,12 @@ func (s *Service) sweepApprovalTimeouts(ctx context.Context) error {
 // concurrent sweeper blocks on the row lock, then sees status='timeout'
 // and skips it. The seed side (retry/block) is left to driveStage's
 // default branch, which already handles 'timeout' runs.
+//
+// output=NULL follows the run.output invariant (see applyRunResult):
+// the sweep runs BEFORE the drive pass each tick and cannot scan what
+// a pod reported, so a timed-out run's output is un-scanned by
+// definition — fail-closed. The partial artifact was never validated;
+// diagnostics live in run_event and the retry replaces the run.
 func (s *Service) sweepRunTimeouts(ctx context.Context) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -884,7 +911,7 @@ func (s *Service) sweepRunTimeouts(ctx context.Context) error {
 	// NULL deadline (rows from before migration 0009) is never swept:
 	// only engine-inserted runs carry one.
 	rows, err := tx.Query(ctx, `
-		UPDATE run SET status='timeout', finished_at=now()
+		UPDATE run SET status='timeout', finished_at=now(), output=NULL
 		WHERE status IN ('pending','preparing','running')
 		  AND deadline IS NOT NULL AND deadline < now()
 		RETURNING id`)
