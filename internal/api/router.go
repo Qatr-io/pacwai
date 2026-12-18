@@ -80,6 +80,9 @@ func (h *Handler) Routes() http.Handler {
 					r.Get("/", h.ListWSAgents)
 					r.Post("/", h.CreateWSAgent)
 				})
+				r.Route("/approvals", func(r chi.Router) {
+					r.Get("/", h.ListWSApprovals)
+				})
 				r.Route("/skills", func(r chi.Router) {
 					r.Get("/", h.ListWSSkills)
 					r.Post("/", h.CreateWSSkill)
@@ -136,6 +139,10 @@ func (h *Handler) Routes() http.Handler {
 				r.Delete("/", h.DeleteRepo)
 			})
 
+			r.Route("/approvals/{id}", func(r chi.Router) {
+				r.Post("/{action}", h.DecideApproval)
+			})
+
 			r.Route("/agents/{id}", func(r chi.Router) {
 				r.Get("/", h.GetAgent)
 				r.Patch("/", h.PatchAgent)
@@ -183,6 +190,7 @@ func (h *Handler) Routes() http.Handler {
 						r.Post("/stage", h.StageSeed)
 						r.Post("/stop", h.StopSeed)
 						r.Post("/close", h.CloseSeed)
+						r.Post("/retry", h.RetrySeed)
 						r.Route("/tasks", func(r chi.Router) {
 							r.Get("/", h.ListSeedTasks)
 							r.Post("/", h.CreateSeedTask)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/jackc/pgx/v5"
 
@@ -176,7 +177,14 @@ type PatchSeed struct {
 	Specification *string
 }
 
-// PatchSeed updates editable seed fields; only allowed while status=staged.
+// PatchSeed updates editable seed fields. Editable window (S4): staged
+// seeds, and seeds that have not passed the ideate gate yet (queued, or
+// running/awaiting_approval while current_stage is ideate). Once ideate is
+// approved the specification is locked (GitSeed invariant, design §5) and
+// the seed refuses edits. While the ideate gate is PENDING only the title
+// stays editable: editing the spec/body then would diverge the reviewed
+// artifact (the run's output) from the spec that proceeds — request
+// changes instead, which re-runs ideate.
 func (s *Service) PatchSeed(ctx context.Context, seedID, projectID string, f PatchSeed) (*models.Seed, error) {
 	if f.Title != nil && *f.Title == "" {
 		return nil, org.ErrInvalidf("title must not be empty")
@@ -186,7 +194,17 @@ func (s *Service) PatchSeed(ctx context.Context, seedID, projectID string, f Pat
 		return nil, err
 	}
 	if d.Status != models.SeedStaged {
-		return nil, org.ErrInvalidf("seed is %s and no longer editable", d.Status)
+		editable := d.Status == models.SeedQueued ||
+			((d.Status == models.SeedRunning || d.Status == models.SeedAwaitingApproval) &&
+				d.CurrentStage != nil && *d.CurrentStage == models.StageIdeate)
+		if !editable {
+			return nil, org.ErrInvalidf("seed is %s and no longer editable", d.Status)
+		}
+	}
+	if d.Status == models.SeedAwaitingApproval &&
+		d.CurrentStage != nil && *d.CurrentStage == models.StageIdeate &&
+		(f.Specification != nil || f.BodyMD != nil) {
+		return nil, org.ErrInvalidf("the ideate gate is pending: request changes to revise the specification")
 	}
 	sets, args := []string{}, []any{}
 	add := func(col string, v any) {
@@ -266,14 +284,20 @@ func (s *Service) seedTransition(ctx context.Context, seedID, projectID, to, ext
 	return s.LoadSeedForProject(ctx, seedID, projectID)
 }
 
-// seedTransitions is the M1 seed state machine: which current statuses may
+// seedTransitions is the seed state machine: which current statuses may
 // enter each target status. Any (from, to) pair not listed here is rejected
-// with a 409 conflict. Later milestones add running / awaiting_approval /
-// blocked / failed / merged.
+// with a 409 conflict. M1 covered the staging flow; M2 S4 adds the engine
+// transitions (running / awaiting_approval / blocked / failed / merged)
+// and the extended stop/close windows.
 var seedTransitions = map[string][]string{
-	models.SeedQueued:  {models.SeedStaged},
-	models.SeedStopped: {models.SeedQueued},
-	models.SeedClosed:  {models.SeedStaged, models.SeedStopped},
+	models.SeedQueued:           {models.SeedStaged},
+	models.SeedRunning:          {models.SeedQueued, models.SeedBlocked},
+	models.SeedAwaitingApproval: {models.SeedRunning},
+	models.SeedBlocked:          {models.SeedRunning},
+	models.SeedFailed:           {models.SeedRunning, models.SeedAwaitingApproval},
+	models.SeedMerged:           {models.SeedRunning, models.SeedAwaitingApproval},
+	models.SeedStopped:          {models.SeedQueued, models.SeedRunning, models.SeedAwaitingApproval, models.SeedBlocked, models.SeedFailed},
+	models.SeedClosed:           {models.SeedStaged, models.SeedStopped, models.SeedRunning, models.SeedAwaitingApproval, models.SeedBlocked, models.SeedFailed},
 }
 
 // StageSeed moves a staged seed to queued (starts its flow at ideate).
@@ -282,14 +306,55 @@ func (s *Service) StageSeed(ctx context.Context, seedID, projectID, actorID stri
 		"current_stage='ideate', started_by=$5", []any{actorID})
 }
 
-// StopSeed pulls a queued seed out of the queue.
+// StopSeed pulls an active seed out of the flow (queued, mid-stage, gated
+// or blocked) and stops its work.
 func (s *Service) StopSeed(ctx context.Context, seedID, projectID string) (*models.Seed, error) {
-	return s.seedTransition(ctx, seedID, projectID, models.SeedStopped, "", nil)
+	d, err := s.seedTransition(ctx, seedID, projectID, models.SeedStopped, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	s.stopSeedWork(ctx, seedID)
+	return d, nil
 }
 
-// CloseSeed closes a staged or stopped seed (terminal).
+// CloseSeed closes an active or parked seed (terminal).
 func (s *Service) CloseSeed(ctx context.Context, seedID, projectID string) (*models.Seed, error) {
-	return s.seedTransition(ctx, seedID, projectID, models.SeedClosed, "", nil)
+	d, err := s.seedTransition(ctx, seedID, projectID, models.SeedClosed, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	s.stopSeedWork(ctx, seedID)
+	return d, nil
+}
+
+// stopSeedWork stops the seed's in-flight runs and resolves its pending
+// approvals (best effort — the engine's approval sweep is the backstop;
+// run-level timeouts land with the S5 runner).
+func (s *Service) stopSeedWork(ctx context.Context, seedID string) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		slog.Warn("stop seed work", "seed_id", seedID, "err", err)
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `
+		UPDATE run SET status='stopped', finished_at=now()
+		WHERE seed_id=$1 AND status IN ('pending','preparing','running','awaiting_approval')`,
+		seedID); err != nil {
+		slog.Warn("stop seed runs", "seed_id", seedID, "err", err)
+		return
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE approval SET status='timeout', decided_at=now(),
+		    decision_note=COALESCE(decision_note, 'seed no longer active')
+		WHERE status='pending'
+		  AND run_id IN (SELECT id FROM run WHERE seed_id=$1)`, seedID); err != nil {
+		slog.Warn("resolve seed approvals", "seed_id", seedID, "err", err)
+		return
+	}
+	if err := tx.Commit(ctx); err != nil {
+		slog.Warn("stop seed work", "seed_id", seedID, "err", err)
+	}
 }
 
 // ---------- seed tasks ----------

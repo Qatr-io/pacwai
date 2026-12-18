@@ -398,10 +398,10 @@ func scanRoutine(row pgx.Row) (*models.Routine, error) {
 	return &rt, nil
 }
 
-// cancelRoutineRunTx cancels one non-terminal run and stops its queued
-// seed (best effort: seeds already running are stopped by the
-// orchestrator's stop path, S4/S5). Idempotent — terminal runs are left
-// untouched.
+// cancelRoutineRunTx cancels one non-terminal run and stops its seed
+// (S4: queued, running or awaiting_approval — a cancelled routine must
+// not leave work behind, including seeds parked at a gate). Idempotent —
+// terminal runs are left untouched.
 func cancelRoutineRunTx(ctx context.Context, tx pgx.Tx, runID string, seedID *string, reason string) error {
 	tag, err := tx.Exec(ctx, `
 		UPDATE routine_run SET status=$2, finished_at=now(), error=$3
@@ -416,7 +416,7 @@ func cancelRoutineRunTx(ctx context.Context, tx pgx.Tx, runID string, seedID *st
 	if seedID != nil {
 		if _, err := tx.Exec(ctx, `
 			UPDATE seed SET status='stopped', updated_at=now()
-			WHERE id=$1 AND status='queued'`, *seedID); err != nil {
+			WHERE id=$1 AND status IN ('queued','running','awaiting_approval')`, *seedID); err != nil {
 			return err
 		}
 	}
@@ -478,8 +478,9 @@ func (s *Service) CancelActiveRoutineRuns(ctx context.Context, routineID string)
 
 // SweepRoutineTimeouts fails RUNNING runs whose routine timeout_minutes
 // have elapsed since started_at (re-stamped at promotion, so queue wait
-// does not consume the budget): status → timeout, the queued seed is
-// stopped, and the routine's failure streak grows. Pending runs are never
+// does not consume the budget): status → timeout, the seed is stopped
+// (queued, running or awaiting_approval), and the routine's failure
+// streak grows. Pending runs are never
 // swept — they are promoted on a later tick or cancelled (disable,
 // cancel_previous), and the run holding their slot is itself swept.
 // Returns the number of runs timed out.
@@ -551,7 +552,7 @@ func (s *Service) sweepOneTimeout(ctx context.Context, runID, routineID string, 
 	if seedID != nil {
 		if _, err := tx.Exec(ctx, `
 			UPDATE seed SET status='stopped', updated_at=now()
-			WHERE id=$1 AND status='queued'`, *seedID); err != nil {
+			WHERE id=$1 AND status IN ('queued','running','awaiting_approval')`, *seedID); err != nil {
 			return 0, err
 		}
 	}
@@ -585,7 +586,7 @@ func routineRunStatusForSeed(seedStatus string) (string, bool) {
 		return models.RoutineStatusCancelled, true
 	case models.SeedMerged:
 		return models.RoutineStatusSucceeded, true
-	case models.SeedFailed:
+	case models.SeedFailed, models.SeedBlocked:
 		return models.RoutineStatusFailed, true
 	default:
 		return "", false

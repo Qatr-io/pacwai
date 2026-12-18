@@ -227,8 +227,8 @@ func validateStageRule(stage string, f StageRulePatch) error {
 	if f.TimeoutMinutes != nil && (*f.TimeoutMinutes < 1 || *f.TimeoutMinutes > 1440) {
 		return org.ErrInvalidf("timeout_minutes must be between 1 and 1440")
 	}
-	if f.Enabled != nil && !*f.Enabled && stage == models.StageExecute {
-		return org.ErrInvalidf("the execute stage cannot be disabled")
+	if f.Enabled != nil && !*f.Enabled && (stage == models.StageExecute || stage == models.StageMerge) {
+		return org.ErrInvalidf("the %s stage cannot be disabled", stage)
 	}
 	return nil
 }

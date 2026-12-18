@@ -2,6 +2,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -126,12 +127,14 @@ func writeErr(w http.ResponseWriter, err error) {
 	writeJSON(w, status, map[string]any{"error": map[string]string{"code": code, "message": message}})
 }
 
-func decodeJSON(r *http.Request, v any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
+// decodeJSONBytes decodes a JSON body, mapping unknown-field and syntax
+// errors to 422 domain errors. The single home of the Go >=1.24
+// unknown-field quirk (a plain errorString, matched on the message) —
+// decodeJSON and the optional-body endpoints share it.
+func decodeJSONBytes(data []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
-		// Go >=1.24 reports unknown fields as a plain errorString, so match
-		// on the message and map it to a 422 domain error.
 		if strings.HasPrefix(err.Error(), "json: unknown field") {
 			return org.ErrInvalidf("invalid request body: %s", err.Error())
 		}
@@ -145,6 +148,30 @@ func decodeJSON(r *http.Request, v any) error {
 		return err
 	}
 	return nil
+}
+
+func decodeJSON(r *http.Request, v any) error {
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return org.ErrInvalidf("invalid request body: empty")
+	}
+	return decodeJSONBytes(body, v)
+}
+
+// decodeJSONOptional is decodeJSON with an empty body allowed (the target
+// stays zero) — for endpoints whose body is an optional note.
+func decodeJSONOptional(r *http.Request, v any) error {
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil
+	}
+	return decodeJSONBytes(body, v)
 }
 
 // loadActor loads the authenticated user into context and enforces status.

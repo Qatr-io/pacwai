@@ -73,6 +73,19 @@ type Approval struct {
 	TimeoutAt     any     `json:"timeout_at"`
 }
 
+// ApprovalDecision is one user's decision on an approval request (S4).
+// The approval reaches its terminal state when the quorum (min_approvers
+// distinct approvals) is met; declines and changes_requested resolve it
+// immediately. approval.decided_by records the deciding user.
+type ApprovalDecision struct {
+	ID         int64   `json:"id"`
+	ApprovalID string  `json:"approval_id"`
+	UserID     string  `json:"user_id"`
+	Decision   string  `json:"decision"`
+	Note       *string `json:"note,omitempty"`
+	CreatedAt  any     `json:"created_at"`
+}
+
 // Repo is a workspace-scoped external repository reference. The token is
 // stored AES-256-GCM encrypted (SecretsEncrypted json:"-") and returned
 // once at creation (PAT / model-provider pattern). Uniqueness is

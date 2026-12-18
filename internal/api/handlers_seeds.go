@@ -188,6 +188,26 @@ func (h *Handler) CloseSeed(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// RetrySeed resumes a blocked seed at its current stage (maintainer or ws
+// admin); the attempt budget restarts.
+func (h *Handler) RetrySeed(w http.ResponseWriter, r *http.Request) {
+	scope, pw, _, err := h.seedScope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if !canMaintainProject(scope, pw) {
+		writeErr(w, org.ErrForbiddenf("project maintainer required"))
+		return
+	}
+	sd, err := h.dom.RetrySeed(r.Context(), chi.URLParam(r, "seedId"), pw.Project.ID)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"seed": sd})
+}
+
 // ---------- seed tasks ----------
 
 // ListSeedTasks lists a seed's tasks.

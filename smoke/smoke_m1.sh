@@ -213,7 +213,9 @@ L=$(curl -s -b "$BO" $B/projects/$PRJID/seeds/$SD)
 echo "$L" | grep -q '"status":"queued"' && ck y y "seed queued" || ck y n "queued: $L"
 echo "$L" | grep -q '"current_stage":"ideate"' && ck y y "current_stage=ideate" || ck y n "stage: $L"
 echo "$L" | grep -q '"started_by":"usr_' && ck y y "started_by set" || ck y n "started_by: $L"
-ck 422 "$(code -b "$C" -X PATCH -H "$J" -d '{"title":"Hacked"}' $B/projects/$PRJID/seeds/$SD)" "PATCH queued seed -> 422 (locked)"
+# S4: the editable window extends to queued seeds (the spec locks once the
+# ideate gate is approved — covered by smoke_m2's "specification locked").
+ck 200 "$(code -b "$C" -X PATCH -H "$J" -d '{"title":"Refined while queued"}' $B/projects/$PRJID/seeds/$SD)" "PATCH queued seed -> 200 (S4 editable window)"
 ck 200 "$(code -b "$BO" -X POST $B/projects/$PRJID/seeds/$SD/stop)" "maintainer stops queued seed"
 ck 200 "$(code -b "$BO" -X POST $B/projects/$PRJID/seeds/$SD/close)" "maintainer closes stopped seed"
 ck 409 "$(code -b "$BO" -X POST $B/projects/$PRJID/seeds/$SD/stage)" "stage closed seed -> 409"

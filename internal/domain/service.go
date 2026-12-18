@@ -17,6 +17,7 @@ import (
 	"github.com/Qatr-io/pacwai/internal/crypto"
 	"github.com/Qatr-io/pacwai/internal/models"
 	"github.com/Qatr-io/pacwai/internal/org"
+	"github.com/Qatr-io/pacwai/internal/runner"
 )
 
 var slugRE = regexp.MustCompile(`^[a-z][a-z0-9-]{1,39}$`)
@@ -29,6 +30,7 @@ var repoURLRE = regexp.MustCompile(`^https?://`)
 type Service struct {
 	pool   *pgxpool.Pool
 	encKey []byte
+	runner runner.Runner // stage runner for the engine (S4); nil = engine idle
 }
 
 // New builds the domain service. secretKey derives the AES key used to
@@ -40,6 +42,10 @@ func New(pool *pgxpool.Pool, secretKey string) (*Service, error) {
 	}
 	return &Service{pool: pool, encKey: key}, nil
 }
+
+// SetRunner wires the stage runner used by the engine (S4). Without it
+// the engine tick is a no-op and queued seeds simply wait.
+func (s *Service) SetRunner(r runner.Runner) { s.runner = r }
 
 // ---------- projects ----------
 

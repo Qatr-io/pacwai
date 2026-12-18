@@ -19,11 +19,11 @@ func TestRoutineRunStatusForSeed(t *testing.T) {
 		{models.SeedClosed, models.RoutineStatusCancelled, true},
 		{models.SeedMerged, models.RoutineStatusSucceeded, true},
 		{models.SeedFailed, models.RoutineStatusFailed, true},
+		{models.SeedBlocked, models.RoutineStatusFailed, true},
 		{models.SeedStaged, "", false},
 		{models.SeedQueued, "", false},
 		{models.SeedRunning, "", false},
 		{models.SeedAwaitingApproval, "", false},
-		{models.SeedBlocked, "", false},
 	}
 	for _, c := range cases {
 		got, ok := routineRunStatusForSeed(c.seedStatus)

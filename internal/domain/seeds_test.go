@@ -8,9 +8,9 @@ import (
 	"github.com/Qatr-io/pacwai/internal/org"
 )
 
-// TestSeedTransitions covers the full M1 state machine matrix: every
-// (current, target) pair over the statuses M1 exposes, checked against the
-// expected transitions.
+// TestSeedTransitions covers the seed state machine: the M1-visible subset
+// (every (current, target) pair over staged/queued/stopped/closed against
+// the expected transitions) plus a full pin of the S4 map.
 func TestSeedTransitions(t *testing.T) {
 	m1 := []string{models.SeedStaged, models.SeedQueued, models.SeedStopped, models.SeedClosed}
 	want := map[string]map[string]bool{
@@ -35,13 +35,41 @@ func TestSeedTransitions(t *testing.T) {
 			}
 		}
 	}
-	// M1 must not expose transitions into the later-milestone statuses
-	// (running, awaiting_approval, blocked, failed, merged).
-	for target := range seedTransitions {
-		switch target {
-		case models.SeedQueued, models.SeedStopped, models.SeedClosed:
-		default:
-			t.Errorf("unexpected M1 transition target %q", target)
+	// S4 pins the full machine. The engine (orchestrator) drives the
+	// running/awaiting_approval/blocked/failed/merged transitions with
+	// direct SQL inside its own transactions; this map guards the
+	// API-facing edges (stage / stop / close). RetrySeed does its own
+	// status check.
+	wantMap := map[string][]string{
+		models.SeedQueued:           {models.SeedStaged},
+		models.SeedRunning:          {models.SeedQueued, models.SeedBlocked},
+		models.SeedAwaitingApproval: {models.SeedRunning},
+		models.SeedBlocked:          {models.SeedRunning},
+		models.SeedFailed:           {models.SeedRunning, models.SeedAwaitingApproval},
+		models.SeedMerged:           {models.SeedRunning, models.SeedAwaitingApproval},
+		models.SeedStopped:          {models.SeedQueued, models.SeedRunning, models.SeedAwaitingApproval, models.SeedBlocked, models.SeedFailed},
+		models.SeedClosed:           {models.SeedStaged, models.SeedStopped, models.SeedRunning, models.SeedAwaitingApproval, models.SeedBlocked, models.SeedFailed},
+	}
+	if len(seedTransitions) != len(wantMap) {
+		t.Errorf("seedTransitions has %d targets, want %d", len(seedTransitions), len(wantMap))
+	}
+	for target, wantSources := range wantMap {
+		gotSources := seedTransitions[target]
+		if len(gotSources) != len(wantSources) {
+			t.Errorf("transitions to %s: got %v, want %v", target, gotSources, wantSources)
+			continue
+		}
+		for _, from := range wantSources {
+			found := false
+			for _, got := range gotSources {
+				if got == from {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("transitions to %s missing source %s (got %v)", target, from, gotSources)
+			}
 		}
 	}
 }

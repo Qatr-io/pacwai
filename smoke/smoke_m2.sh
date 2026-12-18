@@ -6,10 +6,11 @@
 #
 # The target instance must run with PACWAI_OPEN_REGISTER=true and a FRESH
 # database (the first registered user becomes the instance admin).
-# The S3 section (scheduler) additionally needs:
+# The S3 (scheduler) and S4 (engine) sections additionally need:
 #   - PACWAI_SCHEDULER_INTERVAL=1s on the server (polls wait up to 12s),
-#   - PACWAI_SMOKE_DB=<dbname> for the SQL that forces due times
-#     (defaults to "pacwai"; SQL runs via docker exec pacwai-smoke-db).
+#   - PACWAI_SMOKE_DB=<dbname> for the SQL that forces due times and
+#     inspects run/approval state (defaults to "pacwai"; SQL runs via
+#     docker exec pacwai-smoke-db).
 set -u
 B="${1:-http://127.0.0.1:8080}/api/v1"
 J='Content-Type: application/json'
@@ -185,6 +186,9 @@ AGT3=$(echo "$R" | grep -o '"id":"agt_[^"]*"' | head -1 | cut -d'"' -f4)
 R=$(curl -s -b "$A" -H "$J" -d '{"name":"S3 Policy","slug":"s3-pol"}' $B/workspaces/acme/policy-definitions)
 PDL3=$(echo "$R" | grep -o '"id":"pld_[^"]*"' | head -1 | cut -d'"' -f4)
 ck 200 "$(code -b "$A" -X PATCH -H "$J" -d '{"is_default":true}' $B/policy-definitions/$PDL3)" "ada sets ws default policy def"
+# The S4 engine drives queued seeds: gate ideate so routine-fired seeds
+# park deterministically (awaiting_approval) for the S3 hook checks.
+ck 200 "$(code -b "$A" -X PUT -H "$J" -d '{"requires_approval":true}' $B/policy-definitions/$PDL3/stages/ideate)" "S3 policy: ideate gate"
 R=$(curl -s -b "$A" -H "$J" -d "{\"name\":\"S3 Daily\",\"slug\":\"s3-daily\",\"cron\":\"0 9 * * *\",\"prompt_md\":\"do the work\",\"agent_id\":\"$AGT3\",\"project_id\":\"$PRJID\",\"overlap_policy\":\"skip\",\"timeout_minutes\":1}" $B/workspaces/acme/routines)
 RID3=$(echo "$R" | grep -o '"id":"rut_[^"]*"' | head -1 | cut -d'"' -f4)
 [ -n "$RID3" ] && ck y y "ada creates routine" || ck y n "create routine: $R"
@@ -222,6 +226,23 @@ wait_run_status_id() { # wait_run_status_id <run_id> <status> — index-free
   return 1
 }
 force_due() { sql "UPDATE routine SET next_run_at = now() - interval '2 seconds' WHERE id='$RID3'"; }
+wait_seed_status() { # wait_seed_status <seed_id> <status>
+  for _ in $(seq 1 12); do
+    [ "$(fld "$(curl -s -b "$A" $B/projects/$PRJID/seeds/$1)" status)" = "$2" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+wait_seed_stage() { # wait_seed_stage <seed_id> <stage> <status> — both must match
+  # (a seed can pass through the same status between stages within one
+  # tick, so gate parks are matched on stage AND status)
+  for _ in $(seq 1 12); do
+    R=$(curl -s -b "$A" $B/projects/$PRJID/seeds/$1)
+    [ "$(fld "$R" current_stage)" = "$2" ] && [ "$(fld "$R" status)" = "$3" ] && return 0
+    sleep 1
+  done
+  return 1
+}
 
 # --- fire: run created, seed queued from prompt_md ---
 force_due
@@ -230,9 +251,15 @@ R1=$(runN 1)
 [ "$(fld "$R1" status)" = "running" ] && ck y y "run is running" || ck y n "run status: $(fld "$R1" status)"
 SD1=$(fld "$R1" seed_id)
 [ -n "$SD1" ] && ck y y "run linked to seed" || ck y n "run has no seed"
-R=$(curl -s -b "$A" $B/projects/$PRJID/seeds/$SD1)
-echo "$R" | grep -q '"status":"queued"' && echo "$R" | grep -q '"title":"S3 Daily"' && echo "$R" | grep -q 'do the work' \
-  && ck y y "seed queued with routine name+prompt" || ck y n "seed: $R"
+# The engine (S4) claims the seed right away: with the ideate gate on the
+# ws default policy it parks at awaiting_approval within a tick.
+if wait_seed_status "$SD1" awaiting_approval; then
+  R=$(curl -s -b "$A" $B/projects/$PRJID/seeds/$SD1)
+  echo "$R" | grep -q '"title":"S3 Daily"' && echo "$R" | grep -q 'do the work' \
+    && ck y y "seed parked at ideate gate (routine name+prompt)" || ck y n "seed: $R"
+else
+  ck y n "seed not parked: $(fld "$(curl -s -b "$A" $B/projects/$PRJID/seeds/$SD1)" status)"
+fi
 # The forced past due time was replaced by the next cron occurrence (future).
 ck t "$(sqlq "SELECT (next_run_at > now()) FROM routine WHERE id='$RID3'")" "next_run_at recomputed to a future fire"
 
@@ -249,7 +276,7 @@ R2=$(runN 1)
 [ "$(fld "$R2" status)" = "pending" ] && ck y y "queued run is pending" || ck y n "queued status: $(fld "$R2" status)"
 
 # --- stopping the running seed cancels its run and promotes the queued one ---
-ck 200 "$(code -b "$A" -X POST $B/projects/$PRJID/seeds/$SD1/stop)" "stop queued seed (M1 API)"
+ck 200 "$(code -b "$A" -X POST $B/projects/$PRJID/seeds/$SD1/stop)" "stop gated seed (M1 API)"
 if wait_run_status 2 cancelled; then ck y y "seed stop cancels its run"; else ck y n "run not cancelled: $(fld "$(runN 2)" status)"; fi
 if wait_run_status 1 running; then ck y y "queue_one promotes pending run"; else ck y n "promotion: $(fld "$(runN 1)" status)"; fi
 SD2=$(fld "$(runN 1)" seed_id)
@@ -329,6 +356,265 @@ done
 echo "$RS" | grep -q 'routine has no project' && ck y y "no-project run carries the error" || ck y n "error: $RS"
 R=$(curl -s -b "$A" $B/workspaces/acme/routines/$RID6)
 echo "$R" | grep -q '"consecutive_failures":[1-9]' && ck y y "failed fire bumps consecutive_failures" || ck y n "streak: $R"
+
+echo "== S4: engine + approvals =="
+
+# --- setup: two developer users + policy defs ---
+U2=/tmp/smoke_m2_u2; U3=/tmp/smoke_m2_u3
+rm -f "$U2" "$U3"
+ck 201 "$(code -c "$U2" -H "$J" -d '{"email":"dev2@example.com","password":"password123","display_name":"Dee Two"}' $B/auth/register)" "dev2 registered"
+ck 201 "$(code -c "$U3" -H "$J" -d '{"email":"dev3@example.com","password":"password123","display_name":"Dee Three"}' $B/auth/register)" "dev3 registered"
+ck 201 "$(code -b "$A" -H "$J" -d '{"email":"dev2@example.com","role":"member"}' $B/workspaces/acme/members)" "dev2 in ws"
+ck 201 "$(code -b "$A" -H "$J" -d '{"email":"dev3@example.com","role":"member"}' $B/workspaces/acme/members)" "dev3 in ws"
+ck 201 "$(code -b "$A" -H "$J" -d '{"email":"dev2@example.com","role":"developer"}' $B/projects/$PRJID/members)" "dev2 project developer"
+ck 201 "$(code -b "$A" -H "$J" -d '{"email":"dev3@example.com","role":"developer"}' $B/projects/$PRJID/members)" "dev3 project developer"
+mkdef() { # mkdef <name> <slug> -> policy def id
+  R=$(curl -s -b "$A" -H "$J" -d "{\"name\":\"$1\",\"slug\":\"$2\"}" $B/workspaces/acme/policy-definitions)
+  echo "$R" | grep -o '"id":"pld_[^"]*"' | head -1 | cut -d'"' -f4
+}
+PDL4=$(mkdef "S4 Plain" s4-plain)
+PDL5=$(mkdef "S4 IdeateReview" s4-ir)
+PDL6=$(mkdef "S4 Review" s4-rev)
+PDL7=$(mkdef "S4 Tight" s4-tight)
+PDL8=$(mkdef "S4 TwoApprovers" s4-two)
+[ -n "$PDL4$PDL5$PDL6$PDL7$PDL8" ] && [ ${#PDL4} -gt 4 ] && [ ${#PDL8} -gt 4 ] \
+  && ck y y "ada creates 5 S4 policy defs" || ck y n "mkdef: $PDL4 $PDL5 $PDL6 $PDL7 $PDL8"
+ck 200 "$(code -b "$A" -X PUT -H "$J" -d '{"requires_approval":true}' $B/policy-definitions/$PDL5/stages/ideate)" "S4 def: ideate gate"
+ck 200 "$(code -b "$A" -X PUT -H "$J" -d '{"requires_approval":true}' $B/policy-definitions/$PDL5/stages/review)" "S4 def: review gate"
+ck 200 "$(code -b "$A" -X PUT -H "$J" -d '{"requires_approval":true}' $B/policy-definitions/$PDL6/stages/review)" "S4 def: review gate (rev)"
+ck 200 "$(code -b "$A" -X PUT -H "$J" -d '{"requires_approval":true,"timeout_minutes":1}' $B/policy-definitions/$PDL7/stages/review)" "S4 def: 1min approval timeout"
+ck 200 "$(code -b "$A" -X PUT -H "$J" -d '{"requires_approval":true,"min_approvers":2}' $B/policy-definitions/$PDL8/stages/review)" "S4 def: min_approvers=2"
+# mkseed <title> <body> <pld> [specification] — create + stage, echo the seed id
+mkseed() {
+  local extra=""
+  [ -n "${4:-}" ] && extra=",\"specification\":\"$4\""
+  R=$(curl -s -b "$A" -H "$J" -d "{\"title\":\"$1\",\"body_md\":\"$2\",\"policy_definition_id\":\"$3\"$extra}" $B/projects/$PRJID/seeds)
+  SD=$(echo "$R" | grep -o '"id":"sd_[^"]*"' | head -1 | cut -d'"' -f4)
+  [ -n "$SD" ] && curl -s -b "$A" -X POST $B/projects/$PRJID/seeds/$SD/stage >/dev/null
+  echo "$SD"
+}
+approvalOf() { # approvalOf <seed_id> — newest approval of any status
+  sqlq "SELECT a.id FROM approval a JOIN run r ON r.id=a.run_id WHERE r.seed_id='$1' ORDER BY a.id DESC LIMIT 1"
+}
+pendingOf() { # pendingOf <seed_id> — newest PENDING approval
+  sqlq "SELECT a.id FROM approval a JOIN run r ON r.id=a.run_id WHERE r.seed_id='$1' AND a.status='pending' ORDER BY a.id DESC LIMIT 1"
+}
+seedStatus() { fld "$(curl -s -b "$A" $B/projects/$PRJID/seeds/$1)" status; }
+runErr() { # runErr <seed_id> <stage> <asc|desc> — error event of that stage's run (run_event is the error channel; the run table has no error column)
+  sqlq "SELECT COALESCE((SELECT e.payload->>'error' FROM run_event e WHERE e.run_id=r.id AND e.kind='error' ORDER BY e.id DESC LIMIT 1),'') FROM run r WHERE r.seed_id='$1' AND r.stage='$2' ORDER BY r.attempt $3 LIMIT 1"
+}
+
+# --- A. happy path: no gate, five stages, seed merged ---
+SDA1=$(mkseed "S4 Happy" "happy body" "$PDL4")
+[ -n "$SDA1" ] && ck y y "S4 creates+stages seed" || ck y n "mkseed: $R"
+if wait_seed_status "$SDA1" merged; then ck y y "happy seed merged"; else ck y n "happy: $(seedStatus "$SDA1")"; fi
+R=$(curl -s -b "$A" $B/projects/$PRJID/seeds/$SDA1)
+echo "$R" | grep -q '"current_stage":"merge"' && ck y y "merged at the merge stage" || ck y n "stage: $R"
+ck 5 "$(sqlq "SELECT count(*) FROM run WHERE seed_id='$SDA1' AND status='succeeded'")" "five succeeded runs"
+ck 5 "$(sqlq "SELECT count(*) FROM run_event e JOIN run r ON r.id=e.run_id WHERE r.seed_id='$SDA1' AND e.kind='artifact'")" "five artifact events"
+echo "$R" | grep -q '"specification":"## Specification' && ck y y "ideate wrote the specification" || ck y n "spec: $R"
+
+# --- B. ideate gate: spec editable until approved, then locked; no self-approval ---
+SDB=$(mkseed "S4 Gate" "gate body" "$PDL5" "draft spec")
+[ -n "$SDB" ] && ck y y "gate seed created" || ck y n "mkseed: $R"
+if wait_seed_status "$SDB" awaiting_approval; then ck y y "seed parked at ideate gate"; else ck y n "park: $(seedStatus "$SDB")"; fi
+R=$(curl -s -b "$A" $B/projects/$PRJID/seeds/$SDB)
+echo "$R" | grep -q '"current_stage":"ideate"' && ck y y "parked at ideate" || ck y n "stage: $R"
+AID=$(approvalOf "$SDB")
+[ -n "$AID" ] && ck y y "ideate approval pending" || ck y n "no approval"
+L=$(curl -s -b "$A" "$B/workspaces/acme/approvals?status=pending")
+echo "$L" | grep -q "\"id\":\"$AID\"" && ck y y "ws approvals list shows it" || ck y n "list: $L"
+ck 403 "$(code -b "$A" -X POST -H "$J" -d '{}' $B/approvals/$AID/approve)" "requester cannot self-approve"
+# While the ideate gate is PENDING the spec is frozen (the gate approves
+# the run's artifact — editing past it would diverge reviewed vs proceeding
+# content); only cosmetic fields stay editable.
+ck 422 "$(code -b "$A" -X PATCH -H "$J" -d '{"specification":"refined spec"}' $B/projects/$PRJID/seeds/$SDB)" "spec edit while gate pending -> 422"
+ck 200 "$(code -b "$A" -X PATCH -H "$J" -d '{"title":"S4 Gate v2"}' $B/projects/$PRJID/seeds/$SDB)" "title editable while gate pending"
+ck 200 "$(code -b "$U2" -X POST -H "$J" -d '{}' $B/approvals/$AID/approve)" "dev2 approves ideate"
+# plan+execute run ungated; the seed parks at the review gate (PDL5 gates both)
+if wait_seed_stage "$SDB" review awaiting_approval; then ck y y "ideate approved, parked at review"; else ck y n "review park: $(seedStatus "$SDB")/$(fld "$(curl -s -b "$A" $B/projects/$PRJID/seeds/$SDB)" current_stage)"; fi
+ck 422 "$(code -b "$A" -X PATCH -H "$J" -d '{"specification":"too late"}' $B/projects/$PRJID/seeds/$SDB)" "specification locked after ideate"
+AID2=$(pendingOf "$SDB")
+[ -n "$AID2" ] && [ "$AID2" != "$AID" ] && ck y y "review gate opened" || ck y n "review approval: $AID2"
+ck 200 "$(code -b "$U2" -X POST -H "$J" -d '{}' $B/approvals/$AID2/approve)" "dev2 approves review"
+if wait_seed_status "$SDB" merged; then ck y y "gate seed merged"; else ck y n "merge: $(seedStatus "$SDB")"; fi
+
+# --- C. review gate happy path (min_approvers defaults to 1) ---
+SDC=$(mkseed "S4 Rev" "rev body" "$PDL6")
+[ -n "$SDC" ] && ck y y "rev seed created" || ck y n "mkseed: $R"
+if wait_seed_stage "$SDC" review awaiting_approval; then ck y y "parked at review gate"; else ck y n "rev park: $(seedStatus "$SDC")"; fi
+ck 1 "$(sqlq "SELECT count(*) FROM run WHERE seed_id='$SDC' AND status='awaiting_approval'")" "review run awaits approval"
+AID=$(pendingOf "$SDC")
+ck 200 "$(code -b "$U2" -X POST -H "$J" -d '{}' $B/approvals/$AID/approve)" "dev2 approves review"
+if wait_seed_status "$SDC" merged; then ck y y "review-approved seed merged"; else ck y n "merge: $(seedStatus "$SDC")"; fi
+ck approved "$(sqlq "SELECT status FROM approval WHERE id='$AID'")" "approval resolved: approved"
+ck 1 "$(sqlq "SELECT count(*) FROM approval_decision WHERE approval_id='$AID'")" "one decision recorded"
+
+# --- D. min_approvers=2 quorum ---
+SDD=$(mkseed "S4 Two" "two body" "$PDL8")
+[ -n "$SDD" ] && ck y y "two-approver seed created" || ck y n "mkseed: $R"
+if wait_seed_stage "$SDD" review awaiting_approval; then ck y y "quorum seed parked"; else ck y n "quorum park: $(seedStatus "$SDD")"; fi
+AID=$(pendingOf "$SDD")
+ck 200 "$(code -b "$U2" -X POST -H "$J" -d '{}' $B/approvals/$AID/approve)" "dev2 first approval"
+ck pending "$(sqlq "SELECT status FROM approval WHERE id='$AID'")" "quorum not met: still pending"
+ck 1 "$(sqlq "SELECT count(DISTINCT user_id) FROM approval_decision WHERE approval_id='$AID' AND decision='approved'")" "one approval counted"
+ck 403 "$(code -b "$A" -X POST -H "$J" -d '{}' $B/approvals/$AID/approve)" "requester stays blocked"
+ck 200 "$(code -b "$U3" -X POST -H "$J" -d '{}' $B/approvals/$AID/approve)" "dev3 second approval"
+ck approved "$(sqlq "SELECT status FROM approval WHERE id='$AID'")" "quorum met: approved"
+if wait_seed_status "$SDD" merged; then ck y y "quorum seed merged"; else ck y n "merge: $(seedStatus "$SDD")"; fi
+
+# --- E. changes_requested re-runs the stage with the note ---
+SDE=$(mkseed "S4 Changes" "changes body" "$PDL6")
+[ -n "$SDE" ] && ck y y "changes seed created" || ck y n "mkseed: $R"
+if wait_seed_stage "$SDE" review awaiting_approval; then ck y y "changes seed parked"; else ck y n "changes park: $(seedStatus "$SDE")"; fi
+AID=$(pendingOf "$SDE")
+ck 200 "$(code -b "$U2" -X POST -H "$J" -d '{"decision_note":"add tests"}' $B/approvals/$AID/changes_requested)" "dev2 requests changes"
+ck changes_requested "$(sqlq "SELECT status FROM approval WHERE id='$AID'")" "approval resolved: changes_requested"
+NR=0
+for _ in $(seq 1 12); do
+  NR=$(sqlq "SELECT count(*) FROM run WHERE seed_id='$SDE' AND stage='review'")
+  [ "$NR" = "2" ] && break
+  sleep 1
+done
+ck 2 "$NR" "review re-run (attempt 2)"
+CH1="$(sqlq "SELECT status FROM run WHERE seed_id='$SDE' AND stage='review' ORDER BY attempt LIMIT 1")|$(runErr "$SDE" review asc)"
+echo "$CH1" | grep -q '^failed|changes requested: add tests' && ck y y "attempt 1 failed carrying the note" || ck y n "attempt1: $CH1"
+AID2=$(pendingOf "$SDE")
+[ -n "$AID2" ] && [ "$AID2" != "$AID" ] && ck y y "new gate for attempt 2" || ck y n "aid2: $AID2"
+ck 200 "$(code -b "$U2" -X POST -H "$J" -d '{}' $B/approvals/$AID2/approve)" "dev2 approves attempt 2"
+if wait_seed_status "$SDE" merged; then ck y y "changes seed merged"; else ck y n "merge: $(seedStatus "$SDE")"; fi
+
+# --- F. declined fails the seed ---
+SDF=$(mkseed "S4 Decline" "decline body" "$PDL6")
+[ -n "$SDF" ] && ck y y "decline seed created" || ck y n "mkseed: $R"
+if wait_seed_stage "$SDF" review awaiting_approval; then ck y y "decline seed parked"; else ck y n "decline park: $(seedStatus "$SDF")"; fi
+AID=$(pendingOf "$SDF")
+ck 200 "$(code -b "$U2" -X POST -H "$J" -d '{"decision_note":"not safe"}' $B/approvals/$AID/decline)" "dev2 declines"
+if wait_seed_status "$SDF" failed; then ck y y "declined seed failed"; else ck y n "failed: $(seedStatus "$SDF")"; fi
+ck declined "$(sqlq "SELECT status FROM approval WHERE id='$AID'")" "approval resolved: declined"
+ERR=$(runErr "$SDF" review desc)
+[ "$ERR" = "approval declined" ] && ck y y "run carries the decline" || ck y n "run error: $ERR"
+# A failed seed is not a dead end: the maintainer can close it (retry is
+# for blocked seeds only).
+ck 200 "$(code -b "$A" -X POST $B/projects/$PRJID/seeds/$SDF/close)" "maintainer closes a failed seed"
+
+# --- G. approval timeout (sweep declines, per the plan) ---
+SDG=$(mkseed "S4 Timeout" "timeout body" "$PDL7")
+[ -n "$SDG" ] && ck y y "timeout seed created" || ck y n "mkseed: $R"
+if wait_seed_stage "$SDG" review awaiting_approval; then ck y y "timeout seed parked"; else ck y n "timeout park: $(seedStatus "$SDG")"; fi
+AID=$(pendingOf "$SDG")
+ck 1 "$(sqlq "SELECT count(*) FROM approval WHERE id='$AID' AND timeout_at > now()")" "approval deadline in the future"
+sql "UPDATE approval SET timeout_at = now() - interval '1 minute' WHERE id='$AID'"
+if wait_seed_status "$SDG" failed; then ck y y "expired approval fails the seed"; else ck y n "failed: $(seedStatus "$SDG")"; fi
+ck timeout "$(sqlq "SELECT status FROM approval WHERE id='$AID'")" "approval swept: timeout"
+ERR=$(runErr "$SDG" review desc)
+[ "$ERR" = "approval timed out" ] && ck y y "run carries the timeout" || ck y n "run error: $ERR"
+
+# --- H. attempt budget exhausted -> blocked; maintainer retry resumes ---
+SDH=$(mkseed "S4 Blocked" "prefix [mock-fail:execute:3] suffix" "$PDL4")
+[ -n "$SDH" ] && ck y y "blocked seed created" || ck y n "mkseed: $R"
+if wait_seed_status "$SDH" blocked; then ck y y "execute failures block the seed"; else ck y n "blocked: $(seedStatus "$SDH")"; fi
+R=$(curl -s -b "$A" $B/projects/$PRJID/seeds/$SDH)
+echo "$R" | grep -q '"blocked_reason":"stage execute failed after 3 attempt' && ck y y "blocked_reason records stage+attempts" || ck y n "reason: $R"
+ck 3 "$(sqlq "SELECT count(*) FROM run WHERE seed_id='$SDH' AND stage='execute' AND status='failed'")" "three failed execute attempts"
+ck 200 "$(code -b "$A" -X POST $B/projects/$PRJID/seeds/$SDH/retry)" "maintainer retries"
+if wait_seed_status "$SDH" merged; then ck y y "retried seed merged"; else ck y n "merge: $(seedStatus "$SDH")"; fi
+ck 1 "$(sqlq "SELECT count(*) FROM run WHERE seed_id='$SDH' AND stage='execute' AND status='succeeded'")" "attempt 4 succeeded"
+ck 3 "$(sqlq "SELECT count(*) FROM run WHERE seed_id='$SDH' AND stage='execute' AND status='stopped'")" "failed attempts superseded by retry"
+ck 409 "$(code -b "$A" -X POST $B/projects/$PRJID/seeds/$SDA1/retry)" "retry on a merged seed -> 409"
+
+# --- I. routine integration: a fired seed is driven to merged, run succeeds ---
+ck 200 "$(code -b "$A" -X PATCH -H "$J" -d '{"is_default":true}' $B/policy-definitions/$PDL4)" "S4 plain def becomes ws default"
+R=$(curl -s -b "$A" -H "$J" -d "{\"name\":\"S4 Routine\",\"slug\":\"s4-routine\",\"cron\":\"0 9 * * *\",\"prompt_md\":\"routine body\",\"agent_id\":\"$AGT3\",\"project_id\":\"$PRJID\"}" $B/workspaces/acme/routines)
+RID8=$(echo "$R" | grep -o '"id":"rut_[^"]*"' | head -1 | cut -d'"' -f4)
+[ -n "$RID8" ] && ck y y "S4 creates routine" || ck y n "create: $R"
+sql "UPDATE routine SET next_run_at = now() - interval '2 seconds' WHERE id='$RID8'"
+RR8=""
+for _ in $(seq 1 12); do
+  RR8=$(runsOf "$RID8" | grep -o '{"id":"rrun_[^}]*}' | head -1)
+  [ "$(fld "$RR8" status)" = "running" ] && break
+  sleep 1
+done
+SDR=$(fld "$RR8" seed_id)
+[ -n "$SDR" ] && ck y y "routine seed created" || ck y n "no seed: $RR8"
+if wait_seed_status "$SDR" merged; then ck y y "routine seed driven to merged"; else ck y n "routine seed: $(seedStatus "$SDR")"; fi
+for _ in $(seq 1 12); do
+  RR8=$(runsOf "$RID8" | grep -o '{"id":"rrun_[^}]*}' | head -1)
+  [ "$(fld "$RR8" status)" = "succeeded" ] && break
+  sleep 1
+done
+[ "$(fld "$RR8" status)" = "succeeded" ] && ck y y "routine run succeeded (S3 hook)" || ck y n "routine run: $(fld "$RR8" status)"
+
+# --- J. auto-approve: the gate decides itself (audit row, no human) ---
+PDL9=$(mkdef "S4 Auto" s4-auto)
+ck 200 "$(code -b "$A" -X PUT -H "$J" -d '{"requires_approval":true,"allow_auto_approve":true}' $B/policy-definitions/$PDL9/stages/review)" "S4 def: auto-approve"
+SDJ=$(mkseed "S4 Auto" "auto body" "$PDL9")
+[ -n "$SDJ" ] && ck y y "auto seed created" || ck y n "mkseed: $R"
+if wait_seed_status "$SDJ" merged; then ck y y "auto-approved seed merged"; else ck y n "auto: $(seedStatus "$SDJ")"; fi
+AID=$(approvalOf "$SDJ")
+ck approved "$(sqlq "SELECT status FROM approval WHERE id='$AID'")" "audit approval row: approved"
+ck 1 "$(sqlq "SELECT count(*) FROM approval WHERE id='$AID' AND decided_by IS NULL")" "auto row: no human decider"
+ck 1 "$(sqlq "SELECT count(*) FROM approval WHERE id='$AID' AND decision_note='auto-approved by policy'")" "auto row carries the policy note"
+ck 0 "$(sqlq "SELECT count(*) FROM approval_decision WHERE approval_id='$AID'")" "no decision rows for auto"
+
+# --- K. min_approver_role floor: developer 403, maintainer 200 ---
+U4=/tmp/smoke_m2_u4; rm -f "$U4"
+ck 201 "$(code -c "$U4" -H "$J" -d '{"email":"dev4@example.com","password":"password123","display_name":"Dee Four"}' $B/auth/register)" "dev4 registered"
+ck 201 "$(code -b "$A" -H "$J" -d '{"email":"dev4@example.com","role":"member"}' $B/workspaces/acme/members)" "dev4 in ws"
+ck 201 "$(code -b "$A" -H "$J" -d '{"email":"dev4@example.com","role":"maintainer"}' $B/projects/$PRJID/members)" "dev4 project maintainer"
+PDLA=$(mkdef "S4 Floor" s4-floor)
+ck 200 "$(code -b "$A" -X PUT -H "$J" -d '{"requires_approval":true,"min_approver_role":"maintainer"}' $B/policy-definitions/$PDLA/stages/review)" "S4 def: maintainer floor"
+R=$(curl -s -b "$U4" -H "$J" -d "{\"title\":\"S4 Floor\",\"body_md\":\"floor body\",\"policy_definition_id\":\"$PDLA\"}" $B/projects/$PRJID/seeds)
+SDK=$(echo "$R" | grep -o '"id":"sd_[^"]*"' | head -1 | cut -d'"' -f4)
+[ -n "$SDK" ] && curl -s -b "$U4" -X POST $B/projects/$PRJID/seeds/$SDK/stage >/dev/null
+[ -n "$SDK" ] && ck y y "floor seed created by dev4" || ck y n "mkseed: $R"
+if wait_seed_stage "$SDK" review awaiting_approval; then ck y y "floor seed parked"; else ck y n "floor park: $(seedStatus "$SDK")"; fi
+AID=$(pendingOf "$SDK")
+ck 403 "$(code -b "$U3" -X POST -H "$J" -d '{}' $B/approvals/$AID/approve)" "developer under maintainer floor -> 403"
+ck 200 "$(code -b "$A" -X POST -H "$J" -d '{}' $B/approvals/$AID/approve)" "maintainer (elevated) approves"
+if wait_seed_status "$SDK" merged; then ck y y "floor seed merged"; else ck y n "merge: $(seedStatus "$SDK")"; fi
+
+# --- L. cross-workspace + private-project visibility on the list ---
+EXT=/tmp/smoke_m2_ext; rm -f "$EXT"
+ck 201 "$(code -c "$EXT" -H "$J" -d '{"email":"ext@example.com","password":"password123","display_name":"Ex Ternal"}' $B/auth/register)" "ext registered"
+ck 404 "$(code -b "$EXT" "$B/workspaces/acme/approvals")" "non-member lists ws approvals -> 404"
+AID=$(sqlq "SELECT id FROM approval ORDER BY id LIMIT 1")
+ck 404 "$(code -b "$EXT" -X POST -H "$J" -d '{}' $B/approvals/$AID/approve)" "non-member decides -> 404"
+# dev5: workspace member, NOT a member of the private project -> the list
+# stays 200 but hides the private project's approvals (ada, admin, sees them).
+U5=/tmp/smoke_m2_u5; rm -f "$U5"
+ck 201 "$(code -c "$U5" -H "$J" -d '{"email":"dev5@example.com","password":"password123","display_name":"Dee Five"}' $B/auth/register)" "dev5 registered"
+ck 201 "$(code -b "$A" -H "$J" -d '{"email":"dev5@example.com","role":"member"}' $B/workspaces/acme/members)" "dev5 in ws"
+L5=$(curl -s -b "$U5" "$B/workspaces/acme/approvals")
+echo "$L5" | grep -q '"approvals"' && [ -z "$(echo "$L5" | grep -o 'appr_')" ] \
+  && ck y y "private-project approvals hidden from non-member" || ck y n "dev5 list: $L5"
+LA=$(curl -s -b "$A" "$B/workspaces/acme/approvals")
+echo "$LA" | grep -q 'appr_' && ck y y "admin sees the same approvals" || ck y n "ada list: $LA"
+
+# --- M. decided gate applies even when the policy becomes unresolvable ---
+PDLB=$(mkdef "S4 NoPolicy" s4-nopol)
+ck 200 "$(code -b "$A" -X PUT -H "$J" -d '{"requires_approval":true}' $B/policy-definitions/$PDLB/stages/ideate)" "S4 def: ideate gate (nopolicy)"
+SDM=$(mkseed "S4 Nopol" "nopolicy body" "$PDLB")
+[ -n "$SDM" ] && ck y y "nopolicy seed created" || ck y n "mkseed: $R"
+if wait_seed_status "$SDM" awaiting_approval; then ck y y "nopolicy seed parked"; else ck y n "park: $(seedStatus "$SDM")"; fi
+AID=$(pendingOf "$SDM")
+# The policy becomes unresolvable MID-gate: no ws default + def deleted.
+ck 200 "$(code -b "$A" -X PATCH -H "$J" -d '{"is_default":false}' $B/policy-definitions/$PDL4)" "clear ws default"
+ck 200 "$(code -b "$A" -X DELETE $B/policy-definitions/$PDLB)" "delete the gated policy def"
+# The decision was recorded before the loss (the decision API itself needs
+# the rule — a defensible refusal — so force the resolved row the API
+# would have written). The engine must still apply it: the outcome needs
+# no stage rule.
+sql "UPDATE approval SET status='approved', decided_at=now() WHERE id='$AID'"
+if wait_seed_status "$SDM" blocked; then ck y y "gate applied, blocked at next stage (no policy)"; else ck y n "nopolicy: $(seedStatus "$SDM")"; fi
+ck approved "$(sqlq "SELECT status FROM approval WHERE id='$AID'")" "approval applied despite policy loss"
+ck 200 "$(code -b "$A" -X PATCH -H "$J" -d '{"is_default":true}' $B/policy-definitions/$PDL4)" "restore ws default"
+
+# --- N. one live run per (seed, stage): schema guard (migration 0008) ---
+sqlq "INSERT INTO run (id, seed_id, stage, attempt, status) VALUES ('run_dup_a', '$SDA1', 'merge', 98, 'running')" >/dev/null 2>&1
+DUP=$(sqlq "INSERT INTO run (id, seed_id, stage, attempt, status) VALUES ('run_dup_b', '$SDA1', 'merge', 99, 'running')" 2>&1)
+echo "$DUP" | grep -q 'ux_run_live' && ck y y "duplicate live run rejected (ux_run_live)" || ck y n "dup: $DUP"
+sql "DELETE FROM run WHERE id IN ('run_dup_a','run_dup_b')"
 
 echo "----"
 echo "PASS=$pass FAIL=$fail"

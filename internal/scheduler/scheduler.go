@@ -1,6 +1,6 @@
 // Package scheduler runs the M2 background tick loop: due routines fire
 // (seeds created, routine runs tracked), timed-out runs are swept, and
-// queued seeds are handed to the stage orchestrator once it exists (S4).
+// the stage engine is ticked (S4).
 package scheduler
 
 import (
@@ -9,21 +9,17 @@ import (
 	"time"
 
 	"github.com/Qatr-io/pacwai/internal/domain"
-	"github.com/Qatr-io/pacwai/internal/models"
 )
 
-// Orchestrator consumes queued seeds. S4 implements it (the 5-stage
-// engine); until then the scheduler runs with a nil orchestrator and
-// queued seeds simply wait.
-//
-// CONTRACT for implementations: Dispatch runs concurrently with the
-// scheduler's passes — claim the seed atomically (FOR UPDATE SKIP LOCKED
-// or a conditional status update) and re-check that its routine run is
-// still non-terminal before executing, or replicas double-dispatch and
-// cancelled runs get executed.
+// Orchestrator advances the seed stage engine one pass per tick. S4
+// implements it via *domain.Service.Tick (structural typing, no adapter):
+// the engine owns claiming via conditional UPDATE, resume of
+// running/awaiting_approval seeds, and the approval-timeout sweep — the
+// atomic-claim + seed-row-lock contract lives in the engine, not here.
 type Orchestrator interface {
-	// Dispatch hands one queued seed to the stage orchestrator.
-	Dispatch(ctx context.Context, seed *models.Seed) error
+	// Tick runs one engine pass. Errors are logged by the scheduler;
+	// the next tick retries.
+	Tick(ctx context.Context) error
 }
 
 // Scheduler ticks the background passes on a fixed interval.
@@ -59,7 +55,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 	}
 }
 
-// Tick runs one pass: routine fires, timeout sweep, queued-seed dispatch.
+// Tick runs one pass: routine fires, timeout sweep, engine tick.
 // Errors are logged, never fatal — the next tick retries.
 func (s *Scheduler) Tick(ctx context.Context) {
 	if n, err := s.dom.FireDueRoutines(ctx, time.Now()); err != nil {
@@ -72,21 +68,9 @@ func (s *Scheduler) Tick(ctx context.Context) {
 	} else if n > 0 {
 		slog.Info("scheduler: routine runs timed out", "count", n)
 	}
-	s.dispatchSeeds(ctx)
-}
-
-func (s *Scheduler) dispatchSeeds(ctx context.Context) {
-	if s.orch == nil {
-		return
-	}
-	seeds, err := s.dom.ListQueuedSeeds(ctx, 20)
-	if err != nil {
-		slog.Error("scheduler: list queued seeds", "err", err)
-		return
-	}
-	for i := range seeds {
-		if err := s.orch.Dispatch(ctx, &seeds[i]); err != nil {
-			slog.Error("scheduler: dispatch seed", "seed_id", seeds[i].ID, "err", err)
+	if s.orch != nil {
+		if err := s.orch.Tick(ctx); err != nil {
+			slog.Error("scheduler: engine tick", "err", err)
 		}
 	}
 }

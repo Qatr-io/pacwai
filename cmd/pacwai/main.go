@@ -21,6 +21,7 @@ import (
 	"github.com/Qatr-io/pacwai/internal/domain"
 	"github.com/Qatr-io/pacwai/internal/migrate"
 	"github.com/Qatr-io/pacwai/internal/org"
+	"github.com/Qatr-io/pacwai/internal/runner"
 	"github.com/Qatr-io/pacwai/internal/scheduler"
 )
 
@@ -62,6 +63,10 @@ func run() error {
 	authenticator := auth.NewAuthenticator(sessions, svc.LookupPAT)
 	handler := api.New(pool, svc, dom, authenticator, sessions, cfg)
 
+	// S4 mock runner — the CI/smoke/dev mode; S5 adds PACWAI_RUNNER_MODE
+	// and the K8s runner.
+	dom.SetRunner(runner.NewMock())
+
 	mux := http.NewServeMux()
 	mux.Handle("/api/", handler.Routes())
 	mux.Handle("/", console.Handler())
@@ -78,9 +83,10 @@ func run() error {
 		errCh <- srv.ListenAndServe()
 	}()
 
-	// Background scheduler (M2 S3): routines, timeout sweep, dispatch.
-	// The orchestrator (S4) plugs in here once it exists.
-	go scheduler.New(dom, cfg.SchedulerInterval, nil).Start(ctx)
+	// Background scheduler (M2 S3+S4): routines, timeout sweep, engine
+	// tick. *domain.Service implements scheduler.Orchestrator via Tick
+	// (structural typing; no adapter).
+	go scheduler.New(dom, cfg.SchedulerInterval, dom).Start(ctx)
 
 	select {
 	case <-ctx.Done():

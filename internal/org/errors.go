@@ -72,3 +72,9 @@ func IsNotFound(err error) bool {
 	var e *Error
 	return errors.As(err, &e) && e.Kind == ErrNotFound
 }
+
+// IsNoContext reports whether err is a domain no-context error.
+func IsNoContext(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Kind == ErrNoContext
+}
