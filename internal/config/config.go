@@ -55,6 +55,11 @@ type Config struct {
 	K8sPrepareImage string
 	// K8sAgentImage is the agent container image.
 	K8sAgentImage string
+	// K8sSessionImage is the image an interactive session's workspace
+	// pod runs (S11a-ii). Distinct from the run agent image: a session
+	// is the user's long-lived workspace (openvscode-server in S10),
+	// not a short-lived stage run.
+	K8sSessionImage string
 	// K8sEgressCIDRs are the egress allowances (on top of DNS) the
 	// per-namespace NetworkPolicy grants the agent pod. Each CIDR is
 	// allowed on ALL ports; the CIDR serving K8sAPIURL (typically the
@@ -86,6 +91,7 @@ func Load() (*Config, error) {
 		K8sNamespacePrefix: envOr("PACWAI_K8S_NAMESPACE_PREFIX", "pacwai"),
 		K8sPrepareImage:    os.Getenv("PACWAI_K8S_PREPARE_IMAGE"),
 		K8sAgentImage:      os.Getenv("PACWAI_K8S_AGENT_IMAGE"),
+		K8sSessionImage:    os.Getenv("PACWAI_K8S_SESSION_IMAGE"),
 		K8sAPIURL:          os.Getenv("PACWAI_K8S_API_URL"),
 	}
 	if v := os.Getenv("PACWAI_K8S_EGRESS_CIDRS"); v != "" {
@@ -173,6 +179,9 @@ func Load() (*Config, error) {
 		}
 		if cfg.K8sAgentImage == "" {
 			return nil, fmt.Errorf("PACWAI_K8S_AGENT_IMAGE is required when PACWAI_RUNNER_MODE=k8s")
+		}
+		if cfg.K8sSessionImage == "" {
+			return nil, fmt.Errorf("PACWAI_K8S_SESSION_IMAGE is required when PACWAI_RUNNER_MODE=k8s")
 		}
 		if cfg.K8sAPIURL == "" {
 			return nil, fmt.Errorf("PACWAI_K8S_API_URL is required when PACWAI_RUNNER_MODE=k8s")

@@ -21,12 +21,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"regexp"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/Qatr-io/pacwai/internal/crypto"
 	"github.com/Qatr-io/pacwai/internal/models"
 	"github.com/Qatr-io/pacwai/internal/org"
+	"github.com/Qatr-io/pacwai/internal/runner"
 )
 
 // ---------- user secrets ----------
@@ -200,6 +204,11 @@ func (s *Service) CreateAgentSession(ctx context.Context, userID, projectID stri
 			return nil, err
 		}
 	}
+	if ref != nil && *ref != "" {
+		if err := validateGitRef(*ref); err != nil {
+			return nil, err
+		}
+	}
 	sess := &models.AgentSession{
 		ID:        models.NewAgentSessionID(),
 		UserID:    userID,
@@ -319,11 +328,198 @@ func (s *Service) PatchAgentSession(ctx context.Context, userID, projectID, sess
 	return s.GetAgentSession(ctx, userID, projectID, sessionID)
 }
 
-// StopAgentSession tears a session down (owner+project scoped). For now
-// this is a status transition; the workspace pod deletion lands with the
-// S11a-ii lifecycle. Stopping an already-stopped session is a no-op
-// success (idempotent — the caller asked for a stopped session and got
-// one).
+// maxActiveSessionsPerUser caps how many sessions one user may keep RUNNING
+// at once (S11a-ii quota → 409). It bounds the NUMBER of concurrent
+// interactive pods per user without a global scheduler; per-pod resource
+// limits and idle reaping are a documented S10a follow-up (the emptyDir is
+// unbounded until then). The count-then-start check is not atomic across
+// replicas — a deliberate MVP trade-off (the window is tiny and the
+// consequence one extra pod); a transactional counter is a follow-up if it
+// ever matters.
+const maxActiveSessionsPerUser = 3
+
+// gitRefRE allows the character set git refs use (branch/tag names and
+// commit shas): alphanumerics plus ". _ / -". Everything a shell or git
+// revision-walker could misuse (~ ^ : ? * [ ] @ { } space, control chars,
+// "..") is excluded by the character class itself; the remaining structural
+// rules are checked in validateGitRef.
+var gitRefRE = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+
+// validateGitRef is the security gate a session ref must pass before the
+// pod launch feeds it to clone/checkout (the S11a-ii acceptance criterion:
+// a git ref, never a shell fragment). Empty is valid (the repo's default
+// branch). It is deliberately conservative: anything ambiguous is rejected.
+func validateGitRef(ref string) error {
+	if ref == "" {
+		return nil
+	}
+	if len(ref) > 256 {
+		return org.ErrInvalidf("ref must be at most 256 characters")
+	}
+	if !gitRefRE.MatchString(ref) {
+		return org.ErrInvalidf("ref %q is not a valid git ref", ref)
+	}
+	if strings.Contains(ref, "..") {
+		return org.ErrInvalidf("ref %q must not contain '..'", ref)
+	}
+	if strings.HasSuffix(ref, ".lock") {
+		return org.ErrInvalidf("ref %q must not end with '.lock'", ref)
+	}
+	if strings.HasPrefix(ref, "-") || strings.HasPrefix(ref, ".") || strings.HasPrefix(ref, "/") {
+		return org.ErrInvalidf("ref %q must not start with '-', '.' or '/'", ref)
+	}
+	if strings.HasSuffix(ref, "/") {
+		return org.ErrInvalidf("ref %q must not end with '/'", ref)
+	}
+	return nil
+}
+
+// getSessionWorkspaceSlug resolves the project's workspace slug — the input
+// the session runner namespaces on (same "<prefix>-<slug>" as stage runs, so
+// a session and a run of one workspace share a namespace).
+func (s *Service) getSessionWorkspaceSlug(ctx context.Context, projectID string) (string, error) {
+	var slug string
+	err := s.pool.QueryRow(ctx, `
+		SELECT w.slug FROM project p
+		JOIN workspace w ON p.workspace_id = w.id
+		WHERE p.id=$1`, projectID).Scan(&slug)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", org.ErrNotFoundf("project not found")
+		}
+		return "", err
+	}
+	return slug, nil
+}
+
+// getDecryptedSecret returns the user's decrypted credential of one kind, or
+// "" when none is stored (a session simply launches without it — git/provider
+// credentials are optional). This is the ONLY place a user_secret plaintext
+// is reconstructed, and only to hand to the pod runner.
+func (s *Service) getDecryptedSecret(ctx context.Context, userID, kind string) (string, error) {
+	var enc []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT token_encrypted FROM user_secret WHERE user_id=$1 AND kind=$2`,
+		userID, kind).Scan(&enc)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", nil
+		}
+		return "", err
+	}
+	if len(enc) == 0 {
+		return "", nil
+	}
+	token, err := crypto.Decrypt(s.encKey, enc)
+	if err != nil {
+		return "", fmt.Errorf("decrypt %s credential: %w", kind, err)
+	}
+	return token, nil
+}
+
+// countRunningSessions reports how many sessions the user currently has in
+// the 'running' state (the quota input).
+func (s *Service) countRunningSessions(ctx context.Context, userID string) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM agent_session WHERE user_id=$1 AND status=$2`,
+		userID, models.SessionRunning).Scan(&n)
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// StartAgentSession launches the session's workspace pod (owner+project
+// scoped). Allowed from created / stopped / error; a running session is a
+// 409, and so is exceeding the per-user running-session quota. The pod runs
+// with the user's OWN decrypted git/provider credentials (the interactive
+// session is the user's work — design m2-plan S10). On a launch failure the
+// row is marked 'error' (so the user sees it and can retry) and the error is
+// surfaced.
+func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sessionID string) (*models.AgentSession, error) {
+	sess, err := s.GetAgentSession(ctx, userID, projectID, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	switch sess.Status {
+	case models.SessionRunning:
+		return nil, org.ErrConflictf("session is already running")
+	case models.SessionCreated, models.SessionStopped, models.SessionError:
+		// startable
+	default:
+		return nil, org.ErrConflictf("session cannot be started from status %q", sess.Status)
+	}
+	n, err := s.countRunningSessions(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if n >= maxActiveSessionsPerUser {
+		return nil, org.ErrConflictf("user already has %d running sessions (max %d) — stop one first", n, maxActiveSessionsPerUser)
+	}
+	// The ref is a security boundary here: it is about to be handed to the
+	// pod, which will feed it to clone/checkout (S7/S10a).
+	if sess.Ref != nil {
+		if err := validateGitRef(*sess.Ref); err != nil {
+			return nil, err
+		}
+	}
+	slug, err := s.getSessionWorkspaceSlug(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	gitToken, err := s.getDecryptedSecret(ctx, userID, models.SecretKindGit)
+	if err != nil {
+		return nil, err
+	}
+	providerToken, err := s.getDecryptedSecret(ctx, userID, models.SecretKindProvider)
+	if err != nil {
+		return nil, err
+	}
+	ref := ""
+	if sess.Ref != nil {
+		ref = *sess.Ref
+	}
+	ns, pod, err := s.sessionRunner.StartSession(ctx, runner.SessionRequest{
+		SessionID:     sess.ID,
+		WorkspaceSlug: slug,
+		GitToken:      gitToken,
+		ProviderToken: providerToken,
+		Ref:           ref,
+	})
+	if err != nil {
+		// Record the failure so the session is observably 'error'
+		// (retryable), then surface the launch error.
+		if _, merr := s.pool.Exec(ctx, `
+			UPDATE agent_session SET status=$4, updated_at=now()
+			WHERE id=$1 AND user_id=$2 AND project_id=$3`,
+			sessionID, userID, projectID, models.SessionError); merr != nil {
+			return nil, fmt.Errorf("start agent session: %w (also failed to mark error: %v)", err, merr)
+		}
+		return nil, fmt.Errorf("start agent session: %w", err)
+	}
+	if _, uerr := s.pool.Exec(ctx, `
+		UPDATE agent_session SET status=$4, k8s_namespace=$5, k8s_pod=$6, updated_at=now()
+		WHERE id=$1 AND user_id=$2 AND project_id=$3`,
+		sessionID, userID, projectID, models.SessionRunning, ns, pod); uerr != nil {
+		// The pod is up but its coordinates could not be recorded: tear it
+		// down now. Stop/Delete key off the stored coordinates, so a pod left
+		// running here could never be reclaimed — it would outlive the session
+		// carrying the user's PATs. The row keeps its prior (retryable) status.
+		if serr := s.sessionRunner.StopSession(ctx, ns, pod); serr != nil {
+			slog.Error("sessions: tear down orphan pod after record failure",
+				"namespace", ns, "pod", pod, "err", serr)
+		}
+		return nil, fmt.Errorf("start agent session: record pod: %w", uerr)
+	}
+	return s.GetAgentSession(ctx, userID, projectID, sessionID)
+}
+
+// StopAgentSession tears a session down (owner+project scoped): it deletes
+// the workspace pod (when the row records one) and moves the row to 'stopped',
+// clearing the now-meaningless pod coordinates. Stopping an already-stopped
+// session is a no-op success (idempotent — the caller asked for a stopped
+// session and got one).
 func (s *Service) StopAgentSession(ctx context.Context, userID, projectID, sessionID string) (*models.AgentSession, error) {
 	sess, err := s.GetAgentSession(ctx, userID, projectID, sessionID)
 	if err != nil {
@@ -332,8 +528,13 @@ func (s *Service) StopAgentSession(ctx context.Context, userID, projectID, sessi
 	if sess.Status == models.SessionStopped {
 		return sess, nil
 	}
+	if sess.K8sNamespace != nil && sess.K8sPod != nil {
+		if err := s.sessionRunner.StopSession(ctx, *sess.K8sNamespace, *sess.K8sPod); err != nil {
+			return nil, fmt.Errorf("stop agent session: tear down pod: %w", err)
+		}
+	}
 	if _, err := s.pool.Exec(ctx, `
-		UPDATE agent_session SET status=$4, updated_at=now()
+		UPDATE agent_session SET status=$4, k8s_namespace=NULL, k8s_pod=NULL, updated_at=now()
 		WHERE id=$1 AND user_id=$2 AND project_id=$3`,
 		sessionID, userID, projectID, models.SessionStopped); err != nil {
 		return nil, fmt.Errorf("stop agent session: %w", err)
@@ -341,9 +542,18 @@ func (s *Service) StopAgentSession(ctx context.Context, userID, projectID, sessi
 	return s.GetAgentSession(ctx, userID, projectID, sessionID)
 }
 
-// DeleteAgentSession removes a session (owner+project scoped). The
-// workspace pod cleanup lands with the S11a-ii lifecycle.
+// DeleteAgentSession removes a session (owner+project scoped) and tears down
+// its workspace pod first (so a deleted session never leaks a running pod).
 func (s *Service) DeleteAgentSession(ctx context.Context, userID, projectID, sessionID string) error {
+	sess, err := s.GetAgentSession(ctx, userID, projectID, sessionID)
+	if err != nil {
+		return err
+	}
+	if sess.K8sNamespace != nil && sess.K8sPod != nil {
+		if err := s.sessionRunner.StopSession(ctx, *sess.K8sNamespace, *sess.K8sPod); err != nil {
+			return fmt.Errorf("delete agent session: tear down pod: %w", err)
+		}
+	}
 	tag, err := s.pool.Exec(ctx,
 		`DELETE FROM agent_session WHERE id=$1 AND user_id=$2 AND project_id=$3`,
 		sessionID, userID, projectID)
@@ -354,6 +564,47 @@ func (s *Service) DeleteAgentSession(ctx context.Context, userID, projectID, ses
 		return org.ErrNotFoundf("session not found")
 	}
 	return nil
+}
+
+// teardownProjectSessionPods best-effort stops the workspace pods of every
+// session in a project. It runs BEFORE the project row is deleted: the FK
+// cascade (agent_session.project_id ON DELETE CASCADE) would otherwise delete
+// the session rows — and with them the only record of the pod coordinates —
+// leaving running pods (with the users' decrypted PATs in env) orphaned and
+// unreachable through the API forever. Failures are logged, never fatal: the
+// delete must not be blocked by an already-gone pod or a transient API error.
+// The durable backstop is a label-based reaper (the pods carry
+// app=pacwai-session + session-id), a documented follow-up.
+func (s *Service) teardownProjectSessionPods(ctx context.Context, projectID string) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT k8s_namespace, k8s_pod FROM agent_session
+		WHERE project_id=$1 AND k8s_namespace IS NOT NULL AND k8s_pod IS NOT NULL`,
+		projectID)
+	if err != nil {
+		slog.Error("sessions: list pods to tear down before project delete",
+			"project_id", projectID, "err", err)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ns, pod *string
+		if err := rows.Scan(&ns, &pod); err != nil {
+			slog.Error("sessions: scan pod coordinates before project delete",
+				"project_id", projectID, "err", err)
+			continue
+		}
+		if ns == nil || pod == nil {
+			continue
+		}
+		if err := s.sessionRunner.StopSession(ctx, *ns, *pod); err != nil {
+			slog.Warn("sessions: tear down pod before project delete",
+				"namespace", *ns, "pod", *pod, "err", err)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		slog.Error("sessions: iterate pods to tear down before project delete",
+			"project_id", projectID, "err", err)
+	}
 }
 
 // scanAgentSession scans one agent_session row. It takes the Scan-only

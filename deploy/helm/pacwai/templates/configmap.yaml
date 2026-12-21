@@ -14,6 +14,7 @@ data:
   PACWAI_K8S_NAMESPACE_PREFIX: {{ .Values.runner.k8s.namespacePrefix | quote }}
   PACWAI_K8S_PREPARE_IMAGE: {{ .Values.runner.k8s.prepareImage | quote }}
   PACWAI_K8S_AGENT_IMAGE: {{ .Values.runner.k8s.agentImage | quote }}
+  PACWAI_K8S_SESSION_IMAGE: {{ .Values.runner.k8s.sessionImage | quote }}
   PACWAI_K8S_API_URL: {{ .Values.runner.k8s.apiUrl | quote }}
   {{- with .Values.runner.k8s.egressCidrs }}
   PACWAI_K8S_EGRESS_CIDRS: {{ join "," . | quote }}

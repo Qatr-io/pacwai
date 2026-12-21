@@ -237,6 +237,7 @@ func (h *Handler) Routes() http.Handler {
 						r.Get("/", h.GetAgentSession)
 						r.Patch("/", h.PatchAgentSession)
 						r.Delete("/", h.DeleteAgentSession)
+						r.Post("/start", h.StartAgentSession)
 						r.Post("/stop", h.StopAgentSession)
 					})
 				})

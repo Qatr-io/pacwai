@@ -104,8 +104,16 @@ func run() error {
 			APIURL:          cfg.K8sAPIURL,
 			StubEmitSecret:  cfg.K8sStubEmitSecret,
 		}))
+		// S11a-ii: interactive sessions run as their own workspace pods in
+		// the same per-workspace namespace (same prefix + egress policy).
+		dom.SetSessionRunner(runner.NewK8sSession(clientset, runner.SessionConfig{
+			NamespacePrefix: cfg.K8sNamespacePrefix,
+			SessionImage:    cfg.K8sSessionImage,
+			EgressCIDRs:     cfg.K8sEgressCIDRs,
+		}))
 	default: // "mock" — unchanged default; smoke/dev need no cluster.
 		dom.SetRunner(runner.NewMock())
+		dom.SetSessionRunner(runner.NewMockSession())
 	}
 	dom.SetRunTimeout(cfg.RunTimeout)
 

@@ -893,6 +893,46 @@ echo "$R" | grep -q '"agent_id":null' && ck y y "patch clears agent reference" |
 for s in "$SES_C" "$SES_D"; do [ -n "$s" ] && curl -s -b "$A" -X DELETE $B/projects/$PRJID/agent-sessions/$s >/dev/null; done
 [ -n "$PRJ2" ] && curl -s -b "$A" -X DELETE $B/projects/$PRJ2 >/dev/null
 
+# --- S11a-ii: session pod lifecycle (start / stop / quota / ref / owner) ---
+# start launches the workspace pod (status running + pod coordinates); the
+# per-user running-session quota caps concurrent pods; the git ref is
+# validated at create (it is about to reach clone/checkout).
+R=$(curl -s -b "$A" -H "$J" -d '{"title":"Lifecycle","ref":"main"}' $B/projects/$PRJID/agent-sessions)
+SES_L=$(echo "$R" | grep -o '"id":"ses_[^"]*"' | head -1 | cut -d'"' -f4)
+[ -n "$SES_L" ] && ck y y "lifecycle: session created" || ck y n "lifecycle create: $R"
+# owner-only: bob cannot start ada's session
+ck 404 "$(code -b "$BO" -X POST $B/projects/$PRJID/agent-sessions/$SES_L/start)" "bob starts ada session -> 404"
+# the git ref is a security boundary: shell-ish / path traversal refs 422
+ck 422 "$(code -b "$A" -H "$J" -d '{"title":"bad ref","ref":"foo;rm -rf /"}' $B/projects/$PRJID/agent-sessions)" "shell ref -> 422 at create"
+ck 422 "$(code -b "$A" -H "$J" -d '{"title":"bad ref","ref":"../evil"}' $B/projects/$PRJID/agent-sessions)" "traversal ref -> 422 at create"
+ck 422 "$(code -b "$A" -H "$J" -d '{"title":"bad ref","ref":"feature..x"}' $B/projects/$PRJID/agent-sessions)" "'..' ref -> 422 at create"
+# start -> running + pod coordinates recorded
+R=$(curl -s -b "$A" -X POST $B/projects/$PRJID/agent-sessions/$SES_L/start)
+echo "$R" | grep -q '"status":"running"' && ck y y "start -> running" || ck y n "start: $R"
+echo "$R" | grep -q '"k8s_pod":"ses-' && ck y y "start records pod coordinates" || ck y n "coords: $R"
+# re-start while running -> 409
+ck 409 "$(code -b "$A" -X POST $B/projects/$PRJID/agent-sessions/$SES_L/start)" "re-start running -> 409"
+# stop -> stopped, coordinates cleared (the pod is gone)
+R=$(curl -s -b "$A" -X POST $B/projects/$PRJID/agent-sessions/$SES_L/stop)
+echo "$R" | grep -q '"status":"stopped"' && ck y y "stop -> stopped" || ck y n "stop: $R"
+echo "$R" | grep -q 'k8s_pod' && ck n n "stop leaks stale pod coordinate" || ck y y "stop clears pod coordinates"
+# restart from stopped is allowed
+ck 200 "$(code -b "$A" -X POST $B/projects/$PRJID/agent-sessions/$SES_L/start)" "restart from stopped -> 200"
+# quota: fill the running slots to the cap, the next start 409s.
+# maxActiveSessionsPerUser = 3; SES_L is already running (1).
+R=$(curl -s -b "$A" -H "$J" -d '{"title":"Q2"}' $B/projects/$PRJID/agent-sessions)
+SES_Q2=$(echo "$R" | grep -o '"id":"ses_[^"]*"' | head -1 | cut -d'"' -f4)
+R=$(curl -s -b "$A" -H "$J" -d '{"title":"Q3"}' $B/projects/$PRJID/agent-sessions)
+SES_Q3=$(echo "$R" | grep -o '"id":"ses_[^"]*"' | head -1 | cut -d'"' -f4)
+curl -s -b "$A" -X POST $B/projects/$PRJID/agent-sessions/$SES_Q2/start >/dev/null
+curl -s -b "$A" -X POST $B/projects/$PRJID/agent-sessions/$SES_Q3/start >/dev/null
+R=$(curl -s -b "$A" -H "$J" -d '{"title":"Q4"}' $B/projects/$PRJID/agent-sessions)
+SES_Q4=$(echo "$R" | grep -o '"id":"ses_[^"]*"' | head -1 | cut -d'"' -f4)
+ck 409 "$(code -b "$A" -X POST $B/projects/$PRJID/agent-sessions/$SES_Q4/start)" "quota: 4th running session -> 409"
+# delete tears the session down (and its pod); the row is then gone
+ck 204 "$(code -b "$A" -X DELETE $B/projects/$PRJID/agent-sessions/$SES_L)" "delete running session -> 204"
+for s in "$SES_Q2" "$SES_Q3" "$SES_Q4"; do [ -n "$s" ] && curl -s -b "$A" -X DELETE $B/projects/$PRJID/agent-sessions/$s >/dev/null; done
+
 echo "----"
 echo "PASS=$pass FAIL=$fail"
 [ "$fail" -eq 0 ]

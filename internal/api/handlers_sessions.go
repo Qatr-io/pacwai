@@ -111,9 +111,9 @@ type patchAgentSessionRequest struct {
 	AgentID *string `json:"agent_id"`
 }
 
-// sessionScope resolves the project scope for an agent-session route.
-// Sessions are owner-only, so the domain calls additionally take the
-// actor id (returned here for convenience).
+// sessionScope resolves the project scope for an agent-session route. The
+// actor id is read separately with actorID(r); sessions are owner-only, so
+// every domain call on top of this scope is additionally scoped by it.
 func (h *Handler) sessionScope(r *http.Request) (*domain.ProjectWithRole, error) {
 	_, pw, err := h.projectScope(r, chi.URLParam(r, "id"))
 	if err != nil {
@@ -205,6 +205,21 @@ func (h *Handler) PatchAgentSession(w http.ResponseWriter, r *http.Request) {
 	sess, err := h.dom.PatchAgentSession(r.Context(), actorID(r), pw.Project.ID,
 		chi.URLParam(r, "sessionId"),
 		domain.PatchAgentSessionFields{Title: req.Title, Saved: req.Saved, AgentID: req.AgentID})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"session": sess})
+}
+
+// StartAgentSession launches one of the caller's sessions (workspace pod).
+func (h *Handler) StartAgentSession(w http.ResponseWriter, r *http.Request) {
+	pw, err := h.sessionScope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	sess, err := h.dom.StartAgentSession(r.Context(), actorID(r), pw.Project.ID, chi.URLParam(r, "sessionId"))
 	if err != nil {
 		writeErr(w, err)
 		return

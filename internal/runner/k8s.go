@@ -308,10 +308,10 @@ func (r *K8sRunner) Start(ctx context.Context, req Request) error {
 	if err != nil {
 		return fmt.Errorf("k8s runner: run %q: %w", req.RunID, err)
 	}
-	if err := r.ensureNamespace(ctx, ns); err != nil {
+	if err := ensureNamespace(ctx, r.client, ns); err != nil {
 		return err
 	}
-	if err := r.ensureNetworkPolicy(ctx, ns); err != nil {
+	if err := ensureNetworkPolicy(ctx, r.client, ns, r.cfg.EgressCIDRs); err != nil {
 		return err
 	}
 	// TTL = deadline − now + reporting margin, deliberately NOT clamped:
@@ -331,7 +331,7 @@ func (r *K8sRunner) Start(ctx context.Context, req Request) error {
 	// zero grace period matters on a real cluster — the default 30s grace
 	// would have the old pod Terminating (and Create rejected with
 	// AlreadyExists) when the replacement is submitted.
-	if err := r.deletePod(ctx, ns, podName); err != nil {
+	if err := deletePod(ctx, r.client, ns, podName); err != nil {
 		return err
 	}
 	if _, err := r.client.CoreV1().Pods(ns).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
@@ -344,10 +344,11 @@ func (r *K8sRunner) Start(ctx context.Context, req Request) error {
 }
 
 // deletePod removes a pod, tolerating NotFound (the common case: first
-// Start, or a pod the GC already reaped).
-func (r *K8sRunner) deletePod(ctx context.Context, ns, podName string) error {
+// Start, or a pod the GC already reaped). Package-level so the session
+// runner (session.go) shares it.
+func deletePod(ctx context.Context, client kubernetes.Interface, ns, podName string) error {
 	var grace int64 // delete immediately; see Start
-	err := r.client.CoreV1().Pods(ns).Delete(ctx, podName, metav1.DeleteOptions{GracePeriodSeconds: &grace})
+	err := client.CoreV1().Pods(ns).Delete(ctx, podName, metav1.DeleteOptions{GracePeriodSeconds: &grace})
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("k8s runner: delete pod %q in %q: %w", podName, ns, err)
 	}
@@ -359,9 +360,10 @@ func (r *K8sRunner) deletePod(ctx context.Context, ns, podName string) error {
 // prefix colliding with an unrelated namespace on a shared cluster must
 // fail loudly, not run pods inside someone else's isolation boundary.
 // AlreadyExists on create is a benign race (two replicas starting the same
-// workspace) and is treated as success.
-func (r *K8sRunner) ensureNamespace(ctx context.Context, ns string) error {
-	existing, err := r.client.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+// workspace) and is treated as success. Package-level so the session runner
+// (session.go) shares it.
+func ensureNamespace(ctx context.Context, client kubernetes.Interface, ns string) error {
+	existing, err := client.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
 	if err == nil {
 		if existing.Labels["app"] != appLabelValue {
 			return fmt.Errorf("k8s runner: namespace %q exists but is not managed by pacwai (label app=%s missing) — check PACWAI_K8S_NAMESPACE_PREFIX", ns, appLabelValue)
@@ -371,7 +373,7 @@ func (r *K8sRunner) ensureNamespace(ctx context.Context, ns string) error {
 	if !apierrors.IsNotFound(err) {
 		return fmt.Errorf("k8s runner: get namespace %q: %w", ns, err)
 	}
-	_, err = r.client.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
+	_, err = client.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   ns,
 			Labels: map[string]string{"app": appLabelValue},
@@ -387,9 +389,10 @@ func (r *K8sRunner) ensureNamespace(ctx context.Context, ns string) error {
 // AlreadyExists (a second replica, or a re-Start). Drift (e.g. changed
 // EgressCIDRs) is NOT reconciled — recreating means deleting the namespace;
 // documented deferral (the policy is created once per namespace).
-func (r *K8sRunner) ensureNetworkPolicy(ctx context.Context, ns string) error {
-	_, err := r.client.NetworkingV1().NetworkPolicies(ns).Create(
-		ctx, buildNetworkPolicy(ns, r.cfg.EgressCIDRs), metav1.CreateOptions{})
+// Package-level so the session runner (session.go) shares it.
+func ensureNetworkPolicy(ctx context.Context, client kubernetes.Interface, ns string, egressCIDRs []string) error {
+	_, err := client.NetworkingV1().NetworkPolicies(ns).Create(
+		ctx, buildNetworkPolicy(ns, egressCIDRs), metav1.CreateOptions{})
 	if err != nil && !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("k8s runner: create network policy in %q: %w", ns, err)
 	}

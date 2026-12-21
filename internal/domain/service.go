@@ -32,6 +32,9 @@ type Service struct {
 	pool   *pgxpool.Pool
 	encKey []byte
 	runner runner.Runner // stage runner for the engine; nil = engine idle
+	// sessionRunner launches the interactive session pods (S11a-ii); nil =
+	// sessions stay record-only (start/stop are no-ops on the pod side).
+	sessionRunner runner.SessionRunner
 	// runTimeout is the per-run deadline stamped at insert (S5-a);
 	// <=0 = default.
 	runTimeout time.Duration
@@ -50,6 +53,13 @@ func New(pool *pgxpool.Pool, secretKey string) (*Service, error) {
 // SetRunner wires the stage runner used by the engine. Without it
 // the engine tick is a no-op and queued seeds simply wait.
 func (s *Service) SetRunner(r runner.Runner) { s.runner = r }
+
+// SetSessionRunner wires the interactive-session pod runner (S11a-ii). This
+// is required wiring: main.go always sets one (mock or k8s by
+// PACWAI_RUNNER_MODE), and the session lifecycle calls it unconditionally —
+// a session that starts without a runner is a misconfiguration, not a
+// degraded mode.
+func (s *Service) SetSessionRunner(r runner.SessionRunner) { s.sessionRunner = r }
 
 // SetRunTimeout wires the per-run deadline stamped at run insert (S5-a);
 // <=0 keeps the engine default.
@@ -276,8 +286,12 @@ func (s *Service) PatchProject(ctx context.Context, id string, f PatchProject) (
 	return &p, nil
 }
 
-// DeleteProject removes a project (cascades to members, seeds, runs).
+// DeleteProject removes a project (cascades to members, seeds, runs). The
+// FK cascade also removes its agent_session rows — so before the DELETE we
+// tear down any session workspace pods, or they would be orphaned running
+// with the users' credentials and no API path left to stop them.
 func (s *Service) DeleteProject(ctx context.Context, id string) error {
+	s.teardownProjectSessionPods(ctx, id)
 	tag, err := s.pool.Exec(ctx, `DELETE FROM project WHERE id=$1`, id)
 	if err != nil {
 		return err

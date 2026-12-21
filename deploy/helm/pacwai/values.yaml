@@ -94,7 +94,7 @@ serviceAccount:
 # --- Runner (M2 S5) -----------------------------------------------------------
 # mock = in-process deterministic runner (dev/CI/smoke); k8s = one
 # sandboxed pod per run (the SDLC execution mode). k8s fails fast at
-# startup unless prepareImage, agentImage and apiUrl are set.
+# startup unless prepareImage, agentImage, sessionImage and apiUrl are set.
 runner:
   mode: mock
   k8s:
@@ -103,6 +103,11 @@ runner:
     # Stub images (S5-c3) — the real agent images replace them in S7.
     prepareImage: ""
     agentImage: ""
+    # Interactive session workspace image (S11a-ii). Required when mode is
+    # k8s (the server refuses to start without it). The stub just stays
+    # Running so the pod lifecycle is verifiable on a real cluster; the real
+    # openvscode-server + OpenCode image lands in S10a and replaces it.
+    sessionImage: ""
     # Pod-reachable control-plane URL the pods report through (a pod's
     # only credential is its run-scoped GSA token). In-cluster example:
     # http://<fullname>.<namespace>.svc:<service.port>
