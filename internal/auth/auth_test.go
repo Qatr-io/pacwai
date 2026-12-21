@@ -3,6 +3,8 @@ package auth
 import (
 	"testing"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 )
 
 func TestPasswordRoundtrip(t *testing.T) {
@@ -65,5 +67,50 @@ func TestSessionsRejectsBadTokens(t *testing.T) {
 	other := NewSessions("ffffffffffffffffffffffffffffffff", time.Hour)
 	if _, err := other.Verify(tok); err == nil {
 		t.Fatal("token signed with a different secret must be rejected")
+	}
+}
+
+func TestSessionsAcceptsOnlySessionTokenTypes(t *testing.T) {
+	const secret = "0123456789abcdef0123456789abcdef"
+	s := NewSessions(secret, time.Hour)
+
+	cases := []struct {
+		name    string
+		typ     string
+		wantErr bool
+	}{
+		{name: "legacy token without typ"},
+		{name: "session", typ: "session"},
+		{name: "ide", typ: "ide", wantErr: true},
+		{name: "gsa", typ: "gsa", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			claims := jwt.MapClaims{
+				"sub": "usr_1234567890ab",
+				"iss": "pacwai",
+			}
+			if tc.typ != "" {
+				claims["typ"] = tc.typ
+			}
+			tok, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(secret))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := s.Verify(tok)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("Verify accepted token with typ=%q, subject=%q", tc.typ, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Verify rejected accepted session token: %v", err)
+			}
+			if got != "usr_1234567890ab" {
+				t.Fatalf("subject = %q, want %q", got, "usr_1234567890ab")
+			}
+		})
 	}
 }

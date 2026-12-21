@@ -340,7 +340,8 @@ Follow-ups de revue S5-c1 (backlog, horodatés) :
   `--server-base-path`, donc ses assets absolus restent sous la route.
   L'accès est gated par un **cookie HttpOnly cryptographique par session**
   (claims `{session_key, project_id, user_id}`, révocable au stop/delete),
-  distinct du cookie de login ; le handshake authentifié le pose et
+  distinct du cookie de login, mais les routes IDE exigent aussi une
+  session de login valide ; le handshake authentifié pose le cookie IDE et
   retourne une URL relative, jamais le token dans l'URL console.
 - **Terminal PTY** : WebSocket par session vers le PTY du container
   (l'UI du CLI agent elle-même : OpenCode, Claude Code, …) ; PTY live
