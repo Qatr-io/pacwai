@@ -11,6 +11,7 @@ import TeamsPage from './pages/Teams'
 import TeamPage from './pages/Team'
 import ProjectsPage from './pages/Projects'
 import ProjectPage from './pages/Project'
+import SessionsPage from './pages/Sessions'
 import SeedPage from './pages/Seed'
 import AgentsPage from './pages/Agents'
 import SkillsPage from './pages/Skills'
@@ -61,6 +62,7 @@ export default function App() {
       <Route path="/w/:slug" element={<RequireAuth><WorkspacePage /></RequireAuth>} />
       <Route path="/w/:slug/projects" element={<RequireAuth><ProjectsPage /></RequireAuth>} />
       <Route path="/w/:slug/projects/:id" element={<RequireAuth><ProjectPage /></RequireAuth>} />
+      <Route path="/w/:slug/projects/:id/sessions" element={<RequireAuth><SessionsPage /></RequireAuth>} />
       <Route path="/w/:slug/projects/:id/seeds/:seedId" element={<RequireAuth><SeedPage /></RequireAuth>} />
       <Route path="/w/:slug/agents" element={<RequireAuth><AgentsPage /></RequireAuth>} />
       <Route path="/w/:slug/skills" element={<RequireAuth><SkillsPage /></RequireAuth>} />

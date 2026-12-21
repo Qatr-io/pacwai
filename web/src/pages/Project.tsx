@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button, Card } from '@heroui/react'
 import { Modal } from '../components/Modal'
-import { ChevronRight, FolderKanban, GitBranch, Plus, Sprout, Trash2, Users } from 'lucide-react'
+import { ChevronRight, FolderKanban, GitBranch, Monitor, Plus, Sprout, Trash2, Users } from 'lucide-react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api, type Project } from '../api'
 import { useMe } from '../lib/hooks'
@@ -177,15 +177,20 @@ export default function ProjectPage() {
             {project.slug} · {project.visibility}
           </p>
         </div>
-        {isMaintainer && (
-          <button
-            aria-label="Delete project"
-            className="rounded-lg p-2 text-zinc-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
-            onClick={() => { if (confirm(`Delete project "${project.name}" and all its seeds?`)) delProject.mutate() }}
-          >
-            <Trash2 size={15} />
-          </button>
-        )}
+        <div className="flex shrink-0 items-center gap-2">
+          <Button size="sm" variant="secondary" onPress={() => navigate(`/w/${slug}/projects/${project.id}/sessions`)}>
+            <Monitor size={14} /> Sessions
+          </Button>
+          {isMaintainer && (
+            <button
+              aria-label="Delete project"
+              className="rounded-lg p-2 text-zinc-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
+              onClick={() => { if (confirm(`Delete project "${project.name}" and all its seeds?`)) delProject.mutate() }}
+            >
+              <Trash2 size={15} />
+            </button>
+          )}
+        </div>
       </div>
 
       <h2 className="mb-3 flex items-center justify-between text-[15px] font-semibold">

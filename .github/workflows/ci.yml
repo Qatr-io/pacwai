@@ -20,6 +20,8 @@ jobs:
         run: npm ci --no-fund --no-audit
       - name: typecheck
         run: npx tsc --noEmit
+      - name: test API client
+        run: node --test test/agent-sessions-api.test.ts
       # Outputs to ../internal/console/dist (embedded by the Go binary).
       - name: build
         run: npm run build

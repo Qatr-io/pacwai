@@ -301,6 +301,21 @@ export interface RunApproval {
   timeout_at: string
 }
 
+export interface AgentSession {
+  id: string
+  user_id: string
+  project_id: string
+  agent_id: string | null
+  title: string
+  ref: string | null
+  status: string
+  saved: boolean
+  k8s_namespace?: string | null
+  k8s_pod?: string | null
+  created_at: string
+  updated_at: string
+}
+
 export interface WorkspaceSettings {
   default_policy_definition_id: string | null
 }
@@ -416,6 +431,25 @@ export const api = {
       remove: (id: string, userId: string) =>
         del<{ ok: boolean }>(`/projects/${id}/members/${userId}`),
     },
+  },
+
+  agentSessions: {
+    list: (projectId: string) =>
+      get<{ sessions: AgentSession[] }>(`/projects/${projectId}/agent-sessions`),
+    create: (projectId: string, data: { title: string; ref?: string }) =>
+      post<{ session: AgentSession }>(`/projects/${projectId}/agent-sessions`, data),
+    get: (projectId: string, id: string) =>
+      get<{ session: AgentSession }>(`/projects/${projectId}/agent-sessions/${id}`),
+    patch: (projectId: string, id: string, data: { title?: string; saved?: boolean; agent_id?: string }) =>
+      patch<{ session: AgentSession }>(`/projects/${projectId}/agent-sessions/${id}`, data),
+    start: (projectId: string, id: string) =>
+      post<{ session: AgentSession }>(`/projects/${projectId}/agent-sessions/${id}/start`),
+    stop: (projectId: string, id: string) =>
+      post<{ session: AgentSession }>(`/projects/${projectId}/agent-sessions/${id}/stop`),
+    delete: (projectId: string, id: string) =>
+      del<void>(`/projects/${projectId}/agent-sessions/${id}`),
+    openIde: (projectId: string, id: string) =>
+      post<{ url: string }>(`/projects/${projectId}/agent-sessions/${id}/open-ide`),
   },
 
   agents: {
