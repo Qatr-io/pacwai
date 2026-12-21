@@ -22,14 +22,24 @@
 // deny-all, while egress is limited to DNS + configured CIDRs), and
 // Secret-resource injection of the PATs (env vars for now — a documented
 // hardening follow-up, see StartSession).
+//
+// The runner also owns target resolution (S10a/B2 §2): SessionTarget is the
+// seam the IDE handshake reads before it mints anything, so the "is the IDE
+// actually serving?" question is answered next to the pod it is about, not in
+// the proxy.
 package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
@@ -68,7 +78,36 @@ type SessionRunner interface {
 	// StopSession deletes the session's workspace pod. Idempotent against a
 	// missing pod: the caller asked for a stopped session and gets one.
 	StopSession(ctx context.Context, namespace, pod string) error
+	// SessionTarget resolves the address of a session's running IDE
+	// (spec s10a-b2 §2). It returns ErrSessionTargetNotReady (wrapped) until
+	// the pod is Running with a ready container, an assigned PodIP and a
+	// session port that accepts connections — the handshake must not mint an
+	// IDE credential for a pod that cannot serve one. Implementations never
+	// dial an empty host.
+	SessionTarget(ctx context.Context, namespace, pod string) (SessionTarget, error)
 }
+
+// SessionTarget is the resolved, reachable address of a session's IDE
+// (spec s10a-b2 §2). It is a pair of coordinates and nothing more: the API —
+// not the domain, and certainly not the runner — turns it into the
+// HTTP/WebSocket URL the proxy dials, so no URL scheme leaks into the
+// runner seam.
+type SessionTarget struct {
+	// Host is the session pod's IP (PodStatus.PodIP); never empty on
+	// success.
+	Host string
+	// Port is the IDE port the session pod listens on
+	// (SessionConfig.SessionPort).
+	Port int
+}
+
+// ErrSessionTargetNotReady is the sentinel every SessionTarget rejection
+// wraps (spec s10a-b2 §2): the pod is missing, not Running, has no PodIP yet,
+// its container is not ready, or its IDE port is not (yet) accepting
+// connections. Callers retry against errors.Is inside a bounded startup
+// window instead of parsing error text — a not-ready target is a transient
+// boot state, not a failure.
+var ErrSessionTargetNotReady = errors.New("session target not ready")
 
 // SessionConfig is the session runner's static configuration (from
 // PACWAI_K8S_* env; see internal/config). Process-wide — per-session state
@@ -89,7 +128,28 @@ type SessionConfig struct {
 	// labelled app=pacwai-session. The additive policy is reconciled on every
 	// StartSession so existing namespaces pick up configuration changes.
 	SessionEgressCIDRs []string
+	// SessionPort is the port the session pod's IDE listens on and the proxy
+	// dials (PACWAI_K8S_SESSION_PORT). Zero means "unset" and falls back to
+	// defaultSessionPort; it is never read off the pod's container ports,
+	// which the session image does not declare.
+	SessionPort int
 }
+
+// sessionContainerName is the single container the session pod runs — the
+// workspace process (openvscode-server in S10a, the agent TUI later).
+// SessionTarget keys its readiness check off it.
+const sessionContainerName = "session"
+
+// defaultSessionPort is the IDE port the session pod listens on when
+// PACWAI_K8S_SESSION_PORT is unset (spec s10a-b2 §2).
+const defaultSessionPort = 3000
+
+// sessionTargetDialTimeout bounds the readiness dial. The handshake must
+// answer "is the IDE listening?" quickly: a black-holed PodIP (the pod is
+// Running but the CNI or the ingress policy swallowed the SYN) must not
+// stall the HTTP handler. The domain's bounded startup retry re-enters
+// SessionTarget after it, so a short timeout costs nothing but latency.
+const sessionTargetDialTimeout = 2 * time.Second
 
 // workspaceVolume and workspaceMount are the session's writable emptyDir —
 // where the repo is cloned and the IDE/agent work (S7/S10a).
@@ -174,7 +234,7 @@ func buildSessionPod(req SessionRequest, ns, podName string, cfg SessionConfig) 
 				FSGroup:      &runAs,
 			},
 			Containers: []corev1.Container{{
-				Name:            "session",
+				Name:            sessionContainerName,
 				Image:           cfg.SessionImage,
 				Env:             env,
 				VolumeMounts:    []corev1.VolumeMount{{Name: workspaceVolume, MountPath: workspaceMount}},
@@ -223,12 +283,104 @@ func (s *K8sSession) StopSession(ctx context.Context, ns, pod string) error {
 	return deletePod(ctx, s.client, ns, pod)
 }
 
+// SessionTarget implements SessionRunner (spec s10a-b2 §2): read the pod,
+// require it to be genuinely reachable, and return its address.
+//
+// "Genuinely reachable" is three checks deep, because each layer can be true
+// while the IDE still is not serving: the pod must be Running (a Pending pod
+// has no address yet), its session container must report Ready, and the
+// resolved PodIP:SessionPort must actually accept a connection — openvscode-
+// server takes a moment to bind after the container flips ready. Every
+// rejection wraps ErrSessionTargetNotReady so the handshake retries on
+// errors.Is alone and never mints a credential for a dead-end target.
+func (s *K8sSession) SessionTarget(ctx context.Context, ns, pod string) (SessionTarget, error) {
+	podObj, err := s.client.CoreV1().Pods(ns).Get(ctx, pod, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			// Never started, already stopped, or reaped by the GC.
+			return SessionTarget{}, fmt.Errorf("k8s session runner: session pod %q in %q not found: %w", pod, ns, ErrSessionTargetNotReady)
+		}
+		return SessionTarget{}, fmt.Errorf("k8s session runner: get session pod %q in %q: %w: %w", pod, ns, err, ErrSessionTargetNotReady)
+	}
+	host, err := sessionPodHost(podObj)
+	if err != nil {
+		return SessionTarget{}, err
+	}
+	port := s.sessionPort()
+	if err := dialSessionPort(ctx, host, port); err != nil {
+		return SessionTarget{}, fmt.Errorf("k8s session runner: session pod %q in %q is not listening on %s:%d: %w: %w",
+			pod, ns, host, port, err, ErrSessionTargetNotReady)
+	}
+	return SessionTarget{Host: host, Port: port}, nil
+}
+
+// sessionPort resolves the IDE port to probe: the configured
+// PACWAI_K8S_SESSION_PORT, or the documented default when it is unset. A
+// value outside the TCP port range is treated as unset too — an unusable port
+// would otherwise surface as a non-sentinel dial error the handshake cannot
+// retry, which would hide a configuration mistake behind a 503.
+func (s *K8sSession) sessionPort() int {
+	if s.cfg.SessionPort < 1 || s.cfg.SessionPort > 65535 {
+		return defaultSessionPort
+	}
+	return s.cfg.SessionPort
+}
+
+// sessionPodHost extracts the dialable host of a session pod, rejecting
+// every state in which the IDE cannot be reached: not Running, no PodIP
+// (assigned late by the CNI, or absent on a dual-stack pod that only has a
+// non-IP status), or a session container that is not ready. Each rejection
+// wraps ErrSessionTargetNotReady.
+func sessionPodHost(pod *corev1.Pod) (string, error) {
+	if pod.Status.Phase != corev1.PodRunning {
+		return "", fmt.Errorf("k8s session runner: session pod %q is not Running (phase %q): %w", pod.Name, pod.Status.Phase, ErrSessionTargetNotReady)
+	}
+	// Guard before any dial: an empty host would make the proxy mint a URL
+	// like "http://:3000/" and the handshake would dial the wrong place.
+	if pod.Status.PodIP == "" {
+		return "", fmt.Errorf("k8s session runner: session pod %q has no PodIP yet: %w", pod.Name, ErrSessionTargetNotReady)
+	}
+	ready := false
+	for i := range pod.Status.ContainerStatuses {
+		if c := &pod.Status.ContainerStatuses[i]; c.Name == sessionContainerName && c.Ready {
+			ready = true
+			break
+		}
+	}
+	if !ready {
+		return "", fmt.Errorf("k8s session runner: container %q of session pod %q is not ready: %w", sessionContainerName, pod.Name, ErrSessionTargetNotReady)
+	}
+	return pod.Status.PodIP, nil
+}
+
+// dialSessionPort proves the IDE port is actually listening, closing the
+// connection it just opened (the same shape as a Kubernetes tcpSocket probe).
+// The dial is bounded by both ctx and sessionTargetDialTimeout, so a pod
+// whose traffic is swallowed by the egress policy fails fast instead of
+// hanging the handshake. JoinHostPort keeps a dual-stack PodIP valid.
+func dialSessionPort(ctx context.Context, host string, port int) error {
+	// Backstop for the invariant this function exists to protect: sessionPodHost
+	// already rejects an empty PodIP, so this is unreachable today — it stays
+	// because net.Dial reads ":3000" as a wildcard and would connect to the
+	// control plane's own loopback instead of failing, silently minting a
+	// target that points at pacwai itself.
+	if host == "" {
+		return fmt.Errorf("k8s session runner: refusing to dial an empty session host: %w", ErrSessionTargetNotReady)
+	}
+	conn, err := (&net.Dialer{Timeout: sessionTargetDialTimeout}).DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		return err
+	}
+	return conn.Close()
+}
+
 // MockSession is the in-process session runner for dev/CI/smoke (no cluster).
 // It is stateless: StartSession returns deterministic synthetic coordinates
-// ("pacwai-mock" namespace, the session's pod name) and StopSession is a
-// no-op success. That is the whole lifecycle contract the API and smoke
-// exercise — start yields running + coordinates, stop yields stopped — without
-// the mock pretending to track cluster state it does not have.
+// ("pacwai-mock" namespace, the session's pod name), StopSession is a no-op
+// success, and SessionTarget always reports not ready. That is the whole
+// contract the API and smoke exercise — start yields running + coordinates,
+// stop yields stopped, and the IDE handshake yields a retryable 503 — without
+// the mock pretending to track cluster state or serve an IDE it does not have.
 type MockSession struct{}
 
 // NewMockSession builds the mock session runner.
@@ -243,3 +395,12 @@ func (m *MockSession) StartSession(_ context.Context, req SessionRequest) (strin
 // StopSession implements SessionRunner: a no-op success (idempotent by
 // construction — the caller asked for a stopped session and gets one).
 func (m *MockSession) StopSession(_ context.Context, _, _ string) error { return nil }
+
+// SessionTarget implements SessionRunner: the mock has no pod and cannot
+// serve a real IDE, so it always reports not ready (spec s10a-b2 §2). That
+// is its only honest answer — the API's handshake retries a not-ready target
+// and eventually surfaces a retryable 503, which is what the smoke test
+// asserts rather than a successful IDE connection.
+func (m *MockSession) SessionTarget(_ context.Context, _, _ string) (SessionTarget, error) {
+	return SessionTarget{}, fmt.Errorf("mock session runner: no IDE to serve: %w", ErrSessionTargetNotReady)
+}
