@@ -246,6 +246,19 @@ func (h *Handler) Routes() http.Handler {
 						r.Post("/start", h.StartAgentSession)
 						r.Post("/stop", h.StopAgentSession)
 						r.Post("/open-ide", h.OpenIDE)
+						// S11b: the owner's workspace files and push-to-seed.
+						// Reads need ownership alone; the mutating routes also
+						// require a project edit role, so a viewer can look at
+						// a workspace they own but never change or push it.
+						r.Route("/files", func(r chi.Router) {
+							r.Get("/", h.ListSessionFiles)
+							r.Get("/content", h.ReadSessionFile)
+							r.Put("/", h.WriteSessionFile)
+							r.Delete("/", h.DeleteSessionFile)
+							r.Post("/discard", h.DiscardSessionFiles)
+						})
+						r.Post("/push/draft", h.CaptureSessionDraft)
+						r.Post("/push", h.PushSessionSeed)
 					})
 				})
 			})

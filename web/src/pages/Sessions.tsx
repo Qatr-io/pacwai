@@ -1,11 +1,12 @@
 import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button, Card } from '@heroui/react'
-import { ChevronRight, GitBranch, Monitor, Play, Plus, Square, Trash2 } from 'lucide-react'
+import { ChevronRight, FolderTree, GitBranch, Monitor, Play, Plus, Square, Trash2 } from 'lucide-react'
 import { Link, useParams } from 'react-router-dom'
 import { api, ApiError, type AgentSession } from '../api'
 import { Modal } from '../components/Modal'
 import { ErrorBanner, Field, Spinner } from '../components/ui'
+import SessionWorkspace from './SessionWorkspace'
 
 const STATUS_STYLE: Record<string, string> = {
   created: 'bg-amber-500/10 text-amber-700 dark:text-amber-300',
@@ -53,6 +54,8 @@ export default function SessionsPage() {
   const [ref, setRef] = useState('')
   const [createErr, setCreateErr] = useState('')
   const [actionErr, setActionErr] = useState('')
+  // Which running session has its workspace panel open (null = none).
+  const [filesFor, setFilesFor] = useState<string | null>(null)
   // A ref closes the small gap before React renders the pending disabled state.
   const idePending = useRef(false)
 
@@ -223,6 +226,15 @@ export default function SessionsPage() {
                   <Button
                     size="sm"
                     variant="secondary"
+                    isDisabled={openIde.isPending}
+                    aria-label={`${filesFor === session.id ? 'Hide' : 'Show'} files for ${session.title || session.id}`}
+                    onPress={() => setFilesFor(filesFor === session.id ? null : session.id)}
+                  >
+                    <FolderTree size={14} /> Files
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
                     isDisabled={changeStatus.isPending || openIde.isPending}
                     onPress={() => changeStatus.mutate({ session, action: 'stop' })}
                   >
@@ -251,6 +263,11 @@ export default function SessionsPage() {
                 <Trash2 size={13} /> Delete
               </Button>
             </div>
+            {filesFor === session.id && session.status === 'running' && (
+              <div className="mt-3 overflow-hidden rounded-xl border border-zinc-200 dark:border-zinc-800">
+                <SessionWorkspace projectId={id!} slug={slug} session={session} />
+              </div>
+            )}
           </div>
         ))}
         {sessions.length === 0 && (

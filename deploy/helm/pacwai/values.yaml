@@ -154,8 +154,9 @@ runner:
   rbac:
     # ClusterRole + ClusterRoleBinding granting the control-plane SA the
     # runner's verbs: namespaces get/create (cluster-scoped resource),
-    # networkpolicies create/get/update, pods get/create/delete. The runner creates
-    # per-workspace namespaces and pods OUTSIDE the release namespace, so
+    # networkpolicies create/get/update, pods get/create/delete, and pods/exec
+    # create for S11b workspace operations. The runner creates per-workspace
+    # namespaces and pods OUTSIDE the release namespace, so
     # this cannot be a namespaced Role.
     create: true
 

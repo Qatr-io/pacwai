@@ -78,7 +78,7 @@ func run() error {
 	// a silent mock fallback would mislabel every run's provenance.
 	switch cfg.RunnerMode {
 	case "k8s":
-		clientset, err := k8sClientset()
+		clientset, restConfig, err := k8sClientsetWithConfig()
 		if err != nil {
 			return err
 		}
@@ -108,8 +108,9 @@ func run() error {
 		// the same per-workspace namespace (same prefix + egress policy).
 		// B2 (spec s10a-b2 §3) adds the session IDE's ingress boundary: the
 		// peer is this release's own server pods, the CIDRs are extra explicit
-		// peers for an out-of-cluster control plane.
-		dom.SetSessionRunner(runner.NewK8sSession(clientset, runner.SessionConfig{
+		// peers for an out-of-cluster control plane. S11b uses the same runner
+		// for lifecycle and pods/exec workspace operations.
+		sessionRunner := runner.NewK8sSessionWithConfig(clientset, restConfig, runner.SessionConfig{
 			NamespacePrefix:     cfg.K8sNamespacePrefix,
 			SessionImage:        cfg.K8sSessionImage,
 			RunEgressCIDRs:      cfg.K8sEgressCIDRs,
@@ -117,10 +118,14 @@ func run() error {
 			SessionPort:         cfg.K8sSessionPort,
 			SessionIngressPeer:  sessionIngressPeer(cfg),
 			SessionIngressCIDRs: cfg.K8sSessionIngressCIDRs,
-		}))
+		})
+		dom.SetSessionRunner(sessionRunner)
+		dom.SetSessionWorkspaceRunner(sessionRunner)
 	default: // "mock" — unchanged default; smoke/dev need no cluster.
 		dom.SetRunner(runner.NewMock())
-		dom.SetSessionRunner(runner.NewMockSession())
+		sessionRunner := runner.NewMockSession()
+		dom.SetSessionRunner(sessionRunner)
+		dom.SetSessionWorkspaceRunner(sessionRunner)
 	}
 	dom.SetRunTimeout(cfg.RunTimeout)
 
@@ -224,6 +229,14 @@ func warnAPIEgress(cfg *config.Config) {
 // kubeconfig for local development — KUBECONFIG (a list, like kubectl)
 // first, then ~/.kube/config.
 func k8sClientset() (kubernetes.Interface, error) {
+	clientset, _, err := k8sClientsetWithConfig()
+	return clientset, err
+}
+
+// k8sClientsetWithConfig retains the REST config as well as the clientset:
+// S11b workspace operations need it for Kubernetes pods/exec streams. Both
+// consumers therefore use exactly the same cluster credentials and endpoint.
+func k8sClientsetWithConfig() (kubernetes.Interface, *rest.Config, error) {
 	rc, err := rest.InClusterConfig()
 	if err != nil {
 		loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
@@ -231,12 +244,12 @@ func k8sClientset() (kubernetes.Interface, error) {
 			loadingRules, &clientcmd.ConfigOverrides{})
 		rc, err = cc.ClientConfig()
 		if err != nil {
-			return nil, fmt.Errorf("PACWAI_RUNNER_MODE=k8s: no in-cluster config and no usable kubeconfig: %w", err)
+			return nil, nil, fmt.Errorf("PACWAI_RUNNER_MODE=k8s: no in-cluster config and no usable kubeconfig: %w", err)
 		}
 	}
 	clientset, err := kubernetes.NewForConfig(rc)
 	if err != nil {
-		return nil, fmt.Errorf("PACWAI_RUNNER_MODE=k8s: build clientset: %w", err)
+		return nil, nil, fmt.Errorf("PACWAI_RUNNER_MODE=k8s: build clientset: %w", err)
 	}
-	return clientset, nil
+	return clientset, rc, nil
 }

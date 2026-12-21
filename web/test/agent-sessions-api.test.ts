@@ -29,6 +29,7 @@ import { api, ApiError } from '../src/api.ts'
 const PROJECT = 'proj_1'
 const SESSION = 'sess_1'
 const SCOPE = `/api/v1/projects/${PROJECT}/agent-sessions`
+const SESSION_SCOPE = `${SCOPE}/${SESSION}`
 
 // ---------------------------------------------------------------- harness --
 
@@ -281,4 +282,202 @@ test('a foreign session 404 stays a 404 and is not retried', async () => {
         assert.equal(calls.length, 1, 'a 404 must not trigger a retry loop')
       })
   })
+})
+
+// ------------------------------------------------------ S11b files + push ---
+
+test('api.agentSessions exposes the planned S11b workspace and push surface', () => {
+  const group = (api as Record<string, unknown>).agentSessions as
+    | Record<string, unknown>
+    | undefined
+
+  assert.ok(group, 'api.agentSessions is missing')
+  for (const method of [
+    'files',
+    'fileContent',
+    'writeFile',
+    'deleteFile',
+    'discardFiles',
+    'pushDraft',
+    'pushSeed',
+  ]) {
+    assert.equal(typeof group[method], 'function', `api.agentSessions.${method} is missing`)
+  }
+})
+
+test('files omits the path query for the session root and unwraps {files}', async () => {
+  const files = [{ path: 'src/app.ts', type: 'file', size: 42 }]
+  await withFetch(() => json(200, { files }), (calls) => {
+    return api.agentSessions.files(PROJECT, SESSION).then((res: { files: unknown[] }) => {
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].method, 'GET')
+      assert.equal(calls[0].url, `${SESSION_SCOPE}/files`)
+      assert.equal(calls[0].body, undefined)
+      assert.deepEqual(res, { files })
+    })
+  })
+})
+
+test('files percent-encodes the path query value', async () => {
+  const path = 'src/a b&c?.md'
+  await withFetch(() => json(200, { files: [{ path, type: 'file', size: 7 }] }), (calls) => {
+    return api.agentSessions.files(PROJECT, SESSION, path).then((res: { files: Array<{ path: string }> }) => {
+      assert.equal(calls[0].method, 'GET')
+      assert.equal(calls[0].url, `${SESSION_SCOPE}/files?path=src%2Fa%20b%26c%3F.md`)
+      assert.deepEqual(res.files.map((file) => file.path), [path])
+    })
+  })
+})
+
+test('fileContent GETs the exact encoded content URL and unwraps {file}', async () => {
+  const path = 'src/a b&c?.md'
+  const file = { path, type: 'file', size: 7, content: 'hello\n' }
+  await withFetch(() => json(200, { file }), (calls) => {
+    return api.agentSessions.fileContent(PROJECT, SESSION, path).then((res: { file: unknown }) => {
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].method, 'GET')
+      assert.equal(calls[0].url, `${SESSION_SCOPE}/files/content?path=src%2Fa%20b%26c%3F.md`)
+      assert.deepEqual(res, { file })
+    })
+  })
+})
+
+test('writeFile PUTs the exact URL and JSON {content} and unwraps {file}', async () => {
+  const path = 'src/a b&c?.md'
+  const content = 'updated hello\n'
+  const file = { path, type: 'file', size: Buffer.byteLength(content), content }
+  await withFetch(() => json(200, { file }), (calls) => {
+    return api.agentSessions.writeFile(PROJECT, SESSION, path, content).then((res: { file: unknown }) => {
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].method, 'PUT')
+      assert.equal(calls[0].url, `${SESSION_SCOPE}/files?path=src%2Fa%20b%26c%3F.md`)
+      assert.deepEqual(calls[0].body, { content })
+      assert.deepEqual(res, { file })
+    })
+  })
+})
+
+test('deleteFile DELETEs the exact encoded URL and resolves to undefined', async () => {
+  const path = 'src/a b&c?.md'
+  await withFetch(() => new Response(null, { status: 204 }), (calls) => {
+    return api.agentSessions.deleteFile(PROJECT, SESSION, path).then((res: unknown) => {
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].method, 'DELETE')
+      assert.equal(calls[0].url, `${SESSION_SCOPE}/files?path=src%2Fa%20b%26c%3F.md`)
+      assert.equal(calls[0].body, undefined)
+      assert.equal(res, undefined)
+    })
+  })
+})
+
+test('discardFiles omits the optional path body at the session root', async () => {
+  await withFetch(() => new Response(null, { status: 204 }), (calls) => {
+    return api.agentSessions.discardFiles(PROJECT, SESSION).then((res: unknown) => {
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].method, 'POST')
+      assert.equal(calls[0].url, `${SESSION_SCOPE}/files/discard`)
+      assert.equal(calls[0].body, undefined)
+      assert.equal(res, undefined)
+    })
+  })
+})
+
+test('discardFiles POSTs the exact optional path body', async () => {
+  const path = 'src/a b&c?.md'
+  await withFetch(() => new Response(null, { status: 204 }), (calls) => {
+    return api.agentSessions.discardFiles(PROJECT, SESSION, path).then((res: unknown) => {
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].method, 'POST')
+      assert.equal(calls[0].url, `${SESSION_SCOPE}/files/discard`)
+      assert.deepEqual(calls[0].body, { path })
+      assert.equal(res, undefined)
+    })
+  })
+})
+
+test('pushDraft POSTs /push/draft and unwraps {draft}', async () => {
+  const draft = { diff: 'diff --git a/src/app.ts b/src/app.ts', files: ['src/app.ts'], truncated: false }
+  await withFetch(() => json(200, { draft }), (calls) => {
+    return api.agentSessions.pushDraft(PROJECT, SESSION).then((res: { draft: unknown }) => {
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].method, 'POST')
+      assert.equal(calls[0].url, `${SESSION_SCOPE}/push/draft`)
+      assert.equal(calls[0].body, undefined)
+      assert.deepEqual(res, { draft })
+    })
+  })
+})
+
+test('pushSeed POSTs only the provided push fields and unwraps {seed}', async () => {
+  const data = {
+    title: 'Add session file browser',
+    summary: 'Lists and edits files from the interactive session.',
+    acceptance_criteria: 'A nested file can be written, read, deleted, and discarded.',
+    seed_id: 'seed_existing',
+    policy_definition_id: 'policy_default',
+  }
+  const seed = { id: 'seed_existing', project_id: PROJECT, title: data.title, status: 'pending' }
+
+  await withFetch(() => json(200, { seed }), (calls) => {
+    return api.agentSessions.pushSeed(PROJECT, SESSION, data).then((res: { seed: unknown }) => {
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].method, 'POST')
+      assert.equal(calls[0].url, `${SESSION_SCOPE}/push`)
+      assert.deepEqual(calls[0].body, data)
+      assert.deepEqual(res, { seed })
+    })
+  })
+
+  const minimal = { title: 'Attach draft to an existing seed' }
+  await withFetch(() => json(200, { seed: { ...seed, title: minimal.title } }), (calls) => {
+    return api.agentSessions.pushSeed(PROJECT, SESSION, minimal).then(() => {
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].method, 'POST')
+      assert.equal(calls[0].url, `${SESSION_SCOPE}/push`)
+      assert.deepEqual(calls[0].body, minimal)
+    })
+  })
+})
+
+test('S11b file and push calls never put credentials in request URLs', async () => {
+  const credential = 'never-place-me-in-a-query-string'
+  await withFetch(
+    (call) => {
+      if (call.method === 'GET' && call.url === `${SESSION_SCOPE}/files`) return json(200, { files: [] })
+      if (call.method === 'GET' && call.url === `${SESSION_SCOPE}/files/content?path=src%2Fapp.ts`) {
+        return json(200, { file: { path: 'src/app.ts', content: '' } })
+      }
+      if (call.method === 'PUT' && call.url === `${SESSION_SCOPE}/files?path=src%2Fapp.ts`) {
+        return json(200, { file: { path: 'src/app.ts', content: credential } })
+      }
+      if (call.method === 'DELETE' && call.url === `${SESSION_SCOPE}/files?path=src%2Fapp.ts`) {
+        return new Response(null, { status: 204 })
+      }
+      if (call.method === 'POST' && call.url === `${SESSION_SCOPE}/files/discard`) {
+        return new Response(null, { status: 204 })
+      }
+      if (call.method === 'POST' && call.url === `${SESSION_SCOPE}/push/draft`) {
+        return json(200, { draft: { files: [] } })
+      }
+      if (call.method === 'POST' && call.url === `${SESSION_SCOPE}/push`) {
+        return json(200, { seed: { id: 'seed_1' } })
+      }
+      throw new Error(`unexpected request: ${call.method} ${call.url}`)
+    },
+    async (calls) => {
+      await api.agentSessions.files(PROJECT, SESSION)
+      await api.agentSessions.fileContent(PROJECT, SESSION, 'src/app.ts')
+      await api.agentSessions.writeFile(PROJECT, SESSION, 'src/app.ts', credential)
+      await api.agentSessions.deleteFile(PROJECT, SESSION, 'src/app.ts')
+      await api.agentSessions.discardFiles(PROJECT, SESSION)
+      await api.agentSessions.pushDraft(PROJECT, SESSION)
+      await api.agentSessions.pushSeed(PROJECT, SESSION, { title: 'Use stored session files' })
+
+      assert.equal(calls.length, 7)
+      for (const call of calls) {
+        assert.doesNotMatch(call.url, /[?&](token|access_token|id_token|auth|ide_token)=/i)
+        assert.ok(!call.url.includes(credential), `credential leaked into ${call.url}`)
+      }
+    },
+  )
 })

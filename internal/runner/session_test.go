@@ -111,6 +111,9 @@ func TestBuildSessionPod(t *testing.T) {
 		{"PACWAI_GIT_TOKEN", req.GitToken},
 		{"PACWAI_PROVIDER_TOKEN", req.ProviderToken},
 		{"PACWAI_GIT_REF", req.Ref},
+		{"GIT_CONFIG_COUNT", "1"},
+		{"GIT_CONFIG_KEY_0", "safe.directory"},
+		{"GIT_CONFIG_VALUE_0", workspaceMount},
 	} {
 		got, ok := envValue(c, want.env)
 		if !ok {

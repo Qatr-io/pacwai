@@ -6,7 +6,8 @@ namespace (pacwai-<workspace-slug>), OUTSIDE the release namespace, so a
 namespaced Role cannot express it. Verbs mirror the runner's exact API
 calls (internal/runner/k8s.go): namespaces get/create, networkpolicies
 create/get/update (run policy create; session policy get/update to reconcile
-it), pods get/create/delete (start, poll, stop/timeout supersede).
+it), pods get/create/delete (start, poll, stop/timeout supersede), and
+pods/exec create (S11b owner-scoped workspace file/draft operations).
 */}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -24,6 +25,12 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "create", "delete"]
+  # S11b file/draft operations execute only in the session's own workspace
+  # container. This is a separate subresource rule: do not grant exec through
+  # the broader pods rule or add delete/update verbs to it.
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

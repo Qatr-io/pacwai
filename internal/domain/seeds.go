@@ -177,6 +177,35 @@ type PatchSeed struct {
 	Specification *string
 }
 
+// seedEditableErr reports whether a seed is inside the editable window (S4):
+// staged seeds, and seeds that have not passed the ideate gate yet (queued,
+// or running/awaiting_approval while current_stage is ideate). Once ideate
+// is approved the specification is locked (GitSeed invariant, design §5) and
+// the seed refuses edits. It returns the client error for a seed that moved
+// past the window, so PatchSeed and the S11b session push share ONE
+// predicate instead of two copies that can drift apart.
+func seedEditableErr(d *models.Seed) error {
+	if d.Status == models.SeedStaged {
+		return nil
+	}
+	if d.Status == models.SeedQueued ||
+		((d.Status == models.SeedRunning || d.Status == models.SeedAwaitingApproval) &&
+			d.CurrentStage != nil && *d.CurrentStage == models.StageIdeate) {
+		return nil
+	}
+	return org.ErrInvalidf("seed is %s and no longer editable", d.Status)
+}
+
+// seedIdeateGatePending reports whether the seed is parked at the ideate
+// approval gate. While that gate is PENDING only the title stays editable:
+// editing the spec/body then would diverge the reviewed artifact (the run's
+// output) from the spec that proceeds — request changes instead, which
+// re-runs ideate.
+func seedIdeateGatePending(d *models.Seed) bool {
+	return d.Status == models.SeedAwaitingApproval &&
+		d.CurrentStage != nil && *d.CurrentStage == models.StageIdeate
+}
+
 // PatchSeed updates editable seed fields. Editable window (S4): staged
 // seeds, and seeds that have not passed the ideate gate yet (queued, or
 // running/awaiting_approval while current_stage is ideate). Once ideate is
@@ -193,17 +222,10 @@ func (s *Service) PatchSeed(ctx context.Context, seedID, projectID string, f Pat
 	if err != nil {
 		return nil, err
 	}
-	if d.Status != models.SeedStaged {
-		editable := d.Status == models.SeedQueued ||
-			((d.Status == models.SeedRunning || d.Status == models.SeedAwaitingApproval) &&
-				d.CurrentStage != nil && *d.CurrentStage == models.StageIdeate)
-		if !editable {
-			return nil, org.ErrInvalidf("seed is %s and no longer editable", d.Status)
-		}
+	if err := seedEditableErr(d); err != nil {
+		return nil, err
 	}
-	if d.Status == models.SeedAwaitingApproval &&
-		d.CurrentStage != nil && *d.CurrentStage == models.StageIdeate &&
-		(f.Specification != nil || f.BodyMD != nil) {
+	if seedIdeateGatePending(d) && (f.Specification != nil || f.BodyMD != nil) {
 		return nil, org.ErrInvalidf("the ideate gate is pending: request changes to revise the specification")
 	}
 	sets, args := []string{}, []any{}

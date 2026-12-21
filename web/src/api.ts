@@ -34,6 +34,12 @@ const put = <T>(p: string, data?: unknown) =>
   request<T>(p, { method: 'PUT', body: JSON.stringify(data) })
 const del = <T>(p: string) => request<T>(p, { method: 'DELETE' })
 
+/**
+ * `?path=…` only when a path was given: a root listing/write must stay
+ * query-free so the server sees the same request the caller intended.
+ */
+const fileQuery = (path?: string) => (path ? `?path=${encodeURIComponent(path)}` : '')
+
 // ---------- types ----------
 
 export interface User {
@@ -320,6 +326,50 @@ export interface WorkspaceSettings {
   default_policy_definition_id: string | null
 }
 
+// ---------- S11b session workspace types ----------
+
+/**
+ * One entry of a session workspace listing — the wire shape of
+ * internal/models.SessionFileEntry. `dir` separates directories from files;
+ * paths are workspace-relative ("notes/hello.txt"), so an entry can be fed
+ * straight back to the read/write/delete endpoints.
+ */
+export interface SessionWorkspaceEntry {
+  path: string
+  dir: boolean
+  size: number
+}
+
+/** A UTF-8 text file in the session workspace (read and write payloads). */
+export interface SessionWorkspaceFile {
+  path: string
+  content: string
+  size: number
+}
+
+/**
+ * Owner-reviewed capture of a session's workspace diff — the wire shape of
+ * internal/models.SessionDraft. The diff is bounded server-side; `seed_id` is
+ * set once the capture has been pushed to a seed.
+ */
+export interface SessionDraft {
+  diff: string
+  seed_id?: string | null
+  updated_at?: string | null
+}
+
+/**
+ * POST /push body. Only the fields the caller supplies are sent: the client
+ * adds no defaults, so an omitted optional field stays absent on the wire.
+ */
+export interface SessionPushData {
+  title: string
+  summary?: string
+  acceptance_criteria?: string
+  seed_id?: string
+  policy_definition_id?: string
+}
+
 // ---------- auth ----------
 
 export interface MeResponse {
@@ -450,6 +500,37 @@ export const api = {
       del<void>(`/projects/${projectId}/agent-sessions/${id}`),
     openIde: (projectId: string, id: string) =>
       post<{ url: string }>(`/projects/${projectId}/agent-sessions/${id}/open-ide`),
+
+    // S11b — owner-only workspace files and push-to-seed. Every call stays
+    // scoped by session id (the server 404s a foreign session) and no call
+    // carries credentials in the URL: the file path travels as an encoded
+    // query parameter, the content as a JSON body.
+    files: (projectId: string, id: string, path?: string) =>
+      get<{ files: SessionWorkspaceEntry[] }>(
+        `/projects/${projectId}/agent-sessions/${id}/files${fileQuery(path)}`,
+      ),
+    fileContent: (projectId: string, id: string, path: string) =>
+      get<{ file: SessionWorkspaceFile }>(
+        `/projects/${projectId}/agent-sessions/${id}/files/content?path=${encodeURIComponent(path)}`,
+      ),
+    writeFile: (projectId: string, id: string, path: string, content: string) =>
+      put<{ file: SessionWorkspaceFile }>(
+        `/projects/${projectId}/agent-sessions/${id}/files?path=${encodeURIComponent(path)}`,
+        { content },
+      ),
+    deleteFile: (projectId: string, id: string, path: string) =>
+      del<void>(
+        `/projects/${projectId}/agent-sessions/${id}/files?path=${encodeURIComponent(path)}`,
+      ),
+    discardFiles: (projectId: string, id: string, path?: string) =>
+      post<void>(
+        `/projects/${projectId}/agent-sessions/${id}/files/discard`,
+        path ? { path } : undefined,
+      ),
+    pushDraft: (projectId: string, id: string) =>
+      post<{ draft: SessionDraft }>(`/projects/${projectId}/agent-sessions/${id}/push/draft`),
+    pushSeed: (projectId: string, id: string, data: SessionPushData) =>
+      post<{ seed: Seed }>(`/projects/${projectId}/agent-sessions/${id}/push`, data),
   },
 
   agents: {

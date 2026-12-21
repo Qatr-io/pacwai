@@ -31,6 +31,52 @@ if [ ! -f /workspace/.config/opencode/cli.json ]; then
     > /workspace/.config/opencode/cli.json
 fi
 
+# The hardened pod runs as UID/GID 65534, while Kubernetes' emptyDir root is
+# root-owned. Git's safe.directory check would otherwise reject the repository
+# after init. Use Git's environment config (supported by the pinned Git) so
+# this also applies to later pods/exec commands and to Git run in the IDE.
+# The pod builder sets the same values; these exports keep standalone image
+# use working too. No config file is written into the user's workspace.
+export GIT_CONFIG_COUNT=1
+export GIT_CONFIG_KEY_0=safe.directory
+export GIT_CONFIG_VALUE_0=/workspace
+
+# S11b needs a real diff/discard baseline even though remote clone/push is
+# deliberately S7. Initialize only a LOCAL repository when the workspace has
+# none; never fetch, clone, or push. Existing repositories are left alone.
+pacwai_git_new=0
+if ! git -C /workspace rev-parse --git-dir >/dev/null 2>&1; then
+  git init -q /workspace
+  pacwai_git_new=1
+fi
+
+# Keep the editor/agent state out of both the baseline and every later diff.
+# .git/info/exclude is repository-local metadata, not a user-facing .gitignore.
+pacwai_exclude=/workspace/.git/info/exclude
+touch "$pacwai_exclude"
+for pacwai_pattern in \
+  /.openvscode-server/ \
+  /.openvscode-server-data/ \
+  /.vscode-server/ \
+  /.config/opencode/ \
+  /.local/share/opencode/ \
+  /.local/state/opencode/ \
+  /.cache/opencode/ \
+  /.cache/Microsoft/ \
+  /.tmp/
+do
+  grep -qxF "$pacwai_pattern" "$pacwai_exclude" || \
+    printf '%s\n' "$pacwai_pattern" >> "$pacwai_exclude"
+done
+
+if [ "$pacwai_git_new" -eq 1 ]; then
+  git -C /workspace config user.name "pacwai session"
+  git -C /workspace config user.email "pacwai@localhost"
+  git -C /workspace add -A
+  git -C /workspace commit --allow-empty -q -m "pacwai session baseline"
+fi
+unset pacwai_git_new pacwai_exclude pacwai_pattern
+
 exec /home/.openvscode-server/bin/openvscode-server \
   --host 0.0.0.0 \
   --port "${PACWAI_SESSION_PORT:-3000}" \

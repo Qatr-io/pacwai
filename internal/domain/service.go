@@ -35,6 +35,14 @@ type Service struct {
 	// sessionRunner launches the interactive session pods (S11a-ii); nil =
 	// sessions stay record-only (start/stop are no-ops on the pod side).
 	sessionRunner runner.SessionRunner
+	// sessionWorkspace serves the S11b workspace seam: the files inside a
+	// running session pod and the diff capture that feeds push-to-seed. It
+	// is a SEPARATE dependency from sessionRunner on purpose — the
+	// lifecycle runner owns pod start/stop, the workspace runner owns what
+	// happens inside the pod — so a build that wires only one of them is a
+	// misconfiguration the workspace calls must report, not paper over.
+	// nil = every workspace call fails closed.
+	sessionWorkspace runner.SessionWorkspaceRunner
 	// runTimeout is the per-run deadline stamped at insert (S5-a);
 	// <=0 = default.
 	runTimeout time.Duration
@@ -60,6 +68,16 @@ func (s *Service) SetRunner(r runner.Runner) { s.runner = r }
 // a session that starts without a runner is a misconfiguration, not a
 // degraded mode.
 func (s *Service) SetSessionRunner(r runner.SessionRunner) { s.sessionRunner = r }
+
+// SetSessionWorkspaceRunner wires the session-workspace file/draft runner
+// (S11b). This is required wiring for the workspace API: main sets it next
+// to SetSessionRunner (the mock and the k8s runner both serve the lifecycle
+// and the workspace seam). Until it is wired every file / draft / push call
+// fails closed with a configuration error instead of pretending a pod has no
+// files.
+func (s *Service) SetSessionWorkspaceRunner(r runner.SessionWorkspaceRunner) {
+	s.sessionWorkspace = r
+}
 
 // SetRunTimeout wires the per-run deadline stamped at run insert (S5-a);
 // <=0 keeps the engine default.

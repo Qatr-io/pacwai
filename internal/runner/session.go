@@ -40,12 +40,14 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 )
 
 // SessionRequest is everything the session runner needs to launch one
@@ -181,6 +183,20 @@ type SessionConfig struct {
 // SessionTarget keys its readiness check off it.
 const sessionContainerName = "session"
 
+// The session pod's identity labels. buildSessionPod sets them; the S11b
+// workspace API checks them before EVERY pods/exec (see
+// verifySessionExecTarget), because a cluster-wide exec grant is only safe if
+// the control plane can prove the pod it is about to run a command in is
+// actually a pacwai session pod — and the right one.
+const (
+	// sessionAppLabel is the app label every session pod carries.
+	sessionAppLabel = "pacwai-session"
+	// sessionIDLabel ties a pod to the session it serves. Its value is the pod
+	// name (sessionPodName of the session id), which is exactly the coordinate
+	// a workspace call carries.
+	sessionIDLabel = "session-id"
+)
+
 // defaultSessionPort is the IDE port the session pod listens on when
 // PACWAI_K8S_SESSION_PORT is unset (spec s10a-b2 §2).
 const defaultSessionPort = 3000
@@ -221,12 +237,39 @@ const (
 type K8sSession struct {
 	client kubernetes.Interface
 	cfg    SessionConfig
+	// restConfig is the SAME *rest.Config the clientset was built from. The
+	// clientset cannot exec: pods/exec needs the raw config to negotiate a
+	// SPDY/WebSocket upgrade, so the workspace file API (SessionWorkspaceRunner)
+	// dials through it. Nil until a caller supplies one — every workspace
+	// operation then fails closed with ErrSessionWorkspaceNotReady rather than
+	// silently falling back to the clientset's REST base URL.
+	restConfig *rest.Config
+	// execFn replaces the transport when set. It exists so a test can observe
+	// the exact argument arrays the workspace API builds without a cluster; the
+	// pod guard still runs in front of it, so injecting a transport never skips
+	// the identity check.
+	execFn workspaceExecFunc
 }
 
 // NewK8sSession builds the K8s session runner. cfg comes from PACWAI_K8S_*
 // configuration (main.go wires it next to the stage runner).
+//
+// The lifecycle half of the contract (StartSession/StopSession/SessionTarget)
+// needs only the clientset, so this constructor stays usable everywhere it was
+// before. The workspace file API needs the REST config as well; use
+// NewK8sSessionWithConfig where the caller has one.
 func NewK8sSession(client kubernetes.Interface, cfg SessionConfig) *K8sSession {
 	return &K8sSession{client: client, cfg: cfg}
+}
+
+// NewK8sSessionWithConfig builds the K8s session runner AND hands it the
+// *rest.Config the clientset was built from, which is what makes the S11b
+// workspace file API possible: pods/exec is a streaming subresource, so the
+// runner must build its own SPDY executor from the raw config (same
+// credentials, CA and proxy as the clientset — never a second, divergent
+// connection). main.go retains that config precisely for this call.
+func NewK8sSessionWithConfig(client kubernetes.Interface, restConfig *rest.Config, cfg SessionConfig) *K8sSession {
+	return &K8sSession{client: client, cfg: cfg, restConfig: restConfig}
 }
 
 // sessionPodName derives the deterministic pod name from a session id
@@ -273,6 +316,14 @@ func buildSessionPod(req SessionRequest, ns, podName string, cfg SessionConfig) 
 		// them to a Secret resource is a documented hardening follow-up.
 		{Name: "PACWAI_GIT_TOKEN", Value: req.GitToken},
 		{Name: "PACWAI_PROVIDER_TOKEN", Value: req.ProviderToken},
+		// The emptyDir is owned by root while the hardened pod runs as
+		// UID/GID 65534. Git's safe.directory check otherwise rejects the
+		// repository after the entrypoint initializes it. Supply this through
+		// the pod environment (not a global config file in the workspace) so
+		// the entrypoint, pods/exec runner and the IDE terminal all inherit it.
+		{Name: "GIT_CONFIG_COUNT", Value: "1"},
+		{Name: "GIT_CONFIG_KEY_0", Value: "safe.directory"},
+		{Name: "GIT_CONFIG_VALUE_0", Value: workspaceMount},
 	}
 	if req.Ref != "" {
 		env = append(env, corev1.EnvVar{Name: "PACWAI_GIT_REF", Value: req.Ref})
@@ -282,8 +333,8 @@ func buildSessionPod(req SessionRequest, ns, podName string, cfg SessionConfig) 
 			Name:      podName,
 			Namespace: ns,
 			Labels: map[string]string{
-				"app":        "pacwai-session",
-				"session-id": podName,
+				"app":          sessionAppLabel,
+				sessionIDLabel: podName,
 			},
 		},
 		Spec: corev1.PodSpec{
@@ -442,26 +493,88 @@ func dialSessionPort(ctx context.Context, host string, port int) error {
 }
 
 // MockSession is the in-process session runner for dev/CI/smoke (no cluster).
-// It is stateless: StartSession returns deterministic synthetic coordinates
-// ("pacwai-mock" namespace, the session's pod name), StopSession is a no-op
-// success, and SessionTarget always reports not ready. That is the whole
-// contract the API and smoke exercise — start yields running + coordinates,
-// stop yields stopped, and the IDE handshake yields a retryable 503 — without
-// the mock pretending to track cluster state or serve an IDE it does not have.
-type MockSession struct{}
-
-// NewMockSession builds the mock session runner.
-func NewMockSession() *MockSession { return &MockSession{} }
-
-// StartSession implements SessionRunner: return deterministic synthetic
-// coordinates.
-func (m *MockSession) StartSession(_ context.Context, req SessionRequest) (string, string, error) {
-	return "pacwai-mock", sessionPodName(req.SessionID), nil
+// Its lifecycle half is coordinate-only: StartSession returns deterministic
+// synthetic coordinates ("pacwai-mock" namespace, the session's pod name) and
+// SessionTarget always reports not ready, because the mock has no pod and
+// cannot serve a real IDE.
+//
+// Its S11b workspace half keeps one in-memory workspace per (namespace, pod)
+// (see session_workspace.go). That is the only mutable state, every access
+// holds mu, StartSession resets it and StopSession clears it, so a stopped
+// session's files cannot be read back through stale coordinates.
+type MockSession struct {
+	// mu guards started and sessions.
+	mu sync.Mutex
+	// started is the set of (namespace, pod) coordinates StartSession has
+	// handed out and StopSession has not taken back. It decides whether the
+	// mock can serve workspace operations AT ALL: a namespace with no live
+	// session has no workspace to serve, which is the same "not ready" answer
+	// the Kubernetes runner gives for a pod that is missing or not Running.
+	started map[sessionKey]struct{}
+	// sessions holds one workspace per (namespace, pod) coordinate — the file
+	// state, isolated per session so two sessions never see each other's files.
+	sessions map[sessionKey]*mockSessionWorkspace
 }
 
-// StopSession implements SessionRunner: a no-op success (idempotent by
-// construction — the caller asked for a stopped session and gets one).
-func (m *MockSession) StopSession(_ context.Context, _, _ string) error { return nil }
+// NewMockSession builds the mock session runner.
+func NewMockSession() *MockSession {
+	return &MockSession{
+		started:  map[sessionKey]struct{}{},
+		sessions: map[sessionKey]*mockSessionWorkspace{},
+	}
+}
+
+// StartSession implements SessionRunner: return deterministic synthetic
+// coordinates and reset that session's in-memory workspace.
+func (m *MockSession) StartSession(_ context.Context, req SessionRequest) (string, string, error) {
+	ns, pod := "pacwai-mock", sessionPodName(req.SessionID)
+	key := sessionKey{namespace: ns, pod: pod}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.started == nil {
+		m.started = map[sessionKey]struct{}{}
+	}
+	if m.sessions == nil {
+		m.sessions = map[sessionKey]*mockSessionWorkspace{}
+	}
+	m.started[key] = struct{}{}
+	// Reset, never merge: a re-Start is a new session lifetime, so whatever the
+	// previous one left behind is gone.
+	m.sessions[key] = newMockSessionWorkspace()
+	return ns, pod, nil
+}
+
+// StopSession implements SessionRunner: drop the session's workspace and treat
+// the pod as gone (idempotent by construction — the caller asked for a stopped
+// session and gets one). When the last session of a namespace stops, that
+// namespace's leftover workspaces go with it: a stopped session's files must
+// not be readable through coordinates that outlive it.
+func (m *MockSession) StopSession(_ context.Context, ns, pod string) error {
+	key := sessionKey{namespace: ns, pod: pod}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.started, key)
+	delete(m.sessions, key)
+	if !m.namespaceStarted(ns) {
+		for existing := range m.sessions {
+			if existing.namespace == ns {
+				delete(m.sessions, existing)
+			}
+		}
+	}
+	return nil
+}
+
+// namespaceStarted reports whether the mock has a live session in ns. It is
+// called under mu.
+func (m *MockSession) namespaceStarted(ns string) bool {
+	for key := range m.started {
+		if key.namespace == ns {
+			return true
+		}
+	}
+	return false
+}
 
 // SessionTarget implements SessionRunner: the mock has no pod and cannot
 // serve a real IDE, so it always reports not ready (spec s10a-b2 §2). That

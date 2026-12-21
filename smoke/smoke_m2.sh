@@ -933,6 +933,41 @@ ck 409 "$(code -b "$A" -X POST $B/projects/$PRJID/agent-sessions/$SES_Q4/start)"
 ck 204 "$(code -b "$A" -X DELETE $B/projects/$PRJID/agent-sessions/$SES_L)" "delete running session -> 204"
 for s in "$SES_Q2" "$SES_Q3" "$SES_Q4"; do [ -n "$s" ] && curl -s -b "$A" -X DELETE $B/projects/$PRJID/agent-sessions/$s >/dev/null; done
 
+# --- S11b: owner-scoped workspace files and draft -> seed ---
+# The mock runner has a real in-memory local baseline, so this exercises the
+# same API contract without pretending to provide an IDE or remote Git push.
+R=$(curl -s -b "$A" -H "$J" -d '{"title":"Workspace S11b"}' $B/projects/$PRJID/agent-sessions)
+SES_W=$(echo "$R" | grep -o '"id":"ses_[^"]*"' | head -1 | cut -d'"' -f4)
+[ -n "$SES_W" ] && ck y y "S11b workspace session created" || ck y n "S11b session create: $R"
+curl -s -b "$A" -X POST $B/projects/$PRJID/agent-sessions/$SES_W/start >/dev/null
+ck 200 "$(code -b "$A" -X PUT -H "$J" -d '{"content":"hello from session\n"}' "$B/projects/$PRJID/agent-sessions/$SES_W/files?path=notes%2Fhello.txt")" "S11b write file"
+R=$(curl -s -b "$A" "$B/projects/$PRJID/agent-sessions/$SES_W/files/content?path=notes%2Fhello.txt")
+echo "$R" | grep -q 'hello from session' && ck y y "S11b read file" || ck y n "S11b read: $R"
+R=$(curl -s -b "$A" "$B/projects/$PRJID/agent-sessions/$SES_W/files")
+echo "$R" | grep -q 'notes' && ck y y "S11b list files" || ck y n "S11b list: $R"
+ck 404 "$(code -b "$BO" "$B/projects/$PRJID/agent-sessions/$SES_W/files/content?path=notes%2Fhello.txt")" "S11b foreign owner file read -> 404"
+ck 422 "$(code -b "$A" -X PUT -H "$J" -d '{"content":"bad"}' "$B/projects/$PRJID/agent-sessions/$SES_W/files?path=..%2Fescape.txt")" "S11b traversal -> 422"
+R=$(curl -s -b "$A" -X POST $B/projects/$PRJID/agent-sessions/$SES_W/push/draft)
+echo "$R" | grep -q 'notes/hello.txt' && ck y y "S11b draft contains file diff" || ck y n "S11b draft: $R"
+R=$(curl -s -b "$A" -H "$J" -d '{"title":"Seed from session","summary":"Interactive work","acceptance_criteria":"File is visible"}' $B/projects/$PRJID/agent-sessions/$SES_W/push)
+SEED_W=$(echo "$R" | grep -o '"id":"sd_[^"]*"' | head -1 | cut -d'"' -f4)
+[ -n "$SEED_W" ] && ck y y "S11b push creates seed" || ck y n "S11b push: $R"
+echo "$R" | grep -q '## Session changes' && ck y y "S11b seed contains reviewed diff" || ck y n "S11b seed body: $R"
+R2=$(curl -s -b "$A" -H "$J" -d '{"title":"Seed from session","summary":"Interactive work","acceptance_criteria":"File is visible"}' $B/projects/$PRJID/agent-sessions/$SES_W/push)
+SEED_W2=$(echo "$R2" | grep -o '"id":"sd_[^"]*"' | head -1 | cut -d'"' -f4)
+[ "$SEED_W2" = "$SEED_W" ] && ck y y "S11b re-push reuses seed" || ck y n "S11b re-push: $R2"
+[ "$(echo "$R2" | grep -o '## Session changes' | wc -l)" -eq 1 ] && ck y y "S11b re-push replaces diff block" || ck y n "S11b duplicate diff block"
+curl -s -b "$A" -X PUT -H "$J" -d '{"content":"new work\n"}' "$B/projects/$PRJID/agent-sessions/$SES_W/files?path=new.txt" >/dev/null
+ck 409 "$(code -b "$A" -H "$J" -d '{"title":"Stale"}' $B/projects/$PRJID/agent-sessions/$SES_W/push)" "S11b mutation invalidates draft"
+curl -s -b "$A" -X PUT -H "$J" -d '{"content":"token = abcdefghijklmnop"}' "$B/projects/$PRJID/agent-sessions/$SES_W/files?path=secret.txt" >/dev/null
+R=$(curl -s -b "$A" -X POST $B/projects/$PRJID/agent-sessions/$SES_W/push/draft)
+echo "$R" | grep -q '"code":"invalid"' && ck y y "S11b secret draft rejected" || ck y n "S11b secret scan: $R"
+echo "$R" | grep -q 'abcdefghijklmnop' && ck n n "S11b secret error leaks matched text" || ck y y "S11b secret error redacted"
+ck 204 "$(code -b "$A" -X POST -H "$J" -d '{}' $B/projects/$PRJID/agent-sessions/$SES_W/files/discard)" "S11b discard workspace"
+ck 404 "$(code -b "$A" "$B/projects/$PRJID/agent-sessions/$SES_W/files/content?path=notes%2Fhello.txt")" "S11b discard removes uncommitted file"
+curl -s -b "$A" -X DELETE $B/projects/$PRJID/agent-sessions/$SES_W >/dev/null
+[ -n "$SEED_W" ] && curl -s -b "$A" -X DELETE $B/projects/$PRJID/seeds/$SEED_W >/dev/null
+
 echo "----"
 echo "PASS=$pass FAIL=$fail"
 [ "$fail" -eq 0 ]
