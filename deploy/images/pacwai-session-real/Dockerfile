@@ -72,6 +72,7 @@ RUN chmod 0755 /usr/local/bin/pacwai-session-entrypoint
 ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
     HOME=/workspace \
+    SHELL=/bin/bash \
     EDITOR=code \
     VISUAL=code \
     GIT_EDITOR="code --wait" \
