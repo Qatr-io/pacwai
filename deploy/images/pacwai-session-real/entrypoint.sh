@@ -4,6 +4,11 @@
 # read-only; Kubernetes runs this as an unprivileged UID with FSGroup set.
 set -eu
 
+if [ -z "${PACWAI_SESSION_ID:-}" ]; then
+  echo "PACWAI_SESSION_ID is required for the session IDE base path" >&2
+  exit 1
+fi
+
 export HOME=/workspace
 export XDG_CONFIG_HOME=/workspace/.config
 export XDG_DATA_HOME=/workspace/.local/share
@@ -28,6 +33,8 @@ fi
 
 exec /home/.openvscode-server/bin/openvscode-server \
   --host 0.0.0.0 \
+  --port "${PACWAI_SESSION_PORT:-3000}" \
+  --server-base-path "/api/v1/vscode/${PACWAI_SESSION_ID}" \
   --without-connection-token \
   --user-data-dir /workspace/.openvscode-server \
   --server-data-dir /workspace/.openvscode-server-data \

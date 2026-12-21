@@ -334,14 +334,15 @@ Follow-ups de revue S5-c1 (backlog, horodatés) :
   user (table dédiée), appliqués au lancement de openvscode-server
   (install des extensions via CLI au boot du container) ; image de base
   avec un set commun d'extensions, profil user en overlay.
-- **Proxy par le control plane** : `/api/v1/vscode/{session_key}`
+- **Proxy par le control plane** : `/api/v1/vscode/{session_id}`
   (HTTP + WebSocket, sub-resources comprises : scripts, WASM, workers,
   extensions) — openvscode-server utilise ce préfixe comme
   `--server-base-path`, donc ses assets absolus restent sous la route.
   L'accès est gated par un **cookie HttpOnly cryptographique par session**
-  (claims `{session_key, project_id, user_id}`, révocable au stop/delete),
+  (claims `{session_id, project_id, user_id}`, révocable au stop/delete),
   distinct du cookie de login, mais les routes IDE exigent aussi une
-  session de login valide ; le handshake authentifié pose le cookie IDE et
+  session de login valide, un utilisateur actif et les appartenances
+  workspace/projet ; le handshake authentifié pose le cookie IDE et
   retourne une URL relative, jamais le token dans l'URL console.
 - **Terminal PTY** : WebSocket par session vers le PTY du container
   (l'UI du CLI agent elle-même : OpenCode, Claude Code, …) ; PTY live
