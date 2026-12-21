@@ -296,17 +296,38 @@ repo (                      -- lien workspace/team → dépôt externe
   UNIQUE (workspace_id, provider, owner, name)
 )
 
-model_provider (            -- config des gateways AI externes (plan M2 S1)
+model_provider (            -- config locale d'un gateway AI (M2 S1 + 0013)
   id text PK,               -- mp_
-  workspace_id FK NULL,     -- NULL = instance-level (même pattern que policy_definition)
+  workspace_id FK NULL,     -- workspace scope ; tous les scopes NULL = instance
+  project_id FK NULL,       -- project scope ; ON DELETE CASCADE
+  owner_user_id FK NULL,    -- user scope ; ON DELETE CASCADE
   name text NOT NULL, slug text NOT NULL,
-  is_default bool NOT NULL default false,   -- un par scope, demote+promote transactionnel
+  provider_type text NOT NULL, -- anthropic|openai|openai_compatible|other
+  is_default bool NOT NULL default false,   -- un par scope
   base_url text NOT NULL,
-  api_key_encrypted bytea NOT NULL,  -- AES-GCM (PACWAI_SECRET_KEY), jamais en réponse API
+  api_key_encrypted bytea,  -- optionnel ; AES-GCM, jamais en réponse API
   created_by FK user.id, created_at,
-  UNIQUE NULLS NOT DISTINCT (workspace_id, slug)
+  CHECK (num_nonnulls(workspace_id, project_id, owner_user_id) <= 1),
+  UNIQUE NULLS NOT DISTINCT (workspace_id, project_id, owner_user_id, slug)
+)
+
+model_provider_key_override ( -- clé effective d'un provider_id, sans endpoint
+  provider_id FK model_provider.id ON DELETE CASCADE,
+  workspace_id FK NULL, project_id FK NULL, owner_user_id FK NULL,
+  api_key_encrypted bytea, cleared bool NOT NULL DEFAULT false,
+  created_at, updated_at,
+  CHECK (num_nonnulls(workspace_id, project_id, owner_user_id) <= 1),
+  CHECK ((api_key_encrypted IS NOT NULL)::int + cleared::int = 1),
+  UNIQUE NULLS NOT DISTINCT (provider_id, workspace_id, project_id, owner_user_id)
 )
 ```
+
+Les presets publics (Anthropic, OpenAI, OpenRouter, Gemini, Mistral, Groq et
+custom) remplissent `name`, `slug`, `base_url` et `provider_type` lors de la
+création locale. Ils ne sont pas des lignes globales partagées et ne contiennent
+aucune clé. Voir `docs/m2-plan.md` S1 pour la résolution et les overrides.
+Un override de clé verrouille `base_url` tant qu'il existe, afin qu'un admin de
+scope inférieur ne puisse pas rediriger la clé vers un autre endpoint.
 
 ### M3 — SSO & audit
 
@@ -424,8 +445,9 @@ PR via API). GitHub en M3 (OAuth app ou fine-grained PAT par workspace).
 POST   /api/v1/auth/register            (bootstrap : 1er user = admin instance ;
                                           désactivable PACWAI_OPEN_REGISTER=false)
 POST   /api/v1/auth/login | /logout
-GET    /api/v1/me
+GET/PATCH /api/v1/me                   (profil + agent préféré du compte)
 GET/POST/DELETE /api/v1/pats            (domaine personnel)
+GET/POST/DELETE /api/v1/me/secrets      (credentials Git/provider perso)
 
 # instance (admin)
 GET    /api/v1/instance/workspaces
@@ -464,8 +486,10 @@ design portés de GitSeed, Apache-2.0 → NOTICE).
   teams) · Profil (PAT) · Admin instance (users, workspaces).
 - M1 : Projects, Agents, Skills, Policies, Seeds (kanban par stage), Routines.
 - M2 : Seed detail (timeline de run, artefacts, approvals), repos.
-- Le profil personnel (clés, agents/skills perso) est **hors sélecteur de
-  workspace** (invariant §2) : jamais de "votre clé pour ce workspace".
+- Le profil personnel (agent préféré, clés, agents/skills perso) est **hors
+  sélecteur de workspace** (invariant §2) : jamais de "votre clé pour ce
+  workspace". Les endpoints AI partagés restent administrables par instance
+  ou workspace ; le compte gère son PAT provider personnel.
 
 ## 10. Sécurité
 

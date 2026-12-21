@@ -21,6 +21,37 @@ import (
 //     domain follows the user; push-to-seed (S11b) is what surfaces a
 //     session's OUTPUT to the project, never the session itself.
 
+// ---------- account preferences ----------
+
+type patchMyPreferencesRequest struct {
+	PreferredAgent *string `json:"preferred_agent"`
+}
+
+// PatchMyPreferences updates the authenticated account's personal settings.
+// It is deliberately owner-only: the user ID always comes from the session,
+// never from the request body or a project route.
+func (h *Handler) PatchMyPreferences(w http.ResponseWriter, r *http.Request) {
+	var req patchMyPreferencesRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	if req.PreferredAgent == nil {
+		writeErr(w, org.ErrInvalidf("preferred_agent is required"))
+		return
+	}
+	if err := h.dom.SetPreferredAgent(r.Context(), actorID(r), *req.PreferredAgent); err != nil {
+		writeErr(w, err)
+		return
+	}
+	u, err := h.svc.GetUser(r.Context(), actorID(r))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"user": u})
+}
+
 // ---------- user secrets ----------
 
 type createSecretRequest struct {

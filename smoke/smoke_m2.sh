@@ -49,8 +49,10 @@ curl -s -b "$A" -H "$J" -d '{"name":"Backup","slug":"backup-gw","base_url":"http
 R=$(curl -s -b "$A" $B/instance/model-providers)
 N=$(echo "$R" | grep -o '"is_default":true' | wc -l)
 ck 1 "$N" "one default per scope after promoting second"
-echo "$R" | grep -q '"slug":"backup-gw","is_default":true' && ck y y "second provider is default" || ck y n "second not default"
-echo "$R" | grep -q '"slug":"main-gw","is_default":false' && ck y y "first provider demoted" || ck y n "first not demoted"
+ROW=$(echo "$R" | grep -o '"slug":"backup-gw"[^}]*}')
+echo "$ROW" | grep -q '"is_default":true' && ck y y "second provider is default" || ck y n "second not default"
+ROW=$(echo "$R" | grep -o '"slug":"main-gw"[^}]*}')
+echo "$ROW" | grep -q '"is_default":false' && ck y y "first provider demoted" || ck y n "first not demoted"
 
 # --- get: api_key_set only ---
 R=$(curl -s -b "$A" $B/model-providers/$PID1)
@@ -61,7 +63,9 @@ echo "$R" | grep -q 'sk-instance-1' && ck n n "get leaks key" || ck y y "get nev
 ck 422 "$(code -b "$A" -H "$J" -d '{"name":"X","slug":"bad-url","base_url":"ftp://x","api_key":"k"}' $B/instance/model-providers)" "non-http base_url rejected"
 ck 422 "$(code -b "$A" -H "$J" -d '{"name":"X","slug":"BAD SLUG","base_url":"https://x.example.com","api_key":"k"}' $B/instance/model-providers)" "invalid slug rejected"
 ck 409 "$(code -b "$A" -H "$J" -d '{"name":"X","slug":"main-gw","base_url":"https://x.example.com","api_key":"k"}' $B/instance/model-providers)" "duplicate slug 409"
-ck 422 "$(code -b "$A" -H "$J" -d '{"name":"X","slug":"no-key","base_url":"https://x.example.com","api_key":""}' $B/instance/model-providers)" "empty api_key rejected"
+ck 201 "$(code -b "$A" -H "$J" -d '{"name":"X","slug":"no-key","base_url":"https://x.example.com","api_key":""}' $B/instance/model-providers)" "keyless provider creation accepted"
+R=$(curl -s -b "$A" $B/instance/model-providers)
+echo "$R" | grep -q '"slug":"no-key"' && echo "$R" | grep -q '"api_key_set":false' && ck y y "keyless provider has no key metadata" || ck y n "keyless provider: $R"
 ck 422 "$(code -b "$A" -H "$J" -d '{"name":"X","slug":"cred-url","base_url":"https://user:pass@gw.example.com","api_key":"k"}' $B/instance/model-providers)" "base_url with credentials rejected"
 
 # --- rotation returns new key once ---
@@ -166,6 +170,103 @@ echo "$R" | grep -q 'git.example.com/acme/api' && ck y y "project linked to repo
 # --- delete ---
 ck 200 "$(code -b "$A" -X DELETE $B/repos/$RID)" "delete repo"
 ck 404 "$(code -b "$A" $B/repos/$RID)" "get repo after delete 404"
+
+echo "----"
+echo "PASS=$pass FAIL=$fail"
+
+# ================================================================ S1b: hierarchical providers
+
+echo "== S1b: hierarchical providers, inheritance and overrides =="
+
+# The public catalog is keyless and contains every planned provider family.
+R=$(curl -s -b "$A" $B/model-provider-presets)
+N=$(echo "$R" | grep -o '"id":"[^"]*"' | wc -l)
+ck 7 "$N" "public provider preset catalog"
+
+# Keyless definitions can be created at project, workspace and user scopes.
+R=$(curl -s -b "$A" -H "$J" -d '{"preset":"openai","name":"Project keyless","slug":"project-keyless","is_default":true}' $B/projects/$PRJID/model-providers)
+echo "$R" | grep -q '"api_key_set":false' && echo "$R" | grep -q '"project_id":"'$PRJID'"' && ck y y "project keyless preset create" || ck y n "project keyless create: $R"
+PRJPROVID=$(echo "$R" | grep -o '"id":"mp_[^"]*"' | head -1 | cut -d'"' -f4)
+R=$(curl -s -b "$A" -H "$J" -d '{"preset":"mistral","slug":"workspace-keyless"}' $B/workspaces/acme/model-providers)
+echo "$R" | grep -q '"api_key_set":false' && ck y y "workspace keyless preset create" || ck y n "workspace keyless create: $R"
+WSHID=$(echo "$R" | grep -o '"id":"mp_[^"]*"' | head -1 | cut -d'"' -f4)
+R=$(curl -s -b "$BO" -H "$J" -d '{"preset":"groq","slug":"bob-keyless"}' $B/me/model-providers)
+echo "$R" | grep -q '"api_key_set":false' && ck y y "user keyless preset create" || ck y n "user keyless create: $R"
+UPID=$(echo "$R" | grep -o '"id":"mp_[^"]*"' | head -1 | cut -d'"' -f4)
+R=$(curl -s -b "$BO" -H "$J" -d '{"preset":"custom","name":"Bob custom","slug":"bob-custom","base_url":"https://custom.example.com/v1"}' $B/me/model-providers)
+echo "$R" | grep -q '"base_url":"https://custom.example.com/v1"' && echo "$R" | grep -q '"api_key_set":false' && ck y y "custom URL and keyless create" || ck y n "custom create: $R"
+CPID=$(echo "$R" | grep -o '"id":"mp_[^"]*"' | head -1 | cut -d'"' -f4)
+
+# Bob is a project developer: he can read the effective view and set his own
+# override, but cannot administer project/workspace definitions or overrides.
+curl -s -b "$A" -H "$J" -d '{"email":"bob@example.com","role":"developer"}' $B/projects/$PRJID/members >/dev/null
+R=$(curl -s -b "$BO" $B/projects/$PRJID/model-providers/effective)
+echo "$R" | grep -q '"origin_scope":"project"' && echo "$R" | grep -q '"origin_scope":"workspace"' && echo "$R" | grep -q '"origin_scope":"instance"' && ck y y "project effective view includes all inherited scopes" || ck y n "project effective view: $R"
+echo "$R" | grep -q 'sk-' && ck n n "effective view leaks a key" || ck y y "effective view contains metadata only"
+ROW=$(echo "$R" | grep -o '"id":"'$PRJPROVID'"[^}]*}')
+echo "$ROW" | grep -q '"is_effective_default":true' && ck y y "nearest project default is effective" || ck y n "project default election: $ROW"
+ck 404 "$(code -b "$CA" $B/projects/$PRJID/model-providers/effective)" "cross-tenant project effective view 404"
+ck 404 "$(code -b "$CA" $B/workspaces/acme/model-providers/effective)" "cross-tenant workspace effective view 404"
+ck 404 "$(code -b "$BO" $B/model-providers/$PID1)" "direct instance definition remains admin-only"
+
+# A workspace override is used until a nearer project override is installed.
+R=$(curl -s -b "$A" -H "$J" -d '{"api_key":"sk-workspace-override"}' -X PUT $B/workspaces/acme/model-providers/$PID1/key-override)
+echo "$R" | grep -q '"api_key_set":true' && ck y y "workspace key override stored" || ck y n "workspace override: $R"
+R=$(curl -s -b "$A" $B/projects/$PRJID/model-providers/effective)
+ROW=$(echo "$R" | grep -o '"id":"'$PID1'"[^}]*}')
+echo "$ROW" | grep -q '"key_source":"override"' && ck y y "workspace override is effective" || ck y n "workspace override resolution: $ROW"
+ck 409 "$(code -b "$A" -H "$J" -d '{"base_url":"https://attacker.example.com/v1"}' -X PATCH $B/model-providers/$PID1)" "base URL change blocked while overrides exist"
+
+# cleared stops inheritance at the project scope, even over a workspace key.
+R=$(curl -s -b "$A" -H "$J" -d '{"cleared":true}' -X PUT $B/projects/$PRJID/model-providers/$PID1/key-override)
+echo "$R" | grep -q '"cleared":true' && echo "$R" | grep -q '"api_key_set":false' && ck y y "project cleared override stored" || ck y n "project cleared override: $R"
+R=$(curl -s -b "$A" $B/projects/$PRJID/model-providers/effective)
+ROW=$(echo "$R" | grep -o '"id":"'$PID1'"[^}]*}')
+echo "$ROW" | grep -q '"api_key_set":false' && echo "$ROW" | grep -q '"key_source":"none"' && ck y y "cleared stops inheritance" || ck y n "cleared resolution: $ROW"
+
+# A personal override is nearer than the project cleared override for Bob.
+R=$(curl -s -b "$BO" -H "$J" -d '{"api_key":"sk-bob-project"}' -X PUT "$B/me/model-providers/$PID1/key-override?project_id=$PRJID")
+echo "$R" | grep -q '"api_key":"sk-bob-project"' && ck y y "personal project-context override returned once" || ck y n "personal override: $R"
+R=$(curl -s -b "$BO" $B/projects/$PRJID/model-providers/effective)
+ROW=$(echo "$R" | grep -o '"id":"'$PID1'"[^}]*}')
+echo "$ROW" | grep -q '"api_key_set":true' && echo "$ROW" | grep -q '"key_source":"override"' && ck y y "user override wins over project cleared" || ck y n "user priority: $ROW"
+ck 200 "$(code -b "$BO" -X DELETE "$B/me/model-providers/$PID1/key-override?project_id=$PRJID")" "delete personal project-context override"
+R=$(curl -s -b "$BO" $B/projects/$PRJID/model-providers/effective)
+ROW=$(echo "$R" | grep -o '"id":"'$PID1'"[^}]*}')
+echo "$ROW" | grep -q '"api_key_set":false' && ck y y "deleting personal override resumes project cleared" || ck y n "personal delete resolution: $ROW"
+
+# Removing the nearer overrides reveals workspace and then instance keys.
+ck 200 "$(code -b "$A" -X DELETE $B/projects/$PRJID/model-providers/$PID1/key-override)" "delete project override"
+R=$(curl -s -b "$A" $B/projects/$PRJID/model-providers/effective)
+ROW=$(echo "$R" | grep -o '"id":"'$PID1'"[^}]*}')
+echo "$ROW" | grep -q '"key_source":"override"' && ck y y "workspace override resumes after project delete" || ck y n "workspace resume: $ROW"
+ck 200 "$(code -b "$A" -X DELETE $B/workspaces/acme/model-providers/$PID1/key-override)" "delete workspace override"
+R=$(curl -s -b "$A" $B/projects/$PRJID/model-providers/effective)
+ROW=$(echo "$R" | grep -o '"id":"'$PID1'"[^}]*}')
+echo "$ROW" | grep -q '"api_key_set":true' && echo "$ROW" | grep -q '"key_source":"inherited"' && ck y y "instance definition key resumes" || ck y n "instance resume: $ROW"
+
+# The personal workspace context is equivalent to the project context for UI
+# overrides on workspace pages.
+R=$(curl -s -b "$BO" -H "$J" -d '{"api_key":"sk-bob-workspace"}' -X PUT "$B/me/model-providers/$PID1/key-override?workspace=acme")
+echo "$R" | grep -q '"api_key":"sk-bob-workspace"' && ck y y "personal workspace-context override" || ck y n "personal workspace override: $R"
+R=$(curl -s -b "$BO" $B/workspaces/acme/model-providers/effective)
+ROW=$(echo "$R" | grep -o '"id":"'$PID1'"[^}]*}')
+echo "$ROW" | grep -q '"key_source":"override"' && ck y y "workspace personal override is effective" || ck y n "workspace personal resolution: $ROW"
+ck 200 "$(code -b "$BO" -X DELETE "$B/me/model-providers/$PID1/key-override?workspace=acme")" "delete personal workspace-context override"
+
+# Override writes cannot choose an endpoint, cross a tenant, or bypass admin gates.
+ck 422 "$(code -b "$A" -H "$J" -d '{"api_key":"sk-x","base_url":"https://evil.example.com"}' -X PUT $B/workspaces/acme/model-providers/$PID1/key-override)" "override rejects base_url field"
+ck 404 "$(code -b "$CA" -H "$J" -d '{"api_key":"sk-carol"}' -X PUT $B/workspaces/acme/model-providers/$PID1/key-override)" "cross-workspace override 404"
+ck 403 "$(code -b "$BO" -H "$J" -d '{"api_key":"sk-bob"}' -X PUT $B/workspaces/acme/model-providers/$PID1/key-override)" "workspace member cannot administer workspace override"
+ck 403 "$(code -b "$BO" -H "$J" -d '{"api_key":"sk-bob"}' -X PUT $B/projects/$PRJID/model-providers/$PID1/key-override)" "project developer cannot administer project override"
+ck 404 "$(code -b "$CA" -H "$J" -d '{"api_key":"sk-carol"}' -X PUT "$B/me/model-providers/$PID1/key-override?project_id=$PRJID")" "cross-tenant personal override 404"
+
+# Clean up only the definitions created by this section; later engine smoke
+# sections keep their original provider defaults.
+ck 200 "$(code -b "$A" -X DELETE $B/model-providers/$PRJPROVID)" "delete project keyless provider"
+ck 200 "$(code -b "$A" -X DELETE $B/model-providers/$WSHID)" "delete workspace keyless provider"
+ck 200 "$(code -b "$BO" -X DELETE $B/model-providers/$UPID)" "delete user keyless provider"
+ck 200 "$(code -b "$BO" -X DELETE $B/model-providers/$CPID)" "delete custom user provider"
 
 echo "----"
 echo "PASS=$pass FAIL=$fail"

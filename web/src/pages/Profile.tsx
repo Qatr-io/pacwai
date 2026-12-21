@@ -2,10 +2,12 @@ import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button, Card } from '@heroui/react'
 import { Modal } from '../components/Modal'
-import { BookOpen, Bot, Check, Copy, KeyRound, Plus, Trash2 } from 'lucide-react'
+import { BookOpen, Bot, Check, Copy, Cpu, KeyRound, Plus, Save, Trash2 } from 'lucide-react'
 import { api, type Pat } from '../api'
 import { useMe } from '../lib/hooks'
 import { ErrorBanner, Field, Spinner } from '../components/ui'
+import { PersonalCredentials } from '../components/PersonalCredentials'
+import { ProvidersSection } from '../components/Providers'
 
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false)
@@ -57,6 +59,22 @@ export default function ProfilePage() {
 
   const pats = data?.pats ?? []
 
+  const [preferredAgent, setPreferredAgent] = useState(user.preferred_agent || 'opencode')
+  const [preferenceErr, setPreferenceErr] = useState('')
+  const [preferenceSaved, setPreferenceSaved] = useState(false)
+  const savePreference = useMutation({
+    mutationFn: () => api.account.patch({ preferred_agent: preferredAgent }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['me'] })
+      setPreferenceErr('')
+      setPreferenceSaved(true)
+    },
+    onError: (e) => {
+      setPreferenceSaved(false)
+      setPreferenceErr(e instanceof Error ? e.message : 'Request failed')
+    },
+  })
+
   // Personal domain: agents + skills (owner-only, visible to nobody else).
   const { data: pAgents } = useQuery({
     queryKey: ['personal-agents'],
@@ -66,6 +84,18 @@ export default function ProfilePage() {
     queryKey: ['personal-skills'],
     queryFn: () => api.skills.personalList(),
   })
+
+  // Personal AI providers: the local list is what this user owns, the
+  // effective list also shows the instance providers inherited into it.
+  const { data: pProviders } = useQuery({
+    queryKey: ['model-providers', 'personal'],
+    queryFn: () => api.providers.personalList(),
+  })
+  const { data: pProvidersEff } = useQuery({
+    queryKey: ['model-providers-effective', 'personal'],
+    queryFn: () => api.providers.personalEffective(),
+  })
+  const [provOpen, setProvOpen] = useState(false)
 
   const [agentOpen, setAgentOpen] = useState(false)
   const [aName, setAName] = useState('')
@@ -142,6 +172,42 @@ export default function ProfilePage() {
           instance role: <span className="font-medium">{user.org_role}</span>
         </p>
       </Card>
+
+      <Card className="mb-6 px-5 py-4">
+        <h2 className="flex items-center gap-2 text-[15px] font-semibold">
+          <Bot size={15} /> Account settings
+        </h2>
+        <p className="mt-1 text-[12.5px] text-zinc-500">
+          Choose the coding runtime used for your interactive sessions.
+        </p>
+        <div className="mt-4 max-w-sm">
+          <Field label="Preferred agent">
+            <select
+              aria-label="Preferred agent"
+              className="pw-input"
+              value={preferredAgent}
+              onChange={(e) => {
+                setPreferredAgent(e.target.value)
+                setPreferenceSaved(false)
+              }}
+            >
+              <option value="opencode">OpenCode</option>
+            </select>
+          </Field>
+        </div>
+        <p className="mt-2 text-[12px] text-zinc-400">
+          OpenCode is currently the only available runtime. The preference is sent when a session starts.
+        </p>
+        <ErrorBanner message={preferenceErr} />
+        <div className="mt-3 flex items-center justify-end gap-3">
+          {preferenceSaved && <span className="text-[12.5px] font-medium text-teal-600">Saved.</span>}
+          <Button size="sm" isPending={savePreference.isPending} onPress={() => savePreference.mutate()}>
+            <Save size={14} /> Save preference
+          </Button>
+        </div>
+      </Card>
+
+      <PersonalCredentials />
 
       <div className="mb-3 flex items-center justify-between">
         <h2 className="flex items-center gap-2 text-[15px] font-semibold">
@@ -259,6 +325,29 @@ export default function ProfilePage() {
           </p>
         )}
       </Card>
+
+      <h2 className="mb-3 mt-8 flex items-center justify-between text-[15px] font-semibold">
+        <span className="flex items-center gap-2">
+          <Cpu size={15} /> Personal AI providers{' '}
+          <span className="text-zinc-400">({(pProvidersEff?.model_providers ?? []).length})</span>
+        </span>
+        <Button size="sm" onPress={() => setProvOpen(true)}>
+          <Plus size={14} /> New provider
+        </Button>
+      </h2>
+      <ProvidersSection
+        providers={pProvidersEff?.model_providers ?? []}
+        manageableIds={(pProviders?.model_providers ?? []).map((p) => p.id)}
+        onCreate={(d) => api.providers.personalCreate(d)}
+        createOpen={provOpen}
+        setCreateOpen={setProvOpen}
+        personalOverride={{}}
+      />
+      <p className="mt-2 text-[12px] text-zinc-400">
+        Providers you own, usable from any workspace you join, plus the instance providers
+        inherited into your personal context. Inherited definitions are read-only; “My key”
+        sets a personal override. Keys are stored encrypted, never listed, and shown once.
+      </p>
 
       <Modal isOpen={createOpen} onClose={() => setCreateOpen(false)} title="New personal access token">
         <ErrorBanner message={err} />

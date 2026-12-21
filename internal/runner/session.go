@@ -67,6 +67,10 @@ type SessionRequest struct {
 	// the agent CLI inside the session can call its provider. Empty when the
 	// user stored none.
 	ProviderToken string
+	// PreferredAgent is the account's allow-listed coding runtime. OpenCode
+	// is the only value currently accepted by the domain; the session image
+	// entrypoint consumes PACWAI_PREFERRED_AGENT and fails closed otherwise.
+	PreferredAgent string
 	// Ref is the git ref (branch/tag/commit) the session checks out. The
 	// domain validates it (git-ref, not shell) before the call; empty means
 	// the repo's default branch.
@@ -324,6 +328,9 @@ func buildSessionPod(req SessionRequest, ns, podName string, cfg SessionConfig) 
 		{Name: "GIT_CONFIG_COUNT", Value: "1"},
 		{Name: "GIT_CONFIG_KEY_0", Value: "safe.directory"},
 		{Name: "GIT_CONFIG_VALUE_0", Value: workspaceMount},
+	}
+	if req.PreferredAgent != "" {
+		env = append(env, corev1.EnvVar{Name: "PACWAI_PREFERRED_AGENT", Value: req.PreferredAgent})
 	}
 	if req.Ref != "" {
 		env = append(env, corev1.EnvVar{Name: "PACWAI_GIT_REF", Value: req.Ref})

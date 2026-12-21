@@ -63,6 +63,52 @@ pas une gateway : il stocke la config des gateways externes.
 - Tests : isolation (provider ws invisible cross-ws, 404), clé jamais
   renvoyée, default unique par scope, rotation.
 
+#### Extension multi-scopes et providers publics (migration 0013)
+
+La configuration locale est disponible aux scopes **instance → workspace →
+projet → user**. Une ligne `model_provider` est une définition complète locale
+à un seul scope (toutes les colonnes de scope NULL = instance) ; `project_id`
+et `owner_user_id` ont `ON DELETE CASCADE`, et au plus une colonne de scope est
+renseignée. `provider_type` vaut `anthropic`, `openai`, `openai_compatible`
+ou `other`. Le catalogue public expose des presets prêts à l'emploi :
+Anthropic Claude, OpenAI, OpenRouter, Google Gemini, Mistral, Groq, plus une
+configuration Custom/OpenAI Compatible avec URL libre. Les presets sont des
+configurations locales créées par l'utilisateur, pas des secrets partagés. HTTP
+et les hôtes privés/loopback sont acceptés pour les gateways auto-hébergés et le
+développement local ; le MVP stocke seulement l'URL et ne la fetch pas.
+
+Une clé est optionnelle à la création. Au PATCH, l'absence de `api_key` conserve
+la clé, `api_key: ""` l'efface et une valeur non vide la rotate. La réponse ne
+contient `api_key` que lorsqu'une nouvelle clé non vide a été enregistrée ;
+jamais dans une liste, un GET ou une vue effective.
+
+Les overrides de clé sont dans `model_provider_key_override`, liés à un
+`provider_id` et à un scope, sans `name` ni `base_url`. Un override ne peut pas
+remonter vers un scope moins spécifique que la définition. La résolution d'un
+provider suit user → projet → workspace → instance ; un override `cleared`
+arrête la remontée et signifie « pas de clé », sinon la clé la plus proche
+remplace celle de la définition. Une ligne par `(provider_id, scope)` et une
+constrainte XOR entre clé chiffrée et `cleared` évitent les états ambigus.
+Tant qu'un override existe, `base_url` ne peut pas être modifié (409) : cela
+évite de rediriger des clés personnelles vers un endpoint choisi par un admin
+de scope inférieur. La suppression des overrides rouvre cette possibilité.
+
+Les listes de gestion restent locales et réservées à leur admin (instance,
+workspace, maintainer du projet, ou propriétaire pour user). Les vues
+effectives sont lisibles par les membres du contexte et contiennent toutes les
+définitions visibles, avec `origin_scope`, `inherited`, `api_key_set` (clé
+effective), `key_source` et `is_effective_default`. Le provider par défaut
+effectif est le default du scope le plus proche. Une définition héritée est
+lecture seule : son nom et son URL ne peuvent pas être modifiés depuis un
+scope enfant.
+
+**Sécurité MVP :** aucune clé instance/workspace/projet n'est injectée dans le
+pod d'une session interactive. `StartAgentSession` continue d'utiliser
+uniquement `user_secret(provider)` pour `PACWAI_PROVIDER_TOKEN` ; l'intégration
+runtime des providers résolus et un éventuel proxy sont des travaux ultérieurs.
+Les endpoints de vue effective exposent les métadonnées assainies, jamais le
+blob chiffré ni la clé en clair.
+
 ### S2 — Migration 0004 : exécution + repos
 
 - Tables du design §3 M2 : `run` (`run_`, seed_id, stage, attempt, status
@@ -376,7 +422,10 @@ Follow-ups de revue S5-c1 (backlog, horodatés) :
   (user_id FK, kind `git|provider`, token_encrypted bytea, UNIQUE
   (user_id, kind) — PAT Git + PAT provider du user, AES-256-GCM comme
   model_provider), `vscode_profile` (user_id PK, extensions jsonb,
-  settings jsonb).
+  settings jsonb). La migration 0012 ajoute `users.preferred_agent`
+  (`opencode` par défaut, allow-list du runtime pour les sessions). La
+  préférence est injectée dans le pod puis validée par l'entrypoint de
+  l'image de session ; OpenCode est le seul runtime du MVP.
   (Numérotation : 0006 = scheduler (S3), 0007 = approvals, 0008 =
   garde live-runs (S4), 0009 = deadline des runs (S5) ; le 0005 d'origine
   reste libre — les numéros n'ont pas besoin d'être contigus et le loader
@@ -392,8 +441,9 @@ Follow-ups de revue S5-c1 (backlog, horodatés) :
   agent), stop (tue le container), delete ; transcripts PTY conservés.
 - **Console** : page « Sessions » par projet — liste, chat, fichiers,
   terminal, « Open IDE » (S10), « Push to seed » ; page profil
-  « Mes credentials » (PAT Git / PAT provider, retournés une fois) +
-  « Mon VS Code » (extensions, settings).
+  « Mes credentials » (PAT Git / PAT provider, ajout/révocation, retournés
+  une fois) + préférence de compte « agent préféré » (OpenCode pour le MVP,
+  propagée au pod) + « Mon VS Code » (extensions, settings).
 - **Tests** : isolation projet (session A invisible de B, 404), isolation
   owner (session d'un autre user → 404 même maintainer), viewers lecture
   seule, push draft → seed, stop/delete, transcript PTY, credentials user

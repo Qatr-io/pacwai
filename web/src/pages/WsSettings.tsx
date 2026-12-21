@@ -1,12 +1,13 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button, Card } from '@heroui/react'
-import { ChevronRight, Save, Settings } from 'lucide-react'
+import { ChevronRight, Cpu, Plus, Save, Settings } from 'lucide-react'
 import { Link, useParams } from 'react-router-dom'
 import { api, type WorkspaceSettings } from '../api'
 import { useMe } from '../lib/hooks'
 import { ErrorBanner, Field, RoleChip, Spinner } from '../components/ui'
 import { WsNav } from '../components/WsNav'
+import { ProvidersSection } from '../components/Providers'
 
 export default function WsSettingsPage() {
   const { slug } = useParams()
@@ -21,18 +22,27 @@ export default function WsSettingsPage() {
   const { data: defsData } = useQuery({
     queryKey: ['policy-defs', slug],
     queryFn: () => api.policyDefs.wsList(slug!),
-    enabled: !!slug,
+    enabled: !!slug && (data?.role === 'admin' || user.org_role === 'admin'),
   })
   const { data: provsData } = useQuery({
     queryKey: ['model-providers', slug],
     queryFn: () => api.providers.wsList(slug!),
     enabled: !!slug && (data?.role === 'admin' || user.org_role === 'admin'),
   })
+  // Effective view: readable by every member and includes what the workspace
+  // inherits from the instance. It drives the default picker and the list,
+  // while the local list above decides which rows are administrable.
+  const { data: provsEff } = useQuery({
+    queryKey: ['model-providers-effective', slug],
+    queryFn: () => api.providers.wsEffective(slug!),
+    enabled: !!slug,
+  })
 
   const [name, setName] = useState<string | null>(null)
   const [status, setStatus] = useState<string | null>(null)
   const [defId, setDefId] = useState<string | null>(null)
   const [provId, setProvId] = useState<string | null>(null)
+  const [createProvOpen, setCreateProvOpen] = useState(false)
   const [err, setErr] = useState('')
   const [saved, setSaved] = useState(false)
 
@@ -67,6 +77,7 @@ export default function WsSettingsPage() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['workspace', slug] })
       qc.invalidateQueries({ queryKey: ['model-providers', slug] })
+      qc.invalidateQueries({ queryKey: ['model-providers-effective', slug] })
       setErr('')
       setSaved(true)
       setTimeout(() => setSaved(false), 1500)
@@ -81,6 +92,7 @@ export default function WsSettingsPage() {
       // The provider-default switch may have applied before the workspace
       // patch failed — resync so the selector never shows stale state.
       qc.invalidateQueries({ queryKey: ['model-providers', slug] })
+      qc.invalidateQueries({ queryKey: ['model-providers-effective', slug] })
       qc.invalidateQueries({ queryKey: ['workspace', slug] })
     },
   })
@@ -90,6 +102,14 @@ export default function WsSettingsPage() {
 
   const ws = data!.workspace
   const defs = defsData?.policy_definitions ?? []
+  const localProviders = provsData?.model_providers ?? []
+  const effProviders = provsEff?.model_providers ?? []
+  // A workspace default can only be elected from this workspace or the
+  // instance fallback. Personal definitions remain visible in the management
+  // list, but are not workspace defaults.
+  const defaultProviders = effProviders.filter(
+    (p) => p.origin_scope === 'workspace' || p.origin_scope === 'instance',
+  )
 
   return (
     <div className="mx-auto max-w-4xl">
@@ -170,21 +190,27 @@ export default function WsSettingsPage() {
           <Field label="Default model provider">
             <select
               className="pw-input"
-              value={provId ?? (provsData?.model_providers ?? []).find((p) => p.is_default)?.id ?? ''}
+              value={provId ?? localProviders.find((p) => p.is_default)?.id ?? ''}
               onChange={(e) => setProvId(e.target.value)}
               disabled={!isWsAdmin}
             >
               <option value="">Instance default</option>
-              {(provsData?.model_providers ?? []).map((p) => (
-                <option key={p.id} value={p.id}>
+              {defaultProviders.map((p) => (
+                <option
+                  key={p.id}
+                  value={p.id}
+                  disabled={p.inherited || !localProviders.some((local) => local.id === p.id)}
+                >
                   {p.name}
+                  {p.inherited ? ' (inherited)' : ''}
                 </option>
               ))}
             </select>
           </Field>
           <p className="mt-1.5 text-[12px] text-zinc-400">
             Stage runs use this workspace provider; “Instance default” falls back to the
-            instance-level provider (Instance admin → AI providers).
+            instance-level provider (Instance admin → AI providers). Inherited providers cannot be
+            elected here — only definitions this workspace owns can.
           </p>
         </div>
 
@@ -201,6 +227,33 @@ export default function WsSettingsPage() {
           </div>
         )}
       </Card>
+
+      <h2 className="mb-3 mt-8 flex items-center justify-between text-[15px] font-semibold">
+        <span className="flex items-center gap-2">
+          <Cpu size={15} /> AI providers <span className="text-zinc-400">({effProviders.length})</span>
+        </span>
+        {isWsAdmin && (
+          <Button size="sm" variant="secondary" onPress={() => setCreateProvOpen(true)}>
+            <Plus size={14} /> New provider
+          </Button>
+        )}
+      </h2>
+      <ProvidersSection
+        providers={effProviders}
+        manageableIds={localProviders.map((p) => p.id)}
+        onCreate={(d) => api.providers.wsCreate(slug!, d)}
+        createOpen={createProvOpen}
+        setCreateOpen={setCreateProvOpen}
+        overrideScope="workspace"
+        overrideOptions={{ ref: slug }}
+        canOverrideScope={isWsAdmin}
+        personalOverride={{ workspace: slug }}
+      />
+      <p className="mt-2 text-[12px] text-zinc-400">
+        Definitions owned by this workspace, plus everything it inherits from the instance.
+        Inherited definitions are read-only here — edit them at the scope that owns them; key
+        overrides are separate. Keys are stored encrypted, never listed, and shown once when set.
+      </p>
     </div>
   )
 }

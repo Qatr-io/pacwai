@@ -2,11 +2,12 @@ import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button, Card } from '@heroui/react'
 import { Modal } from '../components/Modal'
-import { ChevronRight, FolderKanban, GitBranch, Monitor, Plus, Sprout, Trash2, Users } from 'lucide-react'
+import { ChevronRight, Cpu, FolderKanban, GitBranch, Monitor, Plus, Sprout, Trash2, Users } from 'lucide-react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { api, type Project } from '../api'
 import { useMe } from '../lib/hooks'
 import { ErrorBanner, Field, RoleChip, Spinner } from '../components/ui'
+import { ProvidersSection } from '../components/Providers'
 
 const STATUS_STYLE: Record<string, string> = {
   staged: 'bg-zinc-200/70 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400',
@@ -80,12 +81,28 @@ export default function ProjectPage() {
   const [rProv, setRProv] = useState('')
   const [rURL, setRURL] = useState('')
   const [repoErr, setRepoErr] = useState('')
+  const [createProvOpen, setCreateProvOpen] = useState(false)
   // never keep a modal open across a project switch (browser back/forward)
-  useEffect(() => { setRepoOpen(false) }, [id])
+  useEffect(() => { setRepoOpen(false); setCreateProvOpen(false) }, [id])
 
   const role = projData?.role
-  const isMaintainer = role === 'maintainer' || user.org_role === 'admin'
+  const isWsAdmin = wsData?.role === 'admin' || user.org_role === 'admin'
+  const isMaintainer = role === 'maintainer' || isWsAdmin
   const isDeveloper = isMaintainer || role === 'developer'
+
+  // Local project definitions (maintainer-gated on the server) plus the
+  // effective view every member can read — inherited workspace/instance rows
+  // are listed read-only.
+  const { data: provsData } = useQuery({
+    queryKey: ['model-providers', 'project', id],
+    queryFn: () => api.providers.projectList(id!),
+    enabled: !!id && isMaintainer,
+  })
+  const { data: provsEff } = useQuery({
+    queryKey: ['model-providers-effective', 'project', id],
+    queryFn: () => api.providers.projectEffective(id!),
+    enabled: !!id,
+  })
 
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: ['project-members', id] })
@@ -226,6 +243,34 @@ export default function ProjectPage() {
           </p>
         )}
       </Card>
+
+      <h2 className="mb-3 flex items-center justify-between text-[15px] font-semibold">
+        <span className="flex items-center gap-2">
+          <Cpu size={15} /> AI providers{' '}
+          <span className="text-zinc-400">({(provsEff?.model_providers ?? []).length})</span>
+        </span>
+        {isMaintainer && (
+          <Button size="sm" variant="secondary" onPress={() => setCreateProvOpen(true)}>
+            <Plus size={14} /> New provider
+          </Button>
+        )}
+      </h2>
+      <ProvidersSection
+        providers={provsEff?.model_providers ?? []}
+        manageableIds={(provsData?.model_providers ?? []).map((p) => p.id)}
+        onCreate={(d) => api.providers.projectCreate(id!, d)}
+        createOpen={createProvOpen}
+        setCreateOpen={setCreateProvOpen}
+        overrideScope="project"
+        overrideOptions={{ ref: id }}
+        canOverrideScope={isMaintainer}
+        personalOverride={{ projectId: id }}
+      />
+      <p className="mb-8 mt-2 text-[12px] text-zinc-400">
+        Project definitions plus everything inherited from the workspace and instance. Inherited
+        definitions are read-only here; allowed scope or personal key overrides remain available.
+        The effective default is the nearest scope that owns a default.
+      </p>
 
       <h2 className="mb-3 flex items-center justify-between text-[15px] font-semibold">
         <span className="flex items-center gap-2">

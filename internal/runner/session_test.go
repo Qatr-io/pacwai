@@ -70,11 +70,12 @@ func TestBuildSessionPod(t *testing.T) {
 	cfg := sessionTestCfg()
 	cfg.SessionPort = 8443
 	req := SessionRequest{
-		SessionID:     "ses_deadbeef",
-		WorkspaceSlug: "acme",
-		GitToken:      "git-pat-1",
-		ProviderToken: "prov-pat-1",
-		Ref:           "feature/x",
+		SessionID:      "ses_deadbeef",
+		WorkspaceSlug:  "acme",
+		GitToken:       "git-pat-1",
+		ProviderToken:  "prov-pat-1",
+		PreferredAgent: "opencode",
+		Ref:            "feature/x",
 	}
 	const ns, podName = "pacwai-acme", "ses-deadbeef"
 
@@ -110,6 +111,7 @@ func TestBuildSessionPod(t *testing.T) {
 		{"PACWAI_SESSION_PORT", "8443"},
 		{"PACWAI_GIT_TOKEN", req.GitToken},
 		{"PACWAI_PROVIDER_TOKEN", req.ProviderToken},
+		{"PACWAI_PREFERRED_AGENT", req.PreferredAgent},
 		{"PACWAI_GIT_REF", req.Ref},
 		{"GIT_CONFIG_COUNT", "1"},
 		{"GIT_CONFIG_KEY_0", "safe.directory"},

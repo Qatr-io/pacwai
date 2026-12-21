@@ -48,6 +48,7 @@ export interface User {
   display_name: string
   org_role: string
   status: string
+  preferred_agent: string
   created_at: string
 }
 
@@ -98,6 +99,16 @@ export interface Pat {
   token?: string
   expires_at: string | null
   created_at: string
+}
+
+export type SecretKind = 'git' | 'provider'
+
+export interface UserSecret {
+  id: string
+  user_id: string
+  kind: SecretKind
+  created_at: string
+  updated_at: string
 }
 
 export interface SsoBinding {
@@ -192,16 +203,83 @@ export interface BundleStage {
   rule: Policy | null
 }
 
+export type ProviderType = 'anthropic' | 'openai' | 'openai_compatible' | 'other'
+export type ProviderScope = 'instance' | 'workspace' | 'project' | 'user'
+
 export interface ModelProvider {
   id: string
   workspace_id: string | null
+  project_id: string | null
+  owner_user_id: string | null
   name: string
   slug: string
+  provider_type: ProviderType
   is_default: boolean
   base_url: string
   api_key_set: boolean
   created_by: string | null
   created_at: string
+}
+
+export interface ModelProviderPreset {
+  id: string
+  name: string
+  slug: string
+  provider_type: ProviderType
+  base_url: string
+}
+
+export interface EffectiveModelProvider extends ModelProvider {
+  origin_scope: ProviderScope
+  inherited: boolean
+  is_effective_default: boolean
+  key_source: 'own' | 'override' | 'inherited' | 'none'
+}
+
+/**
+ * Create payload for a local provider definition. Every endpoint field is
+ * optional because a preset-only create is valid: the server resolves
+ * name/slug/base_url/provider_type from the public catalog (`preset`) and
+ * stores an absent `api_key` as a keyless provider. A custom endpoint sends
+ * name/slug/base_url/provider_type explicitly.
+ */
+export interface ProviderInput {
+  /** Public catalog ID from api.providers.presets.list; 'custom' = caller-supplied. */
+  preset?: string
+  name?: string
+  /** Immutable once created — it anchors later project references. */
+  slug?: string
+  provider_type?: ProviderType
+  base_url?: string
+  /** Optional at creation; omit it rather than sending an empty secret. */
+  api_key?: string
+  is_default?: boolean
+}
+
+export interface ProviderKeyOverrideInput {
+  api_key?: string
+  cleared?: boolean
+}
+
+export interface ProviderKeyOverride {
+  provider_id: string
+  workspace_id?: string | null
+  project_id?: string | null
+  owner_user_id?: string | null
+  cleared: boolean
+  api_key_set: boolean
+}
+
+/**
+ * Route anchor and, for a personal override, the resolution context. `ref` is
+ * the workspace slug/project id used by workspace/project routes. The
+ * `projectId`/`workspace` fields are sent as query parameters on /me routes so
+ * a user can override a key for a provider visible in that context.
+ */
+export interface ProviderOverrideOptions {
+  ref?: string
+  projectId?: string
+  workspace?: string
 }
 
 export interface Seed {
@@ -378,6 +456,32 @@ export interface MeResponse {
   teams: TeamForUser[]
 }
 
+function providerOverridePath(
+  scope: ProviderScope,
+  id: string,
+  options?: ProviderOverrideOptions,
+): string {
+  const ref = scope === 'workspace'
+    ? options?.ref ?? options?.workspace ?? ''
+    : scope === 'project'
+      ? options?.ref ?? options?.projectId ?? ''
+      : ''
+  const path = scope === 'instance'
+    ? `/instance/model-providers/${id}/key-override`
+    : scope === 'workspace'
+      ? `/workspaces/${ref}/model-providers/${id}/key-override`
+      : scope === 'project'
+        ? `/projects/${ref}/model-providers/${id}/key-override`
+        : `/me/model-providers/${id}/key-override`
+  if (scope !== 'user') return path
+
+  const query = new URLSearchParams()
+  if (options?.projectId) query.set('project_id', options.projectId)
+  else if (options?.workspace) query.set('workspace', options.workspace)
+  const encoded = query.toString()
+  return encoded ? `${path}?${encoded}` : path
+}
+
 export const api = {
   register: (data: { email: string; password: string; display_name: string }) =>
     post<{ user: User }>('/auth/register', data),
@@ -385,6 +489,18 @@ export const api = {
     post<{ user: User }>('/auth/login', data),
   logout: () => post<{ ok: boolean }>('/auth/logout'),
   me: () => get<MeResponse>('/me'),
+
+  account: {
+    patch: (data: { preferred_agent: string }) =>
+      patch<{ user: User }>('/me', data),
+  },
+
+  secrets: {
+    list: () => get<{ secrets: UserSecret[] }>('/me/secrets'),
+    create: (data: { kind: SecretKind; token: string }) =>
+      post<{ secret: UserSecret; token: string }>('/me/secrets', data),
+    delete: (kind: SecretKind) => del<void>(`/me/secrets/${kind}`),
+  },
 
   pats: {
     list: () => get<{ pats: Pat[] }>('/pats'),
@@ -459,8 +575,8 @@ export const api = {
     },
     providers: {
       list: () => get<{ model_providers: ModelProvider[] }>('/instance/model-providers'),
-      create: (data: { name: string; slug: string; base_url: string; api_key: string; is_default?: boolean }) =>
-        post<{ model_provider: ModelProvider; api_key: string }>('/instance/model-providers', data),
+      create: (data: ProviderInput) =>
+        post<{ model_provider: ModelProvider; api_key?: string }>('/instance/model-providers', data),
     },
   },
 
@@ -594,13 +710,34 @@ export const api = {
   },
 
   providers: {
+    presets: {
+      list: () => get<{ presets: ModelProviderPreset[] }>('/model-provider-presets'),
+    },
     wsList: (ref: string) => get<{ model_providers: ModelProvider[] }>(`/workspaces/${ref}/model-providers`),
-    wsCreate: (ref: string, data: { name: string; slug: string; base_url: string; api_key: string; is_default?: boolean }) =>
-      post<{ model_provider: ModelProvider; api_key: string }>(`/workspaces/${ref}/model-providers`, data),
+    wsEffective: (ref: string) => get<{ model_providers: EffectiveModelProvider[] }>(`/workspaces/${ref}/model-providers/effective`),
+    wsCreate: (ref: string, data: ProviderInput) =>
+      post<{ model_provider: ModelProvider; api_key?: string }>(`/workspaces/${ref}/model-providers`, data),
+    projectList: (id: string) => get<{ model_providers: ModelProvider[] }>(`/projects/${id}/model-providers`),
+    projectEffective: (id: string) => get<{ model_providers: EffectiveModelProvider[] }>(`/projects/${id}/model-providers/effective`),
+    projectCreate: (id: string, data: ProviderInput) =>
+      post<{ model_provider: ModelProvider; api_key?: string }>(`/projects/${id}/model-providers`, data),
+    personalList: () => get<{ model_providers: ModelProvider[] }>('/me/model-providers'),
+    personalEffective: () => get<{ model_providers: EffectiveModelProvider[] }>('/me/model-providers/effective'),
+    personalCreate: (data: ProviderInput) =>
+      post<{ model_provider: ModelProvider; api_key?: string }>('/me/model-providers', data),
     get: (id: string) => get<{ model_provider: ModelProvider }>(`/model-providers/${id}`),
-    patch: (id: string, data: { name?: string; base_url?: string; api_key?: string; is_default?: boolean }) =>
+    patch: (id: string, data: { name?: string; base_url?: string; provider_type?: ProviderType; api_key?: string; is_default?: boolean }) =>
       patch<{ model_provider: ModelProvider; api_key?: string }>(`/model-providers/${id}`, data),
     delete: (id: string) => del<{ ok: boolean }>(`/model-providers/${id}`),
+    override: {
+      put: (scope: ProviderScope, id: string, data: ProviderKeyOverrideInput, options?: ProviderOverrideOptions) =>
+        put<{ model_provider: ModelProvider; override: ProviderKeyOverride; api_key?: string }>(
+          providerOverridePath(scope, id, options),
+          data,
+        ),
+      delete: (scope: ProviderScope, id: string, options?: ProviderOverrideOptions) =>
+        del<{ ok: boolean }>(providerOverridePath(scope, id, options)),
+    },
   },
 
   seeds: {

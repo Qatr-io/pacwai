@@ -6,14 +6,14 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/Qatr-io/pacwai/internal/domain"
 	"github.com/Qatr-io/pacwai/internal/models"
 	"github.com/Qatr-io/pacwai/internal/org"
 )
 
-// providerView adds api_key_set to the provider serialization. The
-// encrypted blob itself is json:"-" on the model, so the plaintext key
-// never travels; it is returned once at creation/rotation as a separate
-// top-level "api_key" field (PAT pattern).
+// providerView adds api_key_set to the local provider serialization. The
+// encrypted blob itself is json:"-" on the model, so plaintext keys never
+// travel in lists; a newly set key is returned once as a separate field.
 type providerView struct {
 	models.ModelProvider
 	APIKeySet bool `json:"api_key_set"`
@@ -23,117 +23,338 @@ func newProviderView(p *models.ModelProvider) providerView {
 	return providerView{ModelProvider: *p, APIKeySet: len(p.APIKeyEncrypted) > 0}
 }
 
-// providerAccess loads a provider and resolves the actor's rights on it.
-// Instance-level providers are invisible to non-instance-admins (404),
-// workspace-level ones to non-admins of the workspace (404).
+func writeProviderList(w http.ResponseWriter, providers []models.ModelProvider) {
+	views := make([]providerView, 0, len(providers))
+	for i := range providers {
+		views = append(views, newProviderView(&providers[i]))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"model_providers": views})
+}
+
+func writeEffectiveProviderList(w http.ResponseWriter, providers []models.EffectiveModelProvider) {
+	writeJSON(w, http.StatusOK, map[string]any{"model_providers": providers})
+}
+
+// providerRouteContext resolves a route's local scope and the context used for
+// inherited reads/overrides. canManageScope is deliberately separate from
+// context readability: a workspace member may read effective providers but
+// only a workspace admin may create or edit local workspace definitions.
+type providerRouteContext struct {
+	scope          models.ProviderScope
+	context        domain.ProviderContext
+	canManageScope bool
+}
+
+func (h *Handler) instanceProviderRouteContext(r *http.Request) providerRouteContext {
+	return providerRouteContext{
+		scope:          models.ProviderScope{},
+		context:        domain.ProviderContext{UserID: actorID(r)},
+		canManageScope: h.isInstanceAdmin(r),
+	}
+}
+
+func (h *Handler) workspaceProviderRouteContext(r *http.Request, ref string) (providerRouteContext, error) {
+	scope, err := h.resolveScope(r, ref)
+	if err != nil {
+		return providerRouteContext{}, err
+	}
+	id := scope.Workspace.ID
+	return providerRouteContext{
+		scope:          models.ProviderScope{WorkspaceID: &id},
+		context:        domain.ProviderContext{UserID: actorID(r), WorkspaceID: id},
+		canManageScope: scope.IsWSAdmin(),
+	}, nil
+}
+
+func (h *Handler) projectProviderRouteContext(r *http.Request, projectID string) (providerRouteContext, error) {
+	scope, pw, err := h.projectScope(r, projectID)
+	if err != nil {
+		return providerRouteContext{}, err
+	}
+	id := pw.Project.ID
+	return providerRouteContext{
+		scope: models.ProviderScope{ProjectID: &id},
+		context: domain.ProviderContext{
+			UserID: actorID(r), WorkspaceID: pw.Project.WorkspaceID, ProjectID: id,
+		},
+		canManageScope: canMaintainProject(scope, pw),
+	}, nil
+}
+
+// personalProviderRouteContext always targets the caller's user scope. Optional
+// workspace/project query parameters select the context in which inherited
+// definitions and personal key overrides are resolved.
+func (h *Handler) personalProviderRouteContext(r *http.Request) (providerRouteContext, error) {
+	userID := actorID(r)
+	route := providerRouteContext{
+		scope:          models.ProviderScope{OwnerUserID: &userID},
+		context:        domain.ProviderContext{UserID: userID},
+		canManageScope: true,
+	}
+	query := r.URL.Query()
+	if projectID := query.Get("project_id"); projectID != "" {
+		project, err := h.projectProviderRouteContext(r, projectID)
+		if err != nil {
+			return providerRouteContext{}, err
+		}
+		route.context = project.context
+		return route, nil
+	}
+	if ref := query.Get("workspace"); ref != "" {
+		workspace, err := h.workspaceProviderRouteContext(r, ref)
+		if err != nil {
+			return providerRouteContext{}, err
+		}
+		route.context = workspace.context
+	}
+	return route, nil
+}
+
+func (h *Handler) providerRouteContextFor(r *http.Request, scopeName string) (providerRouteContext, error) {
+	switch scopeName {
+	case models.ProviderScopeInstance:
+		return h.instanceProviderRouteContext(r), nil
+	case models.ProviderScopeWorkspace:
+		return h.workspaceProviderRouteContext(r, chi.URLParam(r, "ref"))
+	case models.ProviderScopeProject:
+		return h.projectProviderRouteContext(r, chi.URLParam(r, "id"))
+	case models.ProviderScopeUser:
+		return h.personalProviderRouteContext(r)
+	default:
+		return providerRouteContext{}, org.ErrInvalidf("invalid provider scope")
+	}
+}
+
+// providerAccess loads a provider and resolves whether the actor may administer
+// its exact local scope. Child scopes cannot edit an inherited definition.
 func (h *Handler) providerAccess(r *http.Request, id string) (*models.ModelProvider, bool, error) {
 	p, err := h.dom.GetModelProvider(r.Context(), id)
 	if err != nil {
 		return nil, false, err
 	}
-	if p.WorkspaceID != nil {
+	switch {
+	case p.WorkspaceID != nil:
 		scope, err := h.resolveScope(r, *p.WorkspaceID)
 		if err != nil {
 			return nil, false, err
 		}
 		return p, scope.IsWSAdmin(), nil
+	case p.ProjectID != nil:
+		scope, pw, err := h.projectScope(r, *p.ProjectID)
+		if err != nil {
+			return nil, false, err
+		}
+		return p, canMaintainProject(scope, pw), nil
+	case p.OwnerUserID != nil:
+		if *p.OwnerUserID != actorID(r) {
+			return nil, false, org.ErrNotFoundf("model provider not found")
+		}
+		return p, true, nil
+	default:
+		if !h.isInstanceAdmin(r) {
+			return nil, false, org.ErrNotFoundf("model provider not found")
+		}
+		return p, true, nil
 	}
-	if !h.isInstanceAdmin(r) {
-		return nil, false, org.ErrNotFoundf("model provider not found")
-	}
-	return p, true, nil
 }
 
-// ---------- scope-anchored lists/creates ----------
+// ---------- scope-anchored local lists/creates ----------
 
-// ListWSModelProviders lists the workspace's model providers (ws admins).
 func (h *Handler) ListWSModelProviders(w http.ResponseWriter, r *http.Request) {
-	scope, err := h.resolveScope(r, chi.URLParam(r, "ref"))
+	route, err := h.workspaceProviderRouteContext(r, chi.URLParam(r, "ref"))
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	if !scope.IsWSAdmin() {
+	if !route.canManageScope {
 		writeErr(w, org.ErrForbiddenf("workspace admin required"))
 		return
 	}
-	providers, err := h.dom.ListModelProviders(r.Context(), scope.Workspace.ID)
+	providers, err := h.dom.ListModelProvidersInScope(r.Context(), route.scope)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	views := make([]providerView, 0, len(providers))
-	for i := range providers {
-		views = append(views, newProviderView(&providers[i]))
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"model_providers": views})
+	writeProviderList(w, providers)
 }
 
-// InstanceListModelProviders lists instance-level providers (instance admin).
 func (h *Handler) InstanceListModelProviders(w http.ResponseWriter, r *http.Request) {
-	providers, err := h.dom.ListModelProviders(r.Context(), "")
+	route := h.instanceProviderRouteContext(r)
+	if !route.canManageScope {
+		writeErr(w, org.ErrForbiddenf("instance admin required"))
+		return
+	}
+	providers, err := h.dom.ListModelProvidersInScope(r.Context(), route.scope)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	views := make([]providerView, 0, len(providers))
-	for i := range providers {
-		views = append(views, newProviderView(&providers[i]))
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"model_providers": views})
+	writeProviderList(w, providers)
 }
+
+func (h *Handler) ListProjectModelProviders(w http.ResponseWriter, r *http.Request) {
+	route, err := h.projectProviderRouteContext(r, chi.URLParam(r, "id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if !route.canManageScope {
+		writeErr(w, org.ErrForbiddenf("project maintainer required"))
+		return
+	}
+	providers, err := h.dom.ListModelProvidersInScope(r.Context(), route.scope)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeProviderList(w, providers)
+}
+
+func (h *Handler) ListMyModelProviders(w http.ResponseWriter, r *http.Request) {
+	route, err := h.personalProviderRouteContext(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	providers, err := h.dom.ListModelProvidersInScope(r.Context(), route.scope)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeProviderList(w, providers)
+}
+
+// ---------- effective, sanitized views ----------
+
+func (h *Handler) ListWSEffectiveModelProviders(w http.ResponseWriter, r *http.Request) {
+	route, err := h.workspaceProviderRouteContext(r, chi.URLParam(r, "ref"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	providers, err := h.dom.ListEffectiveModelProviders(r.Context(), route.context)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeEffectiveProviderList(w, providers)
+}
+
+func (h *Handler) ListProjectEffectiveModelProviders(w http.ResponseWriter, r *http.Request) {
+	route, err := h.projectProviderRouteContext(r, chi.URLParam(r, "id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	providers, err := h.dom.ListEffectiveModelProviders(r.Context(), route.context)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeEffectiveProviderList(w, providers)
+}
+
+func (h *Handler) ListMyEffectiveModelProviders(w http.ResponseWriter, r *http.Request) {
+	route, err := h.personalProviderRouteContext(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	providers, err := h.dom.ListEffectiveModelProviders(r.Context(), route.context)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeEffectiveProviderList(w, providers)
+}
+
+// ListProviderPresets returns public, keyless starting configurations.
+func (h *Handler) ListProviderPresets(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"presets": domain.ListProviderPresets()})
+}
+
+// ---------- create ----------
 
 type createModelProviderReq struct {
-	Name      string `json:"name"`
-	Slug      string `json:"slug"`
-	BaseURL   string `json:"base_url"`
-	APIKey    string `json:"api_key"`
-	IsDefault bool   `json:"is_default"`
+	Preset       string `json:"preset"`
+	Name         string `json:"name"`
+	Slug         string `json:"slug"`
+	BaseURL      string `json:"base_url"`
+	ProviderType string `json:"provider_type"`
+	APIKey       string `json:"api_key"`
+	IsDefault    bool   `json:"is_default"`
 }
 
-func (h *Handler) createModelProvider(w http.ResponseWriter, r *http.Request, wsID string) {
+func (h *Handler) createModelProvider(w http.ResponseWriter, r *http.Request, scope models.ProviderScope) {
 	var req createModelProviderReq
 	if err := decodeJSON(r, &req); err != nil {
 		writeErr(w, err)
 		return
 	}
-	p, err := h.dom.CreateModelProvider(r.Context(), wsID,
-		strings.TrimSpace(req.Name), req.Slug, strings.TrimSpace(req.BaseURL),
-		req.APIKey, req.IsDefault, actorID(r))
+	p, err := h.dom.CreateModelProviderInScope(r.Context(), scope, domain.CreateModelProviderInput{
+		Preset: req.Preset, Name: strings.TrimSpace(req.Name), Slug: req.Slug,
+		BaseURL: strings.TrimSpace(req.BaseURL), ProviderType: req.ProviderType, APIKey: req.APIKey, IsDefault: req.IsDefault,
+	}, actorID(r))
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	// The plaintext key is shown exactly once, here (PAT pattern).
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"model_provider": newProviderView(p),
-		"api_key":        req.APIKey,
-	})
+	resp := map[string]any{"model_provider": newProviderView(p)}
+	if req.APIKey != "" {
+		resp["api_key"] = req.APIKey
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }
 
-// CreateWSModelProvider creates a workspace-level provider (ws admin).
 func (h *Handler) CreateWSModelProvider(w http.ResponseWriter, r *http.Request) {
-	scope, err := h.resolveScope(r, chi.URLParam(r, "ref"))
+	route, err := h.workspaceProviderRouteContext(r, chi.URLParam(r, "ref"))
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	if !scope.IsWSAdmin() {
+	if !route.canManageScope {
 		writeErr(w, org.ErrForbiddenf("workspace admin required"))
 		return
 	}
-	h.createModelProvider(w, r, scope.Workspace.ID)
+	h.createModelProvider(w, r, route.scope)
 }
 
-// InstanceCreateModelProvider creates an instance-level provider (instance admin).
 func (h *Handler) InstanceCreateModelProvider(w http.ResponseWriter, r *http.Request) {
-	h.createModelProvider(w, r, "")
+	route := h.instanceProviderRouteContext(r)
+	if !route.canManageScope {
+		writeErr(w, org.ErrForbiddenf("instance admin required"))
+		return
+	}
+	h.createModelProvider(w, r, route.scope)
 }
 
-// ---------- provider-anchored ----------
+func (h *Handler) CreateProjectModelProvider(w http.ResponseWriter, r *http.Request) {
+	route, err := h.projectProviderRouteContext(r, chi.URLParam(r, "id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if !route.canManageScope {
+		writeErr(w, org.ErrForbiddenf("project maintainer required"))
+		return
+	}
+	h.createModelProvider(w, r, route.scope)
+}
 
-// GetModelProvider returns a provider the actor may see (never the key).
+func (h *Handler) CreateMyModelProvider(w http.ResponseWriter, r *http.Request) {
+	route, err := h.personalProviderRouteContext(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	h.createModelProvider(w, r, route.scope)
+}
+
+// ---------- provider-anchored read/edit/delete ----------
+
 func (h *Handler) GetModelProvider(w http.ResponseWriter, r *http.Request) {
+	// Reads share the visibility matrix with writes; only the write handlers
+	// enforce the returned can-manage boolean.
 	p, _, err := h.providerAccess(r, chi.URLParam(r, "id"))
 	if err != nil {
 		writeErr(w, err)
@@ -143,14 +364,13 @@ func (h *Handler) GetModelProvider(w http.ResponseWriter, r *http.Request) {
 }
 
 type patchModelProviderReq struct {
-	Name      *string `json:"name"`
-	BaseURL   *string `json:"base_url"`
-	APIKey    *string `json:"api_key"`
-	IsDefault *bool   `json:"is_default"`
+	Name         *string `json:"name"`
+	BaseURL      *string `json:"base_url"`
+	ProviderType *string `json:"provider_type"`
+	APIKey       *string `json:"api_key"`
+	IsDefault    *bool   `json:"is_default"`
 }
 
-// PatchModelProvider updates a provider; api_key rotation returns the new
-// plaintext key once (admin of its scope).
 func (h *Handler) PatchModelProvider(w http.ResponseWriter, r *http.Request) {
 	p, can, err := h.providerAccess(r, chi.URLParam(r, "id"))
 	if err != nil {
@@ -174,19 +394,18 @@ func (h *Handler) PatchModelProvider(w http.ResponseWriter, r *http.Request) {
 		trimmed := strings.TrimSpace(*req.BaseURL)
 		req.BaseURL = &trimmed
 	}
-	updated, err := h.dom.PatchModelProvider(r.Context(), p.ID, req.Name, req.BaseURL, req.APIKey, req.IsDefault)
+	updated, err := h.dom.PatchModelProviderInScope(r.Context(), p.ID, req.Name, req.BaseURL, req.ProviderType, req.APIKey, req.IsDefault)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
 	resp := map[string]any{"model_provider": newProviderView(updated)}
-	if req.APIKey != nil {
+	if req.APIKey != nil && *req.APIKey != "" {
 		resp["api_key"] = *req.APIKey
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// DeleteModelProvider removes a provider (admin of its scope).
 func (h *Handler) DeleteModelProvider(w http.ResponseWriter, r *http.Request) {
 	p, can, err := h.providerAccess(r, chi.URLParam(r, "id"))
 	if err != nil {
@@ -202,4 +421,109 @@ func (h *Handler) DeleteModelProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ---------- provider-id-bound key overrides ----------
+
+type keyOverrideView struct {
+	ProviderID  string  `json:"provider_id"`
+	WorkspaceID *string `json:"workspace_id,omitempty"`
+	ProjectID   *string `json:"project_id,omitempty"`
+	OwnerUserID *string `json:"owner_user_id,omitempty"`
+	Cleared     bool    `json:"cleared"`
+	APIKeySet   bool    `json:"api_key_set"`
+}
+
+func newKeyOverrideView(o *models.ModelProviderKeyOverride) keyOverrideView {
+	return keyOverrideView{
+		ProviderID: o.ProviderID, WorkspaceID: o.WorkspaceID, ProjectID: o.ProjectID, OwnerUserID: o.OwnerUserID,
+		Cleared: o.Cleared, APIKeySet: len(o.APIKeyEncrypted) > 0,
+	}
+}
+
+type putKeyOverrideReq struct {
+	APIKey  *string `json:"api_key"`
+	Cleared bool    `json:"cleared"`
+}
+
+// authorizeOverride checks both the route's write gate and that the provider
+// is visible in the exact context. The targeted lookup prevents cross-tenant
+// overrides and avoids loading every encrypted key blob in the catalog.
+func (h *Handler) authorizeOverride(r *http.Request, route providerRouteContext, providerID string) (*models.ModelProvider, error) {
+	if !route.canManageScope {
+		return nil, org.ErrForbiddenf("provider scope admin required")
+	}
+	return h.dom.GetModelProviderInContext(r.Context(), providerID, route.context)
+}
+
+func (h *Handler) putKeyOverride(w http.ResponseWriter, r *http.Request, scopeName string) {
+	route, err := h.providerRouteContextFor(r, scopeName)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	providerID := chi.URLParam(r, "providerId")
+	p, err := h.authorizeOverride(r, route, providerID)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	var req putKeyOverrideReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	o, err := h.dom.UpsertModelProviderKeyOverride(r.Context(), providerID, route.scope, req.APIKey, req.Cleared)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	resp := map[string]any{"model_provider": newProviderView(p), "override": newKeyOverrideView(o)}
+	if req.APIKey != nil && *req.APIKey != "" {
+		resp["api_key"] = *req.APIKey
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *Handler) deleteKeyOverride(w http.ResponseWriter, r *http.Request, scopeName string) {
+	route, err := h.providerRouteContextFor(r, scopeName)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	providerID := chi.URLParam(r, "providerId")
+	if _, err := h.authorizeOverride(r, route, providerID); err != nil {
+		writeErr(w, err)
+		return
+	}
+	if err := h.dom.DeleteModelProviderKeyOverride(r.Context(), providerID, route.scope); err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (h *Handler) PutInstanceKeyOverride(w http.ResponseWriter, r *http.Request) {
+	h.putKeyOverride(w, r, models.ProviderScopeInstance)
+}
+func (h *Handler) DeleteInstanceKeyOverride(w http.ResponseWriter, r *http.Request) {
+	h.deleteKeyOverride(w, r, models.ProviderScopeInstance)
+}
+func (h *Handler) PutWSKeyOverride(w http.ResponseWriter, r *http.Request) {
+	h.putKeyOverride(w, r, models.ProviderScopeWorkspace)
+}
+func (h *Handler) DeleteWSKeyOverride(w http.ResponseWriter, r *http.Request) {
+	h.deleteKeyOverride(w, r, models.ProviderScopeWorkspace)
+}
+func (h *Handler) PutProjectKeyOverride(w http.ResponseWriter, r *http.Request) {
+	h.putKeyOverride(w, r, models.ProviderScopeProject)
+}
+func (h *Handler) DeleteProjectKeyOverride(w http.ResponseWriter, r *http.Request) {
+	h.deleteKeyOverride(w, r, models.ProviderScopeProject)
+}
+func (h *Handler) PutMyKeyOverride(w http.ResponseWriter, r *http.Request) {
+	h.putKeyOverride(w, r, models.ProviderScopeUser)
+}
+func (h *Handler) DeleteMyKeyOverride(w http.ResponseWriter, r *http.Request) {
+	h.deleteKeyOverride(w, r, models.ProviderScopeUser)
 }

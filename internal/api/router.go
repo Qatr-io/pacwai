@@ -29,6 +29,7 @@ func (h *Handler) Routes() http.Handler {
 			r.Use(h.auth.Middleware, h.loadActor)
 
 			r.Post("/auth/logout", h.Logout)
+			r.Get("/model-provider-presets", h.ListProviderPresets)
 
 			// The IDE has two independent credentials: the normal login
 			// middleware above and the per-session cookie checked here. Both
@@ -58,6 +59,10 @@ func (h *Handler) Routes() http.Handler {
 				r.Route("/model-providers", func(r chi.Router) {
 					r.Get("/", h.InstanceListModelProviders)
 					r.Post("/", h.InstanceCreateModelProvider)
+					r.Route("/{providerId}/key-override", func(r chi.Router) {
+						r.Put("/", h.PutInstanceKeyOverride)
+						r.Delete("/", h.DeleteInstanceKeyOverride)
+					})
 				})
 			})
 
@@ -85,6 +90,11 @@ func (h *Handler) Routes() http.Handler {
 				r.Route("/model-providers", func(r chi.Router) {
 					r.Get("/", h.ListWSModelProviders)
 					r.Post("/", h.CreateWSModelProvider)
+					r.Get("/effective", h.ListWSEffectiveModelProviders)
+					r.Route("/{providerId}/key-override", func(r chi.Router) {
+						r.Put("/", h.PutWSKeyOverride)
+						r.Delete("/", h.DeleteWSKeyOverride)
+					})
 				})
 				r.Route("/repos", func(r chi.Router) {
 					r.Get("/", h.ListWSRepos)
@@ -120,6 +130,7 @@ func (h *Handler) Routes() http.Handler {
 
 			r.Route("/me", func(r chi.Router) {
 				r.Get("/", h.Me)
+				r.Patch("/", h.PatchMyPreferences)
 				r.Route("/agents", func(r chi.Router) {
 					r.Get("/", h.ListPersonalAgents)
 					r.Post("/", h.CreatePersonalAgent)
@@ -132,6 +143,15 @@ func (h *Handler) Routes() http.Handler {
 					r.Get("/", h.ListMySecrets)
 					r.Post("/", h.CreateMySecret)
 					r.Delete("/{kind}", h.DeleteMySecret)
+				})
+				r.Route("/model-providers", func(r chi.Router) {
+					r.Get("/", h.ListMyModelProviders)
+					r.Post("/", h.CreateMyModelProvider)
+					r.Get("/effective", h.ListMyEffectiveModelProviders)
+					r.Route("/{providerId}/key-override", func(r chi.Router) {
+						r.Put("/", h.PutMyKeyOverride)
+						r.Delete("/", h.DeleteMyKeyOverride)
+					})
 				})
 				r.Route("/vscode-profile", func(r chi.Router) {
 					r.Get("/", h.GetMyVSCodeProfile)
@@ -193,6 +213,15 @@ func (h *Handler) Routes() http.Handler {
 					r.Post("/", h.AddProjectMember)
 					r.Patch("/{userId}", h.PatchProjectMember)
 					r.Delete("/{userId}", h.RemoveProjectMember)
+				})
+				r.Route("/model-providers", func(r chi.Router) {
+					r.Get("/", h.ListProjectModelProviders)
+					r.Post("/", h.CreateProjectModelProvider)
+					r.Get("/effective", h.ListProjectEffectiveModelProviders)
+					r.Route("/{providerId}/key-override", func(r chi.Router) {
+						r.Put("/", h.PutProjectKeyOverride)
+						r.Delete("/", h.DeleteProjectKeyOverride)
+					})
 				})
 				r.Route("/policy-definitions/{pldId}", func(r chi.Router) {
 					r.Route("/stages", func(r chi.Router) {

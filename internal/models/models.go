@@ -19,9 +19,12 @@ const (
 
 	UserStatusActive    = "active"
 	UserStatusSuspended = "suspended"
-	WSStatusActive      = "active"
-	WSStatusSuspended   = "suspended"
-	WSStatusArchived    = "archived"
+
+	PreferredAgentOpenCode = "opencode"
+
+	WSStatusActive    = "active"
+	WSStatusSuspended = "suspended"
+	WSStatusArchived  = "archived"
 )
 
 func newID(prefix string) string {
@@ -50,12 +53,13 @@ func NewSsoBindingID() string { return newID("sgb") }
 // User is an instance-level account. The personal domain (PATs, personal
 // keys/agents/skills) lives on the user, not on any workspace.
 type User struct {
-	ID          string `json:"id"`
-	Email       string `json:"email"`
-	DisplayName string `json:"display_name"`
-	OrgRole     string `json:"org_role"`
-	Status      string `json:"status"`
-	CreatedAt   any    `json:"created_at"`
+	ID             string `json:"id"`
+	Email          string `json:"email"`
+	DisplayName    string `json:"display_name"`
+	OrgRole        string `json:"org_role"`
+	Status         string `json:"status"`
+	PreferredAgent string `json:"preferred_agent"`
+	CreatedAt      any    `json:"created_at"`
 
 	// PasswordHash is never serialized; it is only carried by queries that
 	// need to verify credentials (login).

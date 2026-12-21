@@ -41,6 +41,49 @@ func validSecretKind(kind string) bool {
 	return kind == models.SecretKindGit || kind == models.SecretKindProvider
 }
 
+// validatePreferredAgent is the allow-list for the coding runtime stored on
+// the account. Keep this check in the domain: the value is later handed to
+// the session runner and must never be an arbitrary string from the browser.
+func validatePreferredAgent(agent string) error {
+	if agent != models.PreferredAgentOpenCode {
+		return org.ErrInvalidf("preferred_agent must be %q", models.PreferredAgentOpenCode)
+	}
+	return nil
+}
+
+// SetPreferredAgent updates only the caller's account preference. The
+// handler supplies actorID; no client-provided user ID is accepted.
+func (s *Service) SetPreferredAgent(ctx context.Context, userID, agent string) error {
+	if err := validatePreferredAgent(agent); err != nil {
+		return err
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE users SET preferred_agent=$2, updated_at=now() WHERE id=$1`, userID, agent)
+	if err != nil {
+		return fmt.Errorf("set preferred agent: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return org.ErrNotFoundf("user not found")
+	}
+	return nil
+}
+
+// getPreferredAgent resolves the runtime used for a new session launch.
+func (s *Service) getPreferredAgent(ctx context.Context, userID string) (string, error) {
+	var agent string
+	err := s.pool.QueryRow(ctx, `SELECT preferred_agent FROM users WHERE id=$1`, userID).Scan(&agent)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", org.ErrNotFoundf("user not found")
+	}
+	if err != nil {
+		return "", err
+	}
+	if err := validatePreferredAgent(agent); err != nil {
+		return "", fmt.Errorf("stored account preference: %w", err)
+	}
+	return agent, nil
+}
+
 // CreateUserSecret stores one of the user's credentials, encrypted at
 // rest. The plaintext is the caller's own token (echoed once by the
 // handler); a second secret of the same kind conflicts — revoke (delete)
@@ -552,6 +595,10 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 	if err != nil {
 		return nil, err
 	}
+	preferredAgent, err := s.getPreferredAgent(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
 	gitToken, err := s.getDecryptedSecret(ctx, userID, models.SecretKindGit)
 	if err != nil {
 		return nil, err
@@ -565,11 +612,12 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 		ref = *sess.Ref
 	}
 	ns, pod, err := s.sessionRunner.StartSession(ctx, runner.SessionRequest{
-		SessionID:     sess.ID,
-		WorkspaceSlug: slug,
-		GitToken:      gitToken,
-		ProviderToken: providerToken,
-		Ref:           ref,
+		SessionID:      sess.ID,
+		WorkspaceSlug:  slug,
+		GitToken:       gitToken,
+		ProviderToken:  providerToken,
+		PreferredAgent: preferredAgent,
+		Ref:            ref,
 	})
 	if err != nil {
 		// Record the failure so the session is observably 'error'

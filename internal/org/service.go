@@ -39,16 +39,17 @@ type Team = models.Team
 // CreateUser inserts a user (bootstrap: first user becomes instance admin).
 func (s *Service) CreateUser(ctx context.Context, email, passwordHash, displayName, orgRole string, createdByID *string) (*User, error) {
 	u := &User{
-		ID:          models.NewUserID(),
-		Email:       email,
-		DisplayName: displayName,
-		OrgRole:     orgRole,
-		Status:      models.UserStatusActive,
+		ID:             models.NewUserID(),
+		Email:          email,
+		DisplayName:    displayName,
+		OrgRole:        orgRole,
+		Status:         models.UserStatusActive,
+		PreferredAgent: models.PreferredAgentOpenCode,
 	}
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO users (id, email, password_hash, display_name, org_role, created_by)
-		VALUES ($1,$2,$3,$4,$5,$6)`,
-		u.ID, email, passwordHash, displayName, orgRole, createdByID)
+		INSERT INTO users (id, email, password_hash, display_name, org_role, preferred_agent, created_by)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+		u.ID, email, passwordHash, displayName, orgRole, u.PreferredAgent, createdByID)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return nil, ErrConflict.newf("email %q already registered", email)
@@ -69,9 +70,9 @@ func (s *Service) IsInstanceEmpty(ctx context.Context) (bool, error) {
 func (s *Service) GetUser(ctx context.Context, id string) (*User, error) {
 	var u User
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, email, display_name, org_role, status, created_at
+		SELECT id, email, display_name, org_role, status, preferred_agent, created_at
 		FROM users WHERE id=$1`, id).
-		Scan(&u.ID, &u.Email, &u.DisplayName, &u.OrgRole, &u.Status, &u.CreatedAt)
+		Scan(&u.ID, &u.Email, &u.DisplayName, &u.OrgRole, &u.Status, &u.PreferredAgent, &u.CreatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound.newf("user not found")
@@ -86,9 +87,9 @@ func (s *Service) GetUser(ctx context.Context, id string) (*User, error) {
 func (s *Service) GetUserByEmail(ctx context.Context, email string) (*User, error) {
 	var u User
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, email, password_hash, display_name, org_role, status, created_at
+		SELECT id, email, password_hash, display_name, org_role, status, preferred_agent, created_at
 		FROM users WHERE email=$1`, email).
-		Scan(&u.ID, &u.Email, &u.PasswordHash, &u.DisplayName, &u.OrgRole, &u.Status, &u.CreatedAt)
+		Scan(&u.ID, &u.Email, &u.PasswordHash, &u.DisplayName, &u.OrgRole, &u.Status, &u.PreferredAgent, &u.CreatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound.newf("no user with email %q", email)
@@ -101,7 +102,7 @@ func (s *Service) GetUserByEmail(ctx context.Context, email string) (*User, erro
 // ListUsers returns all users (instance admin).
 func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, email, display_name, org_role, status, created_at
+		SELECT id, email, display_name, org_role, status, preferred_agent, created_at
 		FROM users ORDER BY created_at, id`)
 	if err != nil {
 		return nil, err
@@ -110,7 +111,7 @@ func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
 	out := []User{}
 	for rows.Next() {
 		var u User
-		if err := rows.Scan(&u.ID, &u.Email, &u.DisplayName, &u.OrgRole, &u.Status, &u.CreatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.Email, &u.DisplayName, &u.OrgRole, &u.Status, &u.PreferredAgent, &u.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, u)

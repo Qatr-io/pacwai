@@ -9,6 +9,20 @@ if [ -z "${PACWAI_SESSION_ID:-}" ]; then
   exit 1
 fi
 
+# This image contains OpenCode only. Consume the account preference here as
+# a fail-closed runtime contract rather than silently ignoring an unknown
+# value. Keep this allow-list in sync with migration 0012 and the domain
+# validator when another runtime is added.
+case "${PACWAI_PREFERRED_AGENT:-opencode}" in
+  opencode)
+    export PACWAI_PREFERRED_AGENT=opencode
+    ;;
+  *)
+    printf 'unsupported preferred agent: %s\n' "$PACWAI_PREFERRED_AGENT" >&2
+    exit 1
+    ;;
+esac
+
 export HOME=/workspace
 export XDG_CONFIG_HOME=/workspace/.config
 export XDG_DATA_HOME=/workspace/.local/share
