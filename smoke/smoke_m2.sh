@@ -780,6 +780,119 @@ else
   sql "DELETE FROM run_event WHERE run_id='$GHOST'; DELETE FROM run WHERE id='$GHOST'"
 fi
 
+# ================================================================ S11: agent sessions
+#
+# Interactive agent sessions (owner-only), the user's own credentials
+# (user_secret, encrypted at rest) and the VS Code profile. Pure API for
+# the core matrix; one SQL check pins the at-rest encryption.
+
+echo "== S11: agent sessions =="
+
+# --- setup: bob joins the project (sees the project, never ada's sessions) ---
+C=$(code -b "$A" -H "$J" -d '{"email":"bob@example.com","role":"developer"}' $B/projects/$PRJID/members)
+{ [ "$C" = 201 ] || [ "$C" = 409 ]; } && ck y y "bob in project (201/409)" || ck y n "bob project member: $C"
+
+# --- user secrets: token returned once, never in lists ---
+R=$(curl -s -b "$A" -H "$J" -d '{"kind":"git","token":"ghp_aduTOKEN"}' $B/me/secrets)
+echo "$R" | grep -q '"token":"ghp_aduTOKEN"' && ck y y "secret create: token returned once" || ck y n "secret create: $R"
+echo "$R" | grep -q '"kind":"git"' && ck y y "secret create: kind git" || ck y n "secret kind git"
+R=$(curl -s -b "$A" $B/me/secrets)
+echo "$R" | grep -q 'ghp_aduTOKEN' && ck n n "secret list leaks token" || ck y y "secret list never contains token"
+echo "$R" | grep -qi 'encrypt' && ck n n "secret list leaks blob field" || ck y y "secret list no blob field"
+ck 1 "$(echo "$R" | grep -o '"kind":"git"' | wc -l)" "secret list: exactly one git secret"
+ck 0 "$(curl -s -b "$BO" $B/me/secrets | grep -o '"kind"' | wc -l)" "bob sees no secrets (isolation)"
+ck 409 "$(code -b "$A" -H "$J" -d '{"kind":"git","token":"other"}' $B/me/secrets)" "duplicate secret kind 409"
+ck 422 "$(code -b "$A" -H "$J" -d '{"kind":"svn","token":"x"}' $B/me/secrets)" "invalid secret kind 422"
+ck 422 "$(code -b "$A" -H "$J" -d '{"kind":"git","token":""}' $B/me/secrets)" "empty secret token 422"
+ck 201 "$(code -b "$A" -H "$J" -d '{"kind":"provider","token":"prov-tok"}' $B/me/secrets)" "provider secret created"
+ck 204 "$(code -b "$A" -X DELETE $B/me/secrets/provider)" "provider secret revoked"
+ck 404 "$(code -b "$A" -X DELETE $B/me/secrets/provider)" "revoke missing secret 404"
+# at-rest encryption: the stored blob is not the plaintext token
+ck 1 "$(sqlq "SELECT count(*) FROM user_secret us JOIN users u ON u.id=us.user_id WHERE u.email='ada@example.com' AND us.kind='git' AND encode(us.token_encrypted,'escape') NOT LIKE '%ghp_aduTOKEN%'")" "git token stored encrypted (not plaintext)"
+
+# --- VS Code profile: lazy default + upsert + per-user isolation ---
+R=$(curl -s -b "$A" $B/me/vscode-profile)
+echo "$R" | grep -q '"extensions":\[\]' && ck y y "profile lazy default: empty extensions" || ck y n "profile default: $R"
+echo "$R" | grep -q '"settings":{}' && ck y y "profile lazy default: empty settings" || ck y n "profile default settings"
+R=$(curl -s -b "$A" -H "$J" -d '{"extensions":["ms-python.python","eamodio.gitlens"],"settings":{"editor.fontSize":14}}' -X PUT $B/me/vscode-profile)
+echo "$R" | grep -q 'ms-python.python' && ck y y "profile put: extensions persisted" || ck y n "profile put: $R"
+R=$(curl -s -b "$A" $B/me/vscode-profile)
+echo "$R" | grep -q 'eamodio.gitlens' && ck y y "profile get reflects update" || ck y n "profile get"
+curl -s -b "$BO" -H "$J" -d '{"extensions":["bob-ext"],"settings":{}}' -X PUT $B/me/vscode-profile >/dev/null
+R=$(curl -s -b "$BO" $B/me/vscode-profile)
+echo "$R" | grep -q 'bob-ext' && ck y y "bob profile stored" || ck y n "bob profile"
+echo "$R" | grep -q 'ms-python' && ck n n "bob profile leaks ada extensions" || ck y y "bob profile isolated"
+
+# --- agent sessions: CRUD + owner-only isolation ---
+R=$(curl -s -b "$A" -H "$J" -d '{"title":"Ada session"}' $B/projects/$PRJID/agent-sessions)
+SES_A=$(echo "$R" | grep -o '"id":"ses_[^"]*"' | head -1 | cut -d'"' -f4)
+[ -n "$SES_A" ] && ck y y "ada creates session" || ck y n "create session: $R"
+echo "$R" | grep -q '"status":"created"' && ck y y "session starts created" || ck y n "session status: $R"
+R=$(curl -s -b "$BO" -H "$J" -d '{"title":"Bob session"}' $B/projects/$PRJID/agent-sessions)
+SES_B=$(echo "$R" | grep -o '"id":"ses_[^"]*"' | head -1 | cut -d'"' -f4)
+[ -n "$SES_B" ] && ck y y "bob creates session" || ck y n "bob create: $R"
+# owner isolation: a project member cannot touch another user's session
+ck 404 "$(code -b "$BO" $B/projects/$PRJID/agent-sessions/$SES_A)" "bob gets ada session -> 404"
+ck 404 "$(code -b "$BO" -X PATCH -H "$J" -d '{"title":"x"}' $B/projects/$PRJID/agent-sessions/$SES_A)" "bob patches ada session -> 404"
+ck 404 "$(code -b "$BO" -X POST $B/projects/$PRJID/agent-sessions/$SES_A/stop)" "bob stops ada session -> 404"
+ck 404 "$(code -b "$BO" -X DELETE $B/projects/$PRJID/agent-sessions/$SES_A)" "bob deletes ada session -> 404"
+# ...and the maintainer is not exempt either
+ck 404 "$(code -b "$A" $B/projects/$PRJID/agent-sessions/$SES_B)" "ada (maintainer) gets bob session -> 404"
+# lists are per-owner
+R=$(curl -s -b "$A" $B/projects/$PRJID/agent-sessions)
+echo "$R" | grep -q "$SES_A" && ck y y "ada list includes her session" || ck y n "ada list"
+echo "$R" | grep -q "$SES_B" && ck n n "ada list leaks bob session" || ck y y "ada list excludes bob session"
+R=$(curl -s -b "$BO" $B/projects/$PRJID/agent-sessions)
+echo "$R" | grep -q "$SES_B" && ck y y "bob list includes his session" || ck y n "bob list"
+echo "$R" | grep -q "$SES_A" && ck n n "bob list leaks ada session" || ck y y "bob list excludes ada session"
+ck 200 "$(code -b "$A" $B/projects/$PRJID/agent-sessions/$SES_A)" "ada gets her session"
+# patch title + saved, then the saved_only filter
+R=$(curl -s -b "$A" -H "$J" -d '{"title":"Ada session v2","saved":true}' -X PATCH $B/projects/$PRJID/agent-sessions/$SES_A)
+echo "$R" | grep -q '"title":"Ada session v2"' && ck y y "patch title" || ck y n "patch title: $R"
+echo "$R" | grep -q '"saved":true' && ck y y "patch saved" || ck y n "patch saved: $R"
+ck 1 "$(curl -s -b "$A" "$B/projects/$PRJID/agent-sessions?saved_only=true" | grep -o "$SES_A" | wc -l)" "saved_only includes ada saved session"
+ck 0 "$(curl -s -b "$A" "$B/projects/$PRJID/agent-sessions?saved_only=true" | grep -o "$SES_B" | wc -l)" "saved_only excludes (ada never sees bob)"
+# limit bounds the page
+ck 1 "$(curl -s -b "$A" "$B/projects/$PRJID/agent-sessions?limit=1" | grep -o '"id":"ses_[^"]*"' | wc -l)" "limit=1 returns one session"
+ck 422 "$(code -b "$A" "$B/projects/$PRJID/agent-sessions?limit=0")" "limit=0 -> 422 (no silent default)"
+ck 422 "$(code -b "$A" "$B/projects/$PRJID/agent-sessions?limit=101")" "limit=101 -> 422"
+# stop -> stopped, idempotent
+R=$(curl -s -b "$A" -X POST $B/projects/$PRJID/agent-sessions/$SES_A/stop)
+echo "$R" | grep -q '"status":"stopped"' && ck y y "stop -> status stopped" || ck y n "stop: $R"
+ck 200 "$(code -b "$A" -X POST $B/projects/$PRJID/agent-sessions/$SES_A/stop)" "stop is idempotent"
+# delete: cross-user 404, own 204, then 404
+ck 404 "$(code -b "$A" -X DELETE $B/projects/$PRJID/agent-sessions/$SES_B)" "ada deletes bob session -> 404"
+ck 204 "$(code -b "$A" -X DELETE $B/projects/$PRJID/agent-sessions/$SES_A)" "ada deletes her session"
+ck 404 "$(code -b "$A" $B/projects/$PRJID/agent-sessions/$SES_A)" "get deleted session -> 404"
+ck 204 "$(code -b "$BO" -X DELETE $B/projects/$PRJID/agent-sessions/$SES_B)" "bob deletes his session"
+# foreign project: a session id from another project 404s
+R=$(curl -s -b "$A" -H "$J" -d '{"slug":"other-prj","name":"Other","team_id":"'"$TEAMID"'"}' $B/workspaces/acme/projects)
+PRJ2=$(echo "$R" | grep -o '"id":"prj_[^"]*"' | head -1 | cut -d'"' -f4)
+if [ -n "$PRJ2" ]; then
+  ck 404 "$(code -b "$A" $B/projects/$PRJ2/agent-sessions/$SES_B)" "session from another project -> 404"
+fi
+
+# --- agent reference validation ---
+R=$(curl -s -b "$A" -H "$J" -d '{"name":"Ada personal S11","model":"claude-sonnet"}' $B/me/agents)
+PAGT=$(echo "$R" | grep -o '"id":"agt_[^"]*"' | head -1 | cut -d'"' -f4)
+[ -n "$PAGT" ] && ck y y "ada personal agent created" || ck y n "personal agent: $R"
+R=$(curl -s -b "$A" -H "$J" -d '{"name":"WS Agent S11","model":"claude-sonnet"}' $B/workspaces/acme/agents)
+WSAGT=$(echo "$R" | grep -o '"id":"agt_[^"]*"' | head -1 | cut -d'"' -f4)
+[ -n "$WSAGT" ] && ck y y "ws agent created" || ck y n "ws agent: $R"
+R=$(curl -s -b "$A" -H "$J" -d "{\"agent_id\":\"$PAGT\",\"title\":\"with personal\"}" $B/projects/$PRJID/agent-sessions)
+echo "$R" | grep -q "\"agent_id\":\"$PAGT\"" && ck y y "session references own personal agent" || ck y n "personal agent ref: $R"
+SES_C=$(echo "$R" | grep -o '"id":"ses_[^"]*"' | head -1 | cut -d'"' -f4)
+R=$(curl -s -b "$A" -H "$J" -d "{\"agent_id\":\"$WSAGT\",\"title\":\"with ws\"}" $B/projects/$PRJID/agent-sessions)
+echo "$R" | grep -q "\"agent_id\":\"$WSAGT\"" && ck y y "session references ws agent" || ck y n "ws agent ref: $R"
+SES_D=$(echo "$R" | grep -o '"id":"ses_[^"]*"' | head -1 | cut -d'"' -f4)
+ck 404 "$(code -b "$BO" -H "$J" -d "{\"agent_id\":\"$PAGT\"}" $B/projects/$PRJID/agent-sessions)" "bob references ada personal agent -> 404 (generic, no existence oracle)"
+ck 404 "$(code -b "$A" -H "$J" -d '{"agent_id":"agt_does_not_exist"}' $B/projects/$PRJID/agent-sessions)" "missing agent -> 404"
+# clear the agent reference via PATCH (empty string -> null)
+R=$(curl -s -b "$A" -H "$J" -d '{"agent_id":""}' -X PATCH $B/projects/$PRJID/agent-sessions/$SES_C)
+echo "$R" | grep -q '"agent_id":null' && ck y y "patch clears agent reference" || ck y n "clear agent: $R"
+for s in "$SES_C" "$SES_D"; do [ -n "$s" ] && curl -s -b "$A" -X DELETE $B/projects/$PRJID/agent-sessions/$s >/dev/null; done
+[ -n "$PRJ2" ] && curl -s -b "$A" -X DELETE $B/projects/$PRJ2 >/dev/null
+
 echo "----"
 echo "PASS=$pass FAIL=$fail"
 [ "$fail" -eq 0 ]

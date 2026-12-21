@@ -122,6 +122,15 @@ func (h *Handler) Routes() http.Handler {
 					r.Get("/", h.ListPersonalSkills)
 					r.Post("/", h.CreatePersonalSkill)
 				})
+				r.Route("/secrets", func(r chi.Router) {
+					r.Get("/", h.ListMySecrets)
+					r.Post("/", h.CreateMySecret)
+					r.Delete("/{kind}", h.DeleteMySecret)
+				})
+				r.Route("/vscode-profile", func(r chi.Router) {
+					r.Get("/", h.GetMyVSCodeProfile)
+					r.Put("/", h.PutMyVSCodeProfile)
+				})
 			})
 
 			r.Route("/policy-definitions/{id}", func(r chi.Router) {
@@ -216,6 +225,19 @@ func (h *Handler) Routes() http.Handler {
 								r.Delete("/", h.DeleteSeedTask)
 							})
 						})
+					})
+				})
+				// Agent sessions (S11): project-anchored but owner-only —
+				// the handlers scope every call by the actor, so a foreign
+				// session 404s even for a project maintainer.
+				r.Route("/agent-sessions", func(r chi.Router) {
+					r.Get("/", h.ListAgentSessions)
+					r.Post("/", h.CreateAgentSession)
+					r.Route("/{sessionId}", func(r chi.Router) {
+						r.Get("/", h.GetAgentSession)
+						r.Patch("/", h.PatchAgentSession)
+						r.Delete("/", h.DeleteAgentSession)
+						r.Post("/stop", h.StopAgentSession)
 					})
 				})
 			})

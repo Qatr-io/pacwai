@@ -1,0 +1,242 @@
+package api
+
+import (
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/Qatr-io/pacwai/internal/domain"
+	"github.com/Qatr-io/pacwai/internal/org"
+)
+
+// ---------- agent sessions, user secrets, VS Code profile (M2 S11) ----------
+//
+// Two scope models live here:
+//   - /me/* (secrets, VS Code profile) is the personal domain — always
+//     the authenticated user, no project involved.
+//   - /projects/{id}/agent-sessions is project-anchored but OWNER-ONLY:
+//     projectScope enforces project visibility, then every domain call
+//     is scoped by actorID so a session belonging to another user (or
+//     another project) 404s — even for a project maintainer. The personal
+//     domain follows the user; push-to-seed (S11b) is what surfaces a
+//     session's OUTPUT to the project, never the session itself.
+
+// ---------- user secrets ----------
+
+type createSecretRequest struct {
+	Kind  string `json:"kind"`
+	Token string `json:"token"`
+}
+
+// ListMySecrets lists the caller's stored credentials (metadata only —
+// the encrypted blob never leaves the domain).
+func (h *Handler) ListMySecrets(w http.ResponseWriter, r *http.Request) {
+	secrets, err := h.dom.ListUserSecrets(r.Context(), actorID(r))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"secrets": secrets})
+}
+
+// CreateMySecret stores one of the caller's credentials. The token is the
+// caller's own (echoed once here as a confirmation, the repo/provider
+// pattern); it is stored AES-256-GCM encrypted and never returned again.
+func (h *Handler) CreateMySecret(w http.ResponseWriter, r *http.Request) {
+	var req createSecretRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	sec, err := h.dom.CreateUserSecret(r.Context(), actorID(r), req.Kind, req.Token)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"secret": sec, "token": req.Token})
+}
+
+// DeleteMySecret revokes one credential (by kind).
+func (h *Handler) DeleteMySecret(w http.ResponseWriter, r *http.Request) {
+	if err := h.dom.DeleteUserSecret(r.Context(), actorID(r), chi.URLParam(r, "kind")); err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// ---------- VS Code profile ----------
+
+type putVSCodeProfileRequest struct {
+	Extensions []string       `json:"extensions"`
+	Settings   map[string]any `json:"settings"`
+}
+
+// GetMyVSCodeProfile returns the caller's editor profile (lazy-default).
+func (h *Handler) GetMyVSCodeProfile(w http.ResponseWriter, r *http.Request) {
+	p, err := h.dom.GetVSCodeProfile(r.Context(), actorID(r))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"profile": p})
+}
+
+// PutMyVSCodeProfile upserts the caller's extensions + settings.
+func (h *Handler) PutMyVSCodeProfile(w http.ResponseWriter, r *http.Request) {
+	var req putVSCodeProfileRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	p, err := h.dom.PutVSCodeProfile(r.Context(), actorID(r), req.Extensions, req.Settings)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"profile": p})
+}
+
+// ---------- agent sessions (project-anchored, owner-only) ----------
+
+type createAgentSessionRequest struct {
+	AgentID *string `json:"agent_id"`
+	Ref     *string `json:"ref"`
+	Title   *string `json:"title"`
+}
+
+type patchAgentSessionRequest struct {
+	Title   *string `json:"title"`
+	Saved   *bool   `json:"saved"`
+	AgentID *string `json:"agent_id"`
+}
+
+// sessionScope resolves the project scope for an agent-session route.
+// Sessions are owner-only, so the domain calls additionally take the
+// actor id (returned here for convenience).
+func (h *Handler) sessionScope(r *http.Request) (*domain.ProjectWithRole, error) {
+	_, pw, err := h.projectScope(r, chi.URLParam(r, "id"))
+	if err != nil {
+		return nil, err
+	}
+	return pw, nil
+}
+
+// ListAgentSessions lists the caller's own sessions in the project.
+func (h *Handler) ListAgentSessions(w http.ResponseWriter, r *http.Request) {
+	pw, err := h.sessionScope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	q := r.URL.Query()
+	savedOnly := q.Get("saved_only") == "true" || q.Get("saved_only") == "1"
+	limit, err := queryInt64(q, "limit", defaultSessionListLimit)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if limit < 1 || limit > maxSessionListLimit {
+		writeErr(w, org.ErrInvalidf("limit must be between 1 and %d", maxSessionListLimit))
+		return
+	}
+	sessions, err := h.dom.ListAgentSessions(r.Context(), actorID(r), pw.Project.ID, savedOnly, int(limit))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+}
+
+// List bounds (the handler validates 1..max and supplies the default;
+// the domain trusts the argument, per the ListRunEvents convention).
+const (
+	defaultSessionListLimit = 50
+	maxSessionListLimit     = 100
+)
+
+// CreateAgentSession opens a new session owned by the caller.
+func (h *Handler) CreateAgentSession(w http.ResponseWriter, r *http.Request) {
+	pw, err := h.sessionScope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	var req createAgentSessionRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	sess, err := h.dom.CreateAgentSession(r.Context(), actorID(r), pw.Project.ID, req.AgentID, req.Ref, req.Title)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"session": sess})
+}
+
+// GetAgentSession returns one of the caller's sessions (404 otherwise).
+func (h *Handler) GetAgentSession(w http.ResponseWriter, r *http.Request) {
+	pw, err := h.sessionScope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	sess, err := h.dom.GetAgentSession(r.Context(), actorID(r), pw.Project.ID, chi.URLParam(r, "sessionId"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"session": sess})
+}
+
+// PatchAgentSession updates one of the caller's sessions.
+func (h *Handler) PatchAgentSession(w http.ResponseWriter, r *http.Request) {
+	pw, err := h.sessionScope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	var req patchAgentSessionRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	sess, err := h.dom.PatchAgentSession(r.Context(), actorID(r), pw.Project.ID,
+		chi.URLParam(r, "sessionId"),
+		domain.PatchAgentSessionFields{Title: req.Title, Saved: req.Saved, AgentID: req.AgentID})
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"session": sess})
+}
+
+// StopAgentSession tears one of the caller's sessions down.
+func (h *Handler) StopAgentSession(w http.ResponseWriter, r *http.Request) {
+	pw, err := h.sessionScope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	sess, err := h.dom.StopAgentSession(r.Context(), actorID(r), pw.Project.ID, chi.URLParam(r, "sessionId"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"session": sess})
+}
+
+// DeleteAgentSession removes one of the caller's sessions.
+func (h *Handler) DeleteAgentSession(w http.ResponseWriter, r *http.Request) {
+	pw, err := h.sessionScope(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if err := h.dom.DeleteAgentSession(r.Context(), actorID(r), pw.Project.ID, chi.URLParam(r, "sessionId")); err != nil {
+		writeErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
