@@ -234,11 +234,13 @@ func (h *Handler) StopAgentSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	sess, err := h.dom.StopAgentSession(r.Context(), actorID(r), pw.Project.ID, chi.URLParam(r, "sessionId"))
+	sessionID := chi.URLParam(r, "sessionId")
+	sess, err := h.dom.StopAgentSession(r.Context(), actorID(r), pw.Project.ID, sessionID)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
+	h.ideSockets.closeSession(sessionID)
 	writeJSON(w, http.StatusOK, map[string]any{"session": sess})
 }
 
@@ -249,9 +251,11 @@ func (h *Handler) DeleteAgentSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	if err := h.dom.DeleteAgentSession(r.Context(), actorID(r), pw.Project.ID, chi.URLParam(r, "sessionId")); err != nil {
+	sessionID := chi.URLParam(r, "sessionId")
+	if err := h.dom.DeleteAgentSession(r.Context(), actorID(r), pw.Project.ID, sessionID); err != nil {
 		writeErr(w, err)
 		return
 	}
+	h.ideSockets.closeSession(sessionID)
 	w.WriteHeader(http.StatusNoContent)
 }

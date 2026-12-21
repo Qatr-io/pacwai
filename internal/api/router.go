@@ -30,6 +30,12 @@ func (h *Handler) Routes() http.Handler {
 
 			r.Post("/auth/logout", h.Logout)
 
+			// The IDE has two independent credentials: the normal login
+			// middleware above and the per-session cookie checked here. Both
+			// the exact base path and all nested assets use the same guard.
+			r.Handle("/vscode/{sessionId}", h.requireIDE(http.HandlerFunc(h.ProxyIDE)))
+			r.Handle("/vscode/{sessionId}/*", h.requireIDE(http.HandlerFunc(h.ProxyIDE)))
+
 			r.Route("/pats", func(r chi.Router) {
 				r.Get("/", h.ListPats)
 				r.Post("/", h.CreatePat)
@@ -239,6 +245,7 @@ func (h *Handler) Routes() http.Handler {
 						r.Delete("/", h.DeleteAgentSession)
 						r.Post("/start", h.StartAgentSession)
 						r.Post("/stop", h.StopAgentSession)
+						r.Post("/open-ide", h.OpenIDE)
 					})
 				})
 			})

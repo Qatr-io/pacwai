@@ -106,11 +106,17 @@ func run() error {
 		}))
 		// S11a-ii: interactive sessions run as their own workspace pods in
 		// the same per-workspace namespace (same prefix + egress policy).
+		// B2 (spec s10a-b2 §3) adds the session IDE's ingress boundary: the
+		// peer is this release's own server pods, the CIDRs are extra explicit
+		// peers for an out-of-cluster control plane.
 		dom.SetSessionRunner(runner.NewK8sSession(clientset, runner.SessionConfig{
-			NamespacePrefix:    cfg.K8sNamespacePrefix,
-			SessionImage:       cfg.K8sSessionImage,
-			RunEgressCIDRs:     cfg.K8sEgressCIDRs,
-			SessionEgressCIDRs: cfg.K8sSessionEgressCIDRs,
+			NamespacePrefix:     cfg.K8sNamespacePrefix,
+			SessionImage:        cfg.K8sSessionImage,
+			RunEgressCIDRs:      cfg.K8sEgressCIDRs,
+			SessionEgressCIDRs:  cfg.K8sSessionEgressCIDRs,
+			SessionPort:         cfg.K8sSessionPort,
+			SessionIngressPeer:  sessionIngressPeer(cfg),
+			SessionIngressCIDRs: cfg.K8sSessionIngressCIDRs,
 		}))
 	default: // "mock" — unchanged default; smoke/dev need no cluster.
 		dom.SetRunner(runner.NewMock())
@@ -118,13 +124,14 @@ func run() error {
 	}
 	dom.SetRunTimeout(cfg.RunTimeout)
 
-	mux := http.NewServeMux()
-	mux.Handle("/api/", handler.Routes())
-	mux.Handle("/", console.Handler())
-
+	// RootHandler, not http.ServeMux: ServeMux cleans and redirects a request
+	// path before routing it, so an encoded IDE traversal would be rewritten
+	// into a different route before the proxy ever saw it. RootHandler
+	// dispatches /api on the original path and lets the console take
+	// everything else, leaving traversal rejection to the proxy itself.
 	srv := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           mux,
+		Handler:           api.RootHandler(handler.Routes(), console.Handler()),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -152,6 +159,28 @@ func run() error {
 			return nil
 		}
 		return err
+	}
+}
+
+// sessionIngressPeer builds the runner's IDE ingress peer from the three
+// PACWAI_K8S_SESSION_PEER_* settings — Helm renders the release namespace, the
+// chart name and the release name into them (spec s10a-b2 §3). A nil peer means
+// "nothing is allowed in": the runner reconciles an ingress-only deny-all for
+// the session pods, which is the honest answer for a deployment that has not
+// wired the proxy yet.
+//
+// config.Load already rejects a PARTIALLY set peer in k8s mode (all three or
+// none), so this only ever sees a complete peer or none at all. The check stays
+// explicit because the peer renders as ONE selector carrying a namespace and a
+// pod label set — a half-built peer cannot be expressed, and must not be.
+func sessionIngressPeer(cfg *config.Config) *runner.SessionIngressPeer {
+	if cfg.K8sSessionPeerNamespace == "" || cfg.K8sSessionPeerName == "" || cfg.K8sSessionPeerInstance == "" {
+		return nil
+	}
+	return &runner.SessionIngressPeer{
+		Namespace: cfg.K8sSessionPeerNamespace,
+		Name:      cfg.K8sSessionPeerName,
+		Instance:  cfg.K8sSessionPeerInstance,
 	}
 }
 

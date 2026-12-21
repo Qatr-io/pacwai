@@ -51,3 +51,26 @@ even with open registration disabled.
 Generated secrets (signing key, DB password) are created on install and
 preserved across upgrades via `lookup`; set explicit values in
 `secret.values` to pin them.
+
+## Upgrade note: Deployment selector isolation
+
+The server Deployment selector now includes
+`app.kubernetes.io/component: server`, so it cannot also select the bundled
+Postgres pods. The Postgres Deployment and Service selectors are unchanged by
+this fix.
+
+Kubernetes Deployment selectors are immutable. For an installation created
+with the older selector, **do not run a plain `helm upgrade` first**: Helm can
+patch the mutable Service before rejecting the Deployment change, leaving a
+failed release and potentially empty server endpoints. During a planned
+maintenance window, recreate only the server Deployment and then upgrade:
+
+```sh
+kubectl -n <namespace> delete deployment <fullname>
+helm upgrade <release> <chart> -n <namespace>   # with the same values
+```
+
+Do not use `helm upgrade --force` as a shortcut: it can replace every changed
+resource, including the Service ClusterIP and Secret. Never delete the Postgres
+Deployment or its PVC; the database and its data are independent of this server
+rollout.

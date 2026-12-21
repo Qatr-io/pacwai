@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Qatr-io/pacwai/internal/auth"
 	"github.com/Qatr-io/pacwai/internal/config"
@@ -35,12 +36,37 @@ type Handler struct {
 	// gsa mints and verifies run-scoped agent tokens for the internal
 	// report endpoints (S5-b').
 	gsa *auth.GSAMinter
-	cfg *config.Config
+	// IDE session credentials, target cache, and replica-local socket
+	// registry for the S10a/B2 openvscode-server proxy.
+	ide                  *auth.IDEMinter
+	ideTargets           *ideTargetCache
+	ideSockets           *ideSocketRegistry
+	ideStartupTimeout    time.Duration
+	ideValidatorInterval time.Duration
+	cfg                  *config.Config
 }
 
 // New builds the handler set.
 func New(pool *pgxpool.Pool, svc *org.Service, dom *domain.Service, a *auth.Authenticator, sessions *auth.Sessions, cfg *config.Config) *Handler {
-	return &Handler{pool: pool, svc: svc, dom: dom, auth: a, sessions: sessions, gsa: auth.NewGSAMinter(cfg.SecretKey), cfg: cfg}
+	validatorInterval := ideWSDefaultValidateInterval
+	if cfg.SchedulerInterval > 0 && cfg.SchedulerInterval < validatorInterval {
+		validatorInterval = cfg.SchedulerInterval
+	}
+	// Each open socket performs a multi-join access query. Do not let a 1s
+	// scheduler tick turn every IDE into a heavy per-second database poller.
+	if validatorInterval < 5*time.Second {
+		validatorInterval = 5 * time.Second
+	}
+	return &Handler{
+		pool: pool, svc: svc, dom: dom, auth: a, sessions: sessions,
+		gsa:                  auth.NewGSAMinter(cfg.SecretKey),
+		ide:                  auth.NewIDEMinter(cfg.SecretKey),
+		ideTargets:           newIDETargetCache(10 * time.Second),
+		ideSockets:           newIDESocketRegistry(),
+		ideStartupTimeout:    30 * time.Second,
+		ideValidatorInterval: validatorInterval,
+		cfg:                  cfg,
+	}
 }
 
 // actorUser returns the authenticated user injected by loadActor.

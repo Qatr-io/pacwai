@@ -199,7 +199,7 @@ func buildNetworkPolicy(ns string, egressCIDRs []string) *networkingv1.NetworkPo
 
 // buildSessionNetworkPolicy is additive to the namespace run policy. It
 // selects only interactive session pods and changes EGRESS only; ingress stays
-// deny-all until the S10 proxy installs a separate, narrowly selected rule.
+// deny-all here — buildSessionIngressNetworkPolicy owns that boundary (B2).
 func buildSessionNetworkPolicy(ns string, egressCIDRs []string) *networkingv1.NetworkPolicy {
 	return &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{
@@ -211,6 +211,80 @@ func buildSessionNetworkPolicy(ns string, egressCIDRs []string) *networkingv1.Ne
 			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "pacwai-session"}},
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
 			Egress:      egressRules(egressCIDRs),
+		},
+	}
+}
+
+// buildSessionIngressNetworkPolicy builds the session pods' INGRESS boundary —
+// the third per-namespace policy (spec s10a-b2 §3). It is a separate object,
+// and ingress-ONLY, because NetworkPolicy is additive: a policy that names its
+// peers widens ingress without touching egress, and listing Egress here would
+// drag the session pods into this policy's egress set as well, silently
+// coupling the two boundaries.
+//
+// It selects only app=pacwai-session pods and allows exactly ONE TCP port (the
+// resolved session port — never "all ports") from exactly the configured peers:
+//
+//   - the control-plane release, as a single peer carrying BOTH a
+//     namespaceSelector (kubernetes.io/metadata.name) and a podSelector (chart
+//     name + release instance + component=server). Both halves are required: a
+//     bare podSelector means "every pod in this namespace", a bare
+//     namespaceSelector means "every pod in that namespace".
+//   - each configured CIDR as an IPBlock peer, for an out-of-cluster control
+//     plane. Never a blanket 0.0.0.0/0 or ::/0: every host inside an allowed
+//     range can reach an IDE that runs --without-connection-token (config.Load
+//     rejects those prefixes too).
+//
+// A nil peer and no CIDRs yields NO ingress rules at all. The policy still
+// exists and still selects the session pods — it is the object that records
+// "nothing is allowed in" — which is the explicit deny-all an operator who has
+// not wired the proxy yet should get. (An ingress rule with an empty `from`
+// would mean the opposite: allow every source.)
+func buildSessionIngressNetworkPolicy(ns string, port int, peer *SessionIngressPeer, cidrs []string) *networkingv1.NetworkPolicy {
+	tcp := corev1.ProtocolTCP
+	allowedPort := intstr.FromInt32(int32(resolveSessionPort(port)))
+
+	var from []networkingv1.NetworkPolicyPeer
+	if peer != nil {
+		from = append(from, networkingv1.NetworkPolicyPeer{
+			NamespaceSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{"kubernetes.io/metadata.name": peer.Namespace},
+			},
+			PodSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"app.kubernetes.io/name":      peer.Name,
+					"app.kubernetes.io/instance":  peer.Instance,
+					"app.kubernetes.io/component": "server",
+				},
+			},
+		})
+	}
+	for _, cidr := range cidrs {
+		from = append(from, networkingv1.NetworkPolicyPeer{
+			IPBlock: &networkingv1.IPBlock{CIDR: cidr},
+		})
+	}
+
+	ingress := []networkingv1.NetworkPolicyIngressRule{}
+	if len(from) > 0 {
+		// ONE rule carrying every peer and the single port. A rule per peer
+		// would repeat the port per peer, and a rule left without `from` would
+		// allow every source.
+		ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{
+			From:  from,
+			Ports: []networkingv1.NetworkPolicyPort{{Protocol: &tcp, Port: &allowedPort}},
+		})
+	}
+	return &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pacwai-session-ingress",
+			Namespace: ns,
+			Labels:    map[string]string{"app": appLabelValue},
+		},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "pacwai-session"}},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+			Ingress:     ingress,
 		},
 	}
 }
@@ -444,6 +518,38 @@ func ensureSessionNetworkPolicy(ctx context.Context, client kubernetes.Interface
 	existing.Spec = desired.Spec
 	if _, err := policies.Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
 		return fmt.Errorf("k8s session runner: reconcile session network policy in %q: %w", ns, err)
+	}
+	return nil
+}
+
+// ensureSessionIngressNetworkPolicy creates or reconciles the session pods'
+// INGRESS policy (spec s10a-b2 §3), under the same contract as
+// ensureSessionNetworkPolicy: session configuration may change between starts,
+// so the stored object is updated to describe the CURRENT configuration rather
+// than created once.
+//
+// Reconciling (rather than create-once) is what makes configuration removal
+// effective: an operator who takes the peer/CIDR settings away must not leave
+// the previous allowance behind, and the updated object becomes an
+// ingress-only deny-all — session pods stop being reachable until
+// configuration says otherwise.
+func ensureSessionIngressNetworkPolicy(ctx context.Context, client kubernetes.Interface, ns string, port int, peer *SessionIngressPeer, cidrs []string) error {
+	desired := buildSessionIngressNetworkPolicy(ns, port, peer, cidrs)
+	policies := client.NetworkingV1().NetworkPolicies(ns)
+	existing, err := policies.Get(ctx, desired.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		if _, err := policies.Create(ctx, desired, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("k8s session runner: create session ingress network policy in %q: %w", ns, err)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("k8s session runner: get session ingress network policy in %q: %w", ns, err)
+	}
+	existing.Labels = desired.Labels
+	existing.Spec = desired.Spec
+	if _, err := policies.Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("k8s session runner: reconcile session ingress network policy in %q: %w", ns, err)
 	}
 	return nil
 }

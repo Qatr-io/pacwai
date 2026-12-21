@@ -230,6 +230,26 @@ func (s *Service) CreateAgentSession(ctx context.Context, userID, projectID stri
 	return sess, nil
 }
 
+// ListAgentSessionIDs returns every session ID owned by a user. Logout uses
+// this server-side inventory because IDE cookies are scoped to /vscode paths
+// and therefore are not present on the /auth/logout request itself.
+func (s *Service) ListAgentSessionIDs(ctx context.Context, userID string) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT id FROM agent_session WHERE user_id=$1 ORDER BY id`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // ListAgentSessions lists the caller's own sessions in a project, newest
 // first. savedOnly restricts to sessions the user marked as kept; limit
 // bounds the page (the HTTP handler validates 1..100 and supplies the
@@ -277,6 +297,70 @@ func (s *Service) GetAgentSession(ctx context.Context, userID, projectID, sessio
 		return nil, err
 	}
 	return sess, nil
+}
+
+// GetAgentSessionAccess loads the running session used by the IDE proxy and
+// its WebSocket validator. Unlike GetAgentSession, this is an access check,
+// not just an owner lookup: the active user must still belong to the active
+// workspace and project. A removed member, suspended account/workspace, or a
+// stopped session therefore fails closed with the same not-found error as an
+// unknown session. The project ID comes from the verified IDE token; callers
+// must not obtain it from a route parameter on /vscode/{sessionId}.
+func (s *Service) GetAgentSessionAccess(ctx context.Context, userID, projectID, sessionID string) (*models.AgentSession, error) {
+	row := s.pool.QueryRow(ctx, `
+		SELECT s.id, s.user_id, s.project_id, s.agent_id, s.title, s.ref, s.status, s.saved,
+		       s.k8s_namespace, s.k8s_pod, s.created_at, s.updated_at
+		FROM agent_session s
+		JOIN users u ON u.id=s.user_id AND u.status='active'
+		JOIN project p ON p.id=s.project_id
+		JOIN workspace w ON w.id=p.workspace_id AND w.status='active'
+		JOIN project_member pm ON pm.project_id=p.id AND pm.user_id=s.user_id
+		JOIN workspace_member wm ON wm.workspace_id=w.id AND wm.user_id=s.user_id
+		WHERE s.id=$1 AND s.user_id=$2 AND s.project_id=$3
+		  AND s.status='running' AND s.k8s_namespace IS NOT NULL AND s.k8s_namespace <> ''
+		  AND s.k8s_pod IS NOT NULL AND s.k8s_pod <> ''`,
+		sessionID, userID, projectID)
+	sess, err := scanAgentSession(row)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, org.ErrNotFoundf("session not found")
+		}
+		return nil, err
+	}
+	return sess, nil
+}
+
+// ResolveAgentSessionTarget performs the same access check as the IDE
+// middleware, then resolves the pod address through the session runner. The
+// runner owns Kubernetes/TCP details; the API owns URL construction and
+// caching. A not-ready error is returned unchanged so the handshake can retry
+// within its bounded startup window.
+func (s *Service) ResolveAgentSessionTarget(ctx context.Context, userID, projectID, sessionID string) (*models.AgentSession, runner.SessionTarget, error) {
+	sess, err := s.GetAgentSessionAccess(ctx, userID, projectID, sessionID)
+	if err != nil {
+		return nil, runner.SessionTarget{}, err
+	}
+	target, err := s.ResolveAgentSessionTargetForSession(ctx, sess)
+	if err != nil {
+		return sess, runner.SessionTarget{}, err
+	}
+	return sess, target, nil
+}
+
+// ResolveAgentSessionTargetForSession resolves the runner address for a
+// session whose access has already been loaded and verified by the IDE
+// middleware. Keeping this separate from ResolveAgentSessionTarget avoids
+// repeating the membership query for every static IDE asset; callers must only
+// pass a session returned by GetAgentSessionAccess (or an equivalent fresh
+// access check). The runner remains the only component that reads pod state.
+func (s *Service) ResolveAgentSessionTargetForSession(ctx context.Context, sess *models.AgentSession) (runner.SessionTarget, error) {
+	if sess == nil || sess.K8sNamespace == nil || *sess.K8sNamespace == "" || sess.K8sPod == nil || *sess.K8sPod == "" {
+		return runner.SessionTarget{}, org.ErrNotFoundf("session target not found")
+	}
+	if s.sessionRunner == nil {
+		return runner.SessionTarget{}, fmt.Errorf("resolve session target: no session runner configured")
+	}
+	return s.sessionRunner.SessionTarget(ctx, *sess.K8sNamespace, *sess.K8sPod)
 }
 
 // PatchAgentSessionFields are the updatable session fields. A nil field

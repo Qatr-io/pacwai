@@ -17,11 +17,15 @@
 // The real session image (deploy/images/pacwai-session-real) keeps all mutable
 // VS Code/OpenCode state under /workspace through its entrypoint; the stub
 // remains the default for lifecycle tests until that image is selected by
-// configuration. Deferred by design: the NetworkPolicy ingress rule the S10a
-// proxy needs to reach the IDE (the shared per-namespace policy has ingress
-// deny-all, while egress is limited to DNS + configured CIDRs), and
-// Secret-resource injection of the PATs (env vars for now — a documented
-// hardening follow-up, see StartSession).
+// configuration. Secret-resource injection of the PATs stays deferred (env vars
+// for now — a documented hardening follow-up, see StartSession).
+//
+// The IDE ingress boundary (spec s10a-b2 §3) is reconciled here too, as a
+// THIRD policy next to the run and session egress policies: ingress-only,
+// selecting just the session pods, and naming its peers explicitly (see
+// buildSessionIngressNetworkPolicy in k8s.go). Nothing is reachable in by
+// default — an unconfigured session gets an explicit deny-all rather than
+// whatever the namespace happens to allow.
 //
 // The runner also owns target resolution (S10a/B2 §2): SessionTarget is the
 // seam the IDE handshake reads before it mints anything, so the "is the IDE
@@ -109,6 +113,30 @@ type SessionTarget struct {
 // boot state, not a failure.
 var ErrSessionTargetNotReady = errors.New("session target not ready")
 
+// SessionIngressPeer identifies the control-plane release allowed to reach a
+// session's IDE (spec s10a-b2 §3). It is a triple, not a pair: the peer is
+// rendered as ONE NetworkPolicy peer carrying a namespace selector AND a pod
+// selector, so a half-specified peer cannot be expressed at all (config.Load
+// rejects a partial peer for the same reason).
+//
+// All three parts matter for isolation: the namespace keeps two pacwai
+// installations apart, app.kubernetes.io/name keeps other charts' pods out,
+// and app.kubernetes.io/instance keeps two releases of THIS chart — sharing a
+// namespace — from reaching each other's IDEs. The pod-side component label
+// (app.kubernetes.io/component=server) is not configuration: it is the chart's
+// own server-pod label, pinned by the builder.
+type SessionIngressPeer struct {
+	// Namespace is the release namespace the control plane runs in
+	// (rendered from Helm's .Release.Namespace).
+	Namespace string
+	// Name is the chart name (app.kubernetes.io/name — Helm's
+	// "pacwai.name", i.e. nameOverride when set). Never .Release.Name: the
+	// instance label below is the release-aware one.
+	Name string
+	// Instance is the release name (app.kubernetes.io/instance).
+	Instance string
+}
+
 // SessionConfig is the session runner's static configuration (from
 // PACWAI_K8S_* env; see internal/config). Process-wide — per-session state
 // lives in the agent_session row and the cluster, never here.
@@ -131,8 +159,21 @@ type SessionConfig struct {
 	// SessionPort is the port the session pod's IDE listens on and the proxy
 	// dials (PACWAI_K8S_SESSION_PORT). Zero means "unset" and falls back to
 	// defaultSessionPort; it is never read off the pod's container ports,
-	// which the session image does not declare.
+	// which the session image does not declare. One resolved value, three
+	// consumers — the pod's PACWAI_SESSION_PORT env, the SessionTarget dial
+	// and the ingress policy's port — so they cannot drift.
 	SessionPort int
+	// SessionIngressPeer is the control-plane release allowed to reach the
+	// session IDE (spec s10a-b2 §3). Nil means "nothing is allowed in": the
+	// reconciled ingress policy then selects the session pods and grants no
+	// peer at all, an explicit deny-all rather than an omission.
+	SessionIngressPeer *SessionIngressPeer
+	// SessionIngressCIDRs are ADDITIONAL explicit ingress peers for an
+	// out-of-cluster control plane (PACWAI_K8S_SESSION_INGRESS_CIDRS). They
+	// never replace SessionIngressPeer and are never widened to a general
+	// range: every listed host can reach an IDE that runs with
+	// --without-connection-token. config.Load rejects blanket prefixes.
+	SessionIngressCIDRs []string
 }
 
 // sessionContainerName is the single container the session pod runs — the
@@ -143,6 +184,21 @@ const sessionContainerName = "session"
 // defaultSessionPort is the IDE port the session pod listens on when
 // PACWAI_K8S_SESSION_PORT is unset (spec s10a-b2 §2).
 const defaultSessionPort = 3000
+
+// resolveSessionPort is the ONE place the session port is defaulted: the pod's
+// PACWAI_SESSION_PORT env, the SessionTarget dial and the ingress policy all
+// read through it, so a configuration mistake cannot leave the listener, the
+// dial and the allow-rule disagreeing (spec s10a-b2 §2: "one value, three
+// consumers, no fallback drift"). A value outside the TCP port range is treated
+// as unset — an unusable port would otherwise surface as a non-sentinel dial
+// error the handshake cannot retry, hiding a configuration mistake behind a
+// 503, and as a NetworkPolicy port the API server would reject.
+func resolveSessionPort(port int) int {
+	if port < 1 || port > 65535 {
+		return defaultSessionPort
+	}
+	return port
+}
 
 // sessionTargetDialTimeout bounds the readiness dial. The handshake must
 // answer "is the IDE listening?" quickly: a black-holed PodIP (the pod is
@@ -182,8 +238,9 @@ func sessionPodName(sessionID string) string {
 }
 
 // buildSessionPod builds the session's workspace pod: ONE hardened container
-// running cfg.SessionImage, the user's decrypted PATs injected as env, a
-// writable /workspace emptyDir, and no service-account token. RestartPolicy
+// running cfg.SessionImage, the session id + resolved IDE port + the user's
+// decrypted PATs injected as env, a writable /workspace emptyDir, and no
+// service-account token. RestartPolicy
 // Always (a session is long-lived — a crashed container restarts). The
 // hardening mirrors the stage runner's pod (nobody 65534, drop ALL, read-only
 // root filesystem; the emptyDir is group-writable via FSGroup) — the session
@@ -206,6 +263,11 @@ func buildSessionPod(req SessionRequest, ns, podName string, cfg SessionConfig) 
 	}
 	env := []corev1.EnvVar{
 		{Name: "PACWAI_SESSION_ID", Value: req.SessionID},
+		// The IDE port, resolved once through resolveSessionPort and shared
+		// with the SessionTarget dial and the ingress policy's port: the image
+		// entrypoint hands it to openvscode-server's --port, so listener, dial
+		// and allow-rule cannot drift apart (spec s10a-b2 §2).
+		{Name: "PACWAI_SESSION_PORT", Value: strconv.Itoa(resolveSessionPort(cfg.SessionPort))},
 		// The user's own credentials — the interactive session runs AS the
 		// user (design m2-plan S10). Injected as env vars for S11a-ii; moving
 		// them to a Secret resource is a documented hardening follow-up.
@@ -249,7 +311,8 @@ func buildSessionPod(req SessionRequest, ns, podName string, cfg SessionConfig) 
 }
 
 // StartSession implements SessionRunner: resolve the workspace namespace,
-// get-or-create it and its egress policy, then last-write the deterministically
+// get-or-create it and reconcile its three network policies (run egress,
+// additive session egress, session ingress), then last-write the deterministically
 // named pod and return its coordinates. Delete-then-create keeps re-Start
 // idempotent (one pod, never a duplicate) even if a previous pod lingered.
 func (s *K8sSession) StartSession(ctx context.Context, req SessionRequest) (string, string, error) {
@@ -264,6 +327,14 @@ func (s *K8sSession) StartSession(ctx context.Context, req SessionRequest) (stri
 		return "", "", err
 	}
 	if err := ensureSessionNetworkPolicy(ctx, s.client, ns, s.cfg.SessionEgressCIDRs); err != nil {
+		return "", "", err
+	}
+	// The THIRD policy (spec s10a-b2 §3): the session pods' ingress boundary.
+	// It is ingress-only and separately named, so reconciling it can never
+	// disturb the egress allowances above; the port it allows is the same one
+	// the pod is told to listen on (PACWAI_SESSION_PORT) and the proxy dials.
+	if err := ensureSessionIngressNetworkPolicy(ctx, s.client, ns,
+		resolveSessionPort(s.cfg.SessionPort), s.cfg.SessionIngressPeer, s.cfg.SessionIngressCIDRs); err != nil {
 		return "", "", err
 	}
 	podName := sessionPodName(req.SessionID)
@@ -315,15 +386,11 @@ func (s *K8sSession) SessionTarget(ctx context.Context, ns, pod string) (Session
 }
 
 // sessionPort resolves the IDE port to probe: the configured
-// PACWAI_K8S_SESSION_PORT, or the documented default when it is unset. A
-// value outside the TCP port range is treated as unset too — an unusable port
-// would otherwise surface as a non-sentinel dial error the handshake cannot
-// retry, which would hide a configuration mistake behind a 503.
+// PACWAI_K8S_SESSION_PORT, or the documented default when it is unset. The
+// defaulting rule lives in resolveSessionPort so the pod's env, this dial and
+// the ingress policy's port can never disagree.
 func (s *K8sSession) sessionPort() int {
-	if s.cfg.SessionPort < 1 || s.cfg.SessionPort > 65535 {
-		return defaultSessionPort
-	}
-	return s.cfg.SessionPort
+	return resolveSessionPort(s.cfg.SessionPort)
 }
 
 // sessionPodHost extracts the dialable host of a session pod, rejecting

@@ -73,6 +73,19 @@ type Config struct {
 	// egress. Empty means DNS only; the real IDE image needs explicit
 	// destinations for clone/push and provider calls.
 	K8sSessionEgressCIDRs []string
+	// K8sSessionPort is the IDE listener port shared by the pod entrypoint,
+	// the control-plane target dial, and the session ingress policy.
+	K8sSessionPort int
+	// K8sSessionIngressCIDRs are additional, explicitly privileged peers
+	// allowed to reach session IDEs. They never replace the Helm-derived
+	// selector and blanket prefixes are rejected.
+	K8sSessionIngressCIDRs []string
+	// K8sSessionPeerNamespace/Name/Instance identify the control-plane
+	// release allowed to reach session IDEs. All three are required together;
+	// empty means an ingress-only deny-all policy.
+	K8sSessionPeerNamespace string
+	K8sSessionPeerName      string
+	K8sSessionPeerInstance  string
 	// K8sAPIURL is the in-cluster base URL the agent pod calls back to
 	// with its GSA token (report path, design §6).
 	K8sAPIURL string
@@ -98,6 +111,7 @@ func Load() (*Config, error) {
 		K8sPrepareImage:    os.Getenv("PACWAI_K8S_PREPARE_IMAGE"),
 		K8sAgentImage:      os.Getenv("PACWAI_K8S_AGENT_IMAGE"),
 		K8sSessionImage:    os.Getenv("PACWAI_K8S_SESSION_IMAGE"),
+		K8sSessionPort:     3000,
 		K8sAPIURL:          os.Getenv("PACWAI_K8S_API_URL"),
 	}
 	if v := os.Getenv("PACWAI_K8S_EGRESS_CIDRS"); v != "" {
@@ -114,6 +128,16 @@ func Load() (*Config, error) {
 			}
 		}
 	}
+	if v := os.Getenv("PACWAI_K8S_SESSION_INGRESS_CIDRS"); v != "" {
+		for _, part := range strings.Split(v, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				cfg.K8sSessionIngressCIDRs = append(cfg.K8sSessionIngressCIDRs, p)
+			}
+		}
+	}
+	cfg.K8sSessionPeerNamespace = strings.TrimSpace(os.Getenv("PACWAI_K8S_SESSION_PEER_NAMESPACE"))
+	cfg.K8sSessionPeerName = strings.TrimSpace(os.Getenv("PACWAI_K8S_SESSION_PEER_NAME"))
+	cfg.K8sSessionPeerInstance = strings.TrimSpace(os.Getenv("PACWAI_K8S_SESSION_PEER_INSTANCE"))
 	if v := os.Getenv("PACWAI_OPEN_REGISTER"); v != "" {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
@@ -208,6 +232,34 @@ func Load() (*Config, error) {
 			if _, err := netip.ParsePrefix(c); err != nil {
 				return nil, fmt.Errorf("PACWAI_K8S_SESSION_EGRESS_CIDRS: %q: %w", c, err)
 			}
+		}
+		if v := os.Getenv("PACWAI_K8S_SESSION_PORT"); v != "" {
+			port, err := strconv.Atoi(v)
+			if err != nil {
+				return nil, fmt.Errorf("PACWAI_K8S_SESSION_PORT: %w", err)
+			}
+			if port < 1 || port > 65535 {
+				return nil, fmt.Errorf("PACWAI_K8S_SESSION_PORT must be between 1 and 65535 (got %d)", port)
+			}
+			cfg.K8sSessionPort = port
+		}
+		for _, c := range cfg.K8sSessionIngressCIDRs {
+			prefix, err := netip.ParsePrefix(c)
+			if err != nil {
+				return nil, fmt.Errorf("PACWAI_K8S_SESSION_INGRESS_CIDRS: %q: %w", c, err)
+			}
+			if prefix.Bits() == 0 {
+				return nil, fmt.Errorf("PACWAI_K8S_SESSION_INGRESS_CIDRS: blanket prefix %q grants IDE access to every host", c)
+			}
+		}
+		peerParts := 0
+		for _, value := range []string{cfg.K8sSessionPeerNamespace, cfg.K8sSessionPeerName, cfg.K8sSessionPeerInstance} {
+			if value != "" {
+				peerParts++
+			}
+		}
+		if peerParts != 0 && peerParts != 3 {
+			return nil, fmt.Errorf("PACWAI_K8S_SESSION_PEER_NAMESPACE, PACWAI_K8S_SESSION_PEER_NAME and PACWAI_K8S_SESSION_PEER_INSTANCE must be set together")
 		}
 	}
 	if cfg.DBURL == "" {

@@ -10,8 +10,8 @@ package runner
 // tolerates a missing one. The MockSession lifecycle is pinned too (it is the
 // dev/CI/smoke path).
 //
-// The S10a/B2 SessionTarget resolution (spec /tmp/opencode/s10a-b2-plan.md
-// §2) is pinned as well: only a Running pod with a ready container, a
+// The S10a/B2 SessionTarget resolution (spec §2) is pinned as well: only a
+// Running pod with a ready container, a
 // non-empty PodIP and a listening session port resolves to a SessionTarget;
 // every other state is errors.Is ErrSessionTargetNotReady.
 
@@ -19,10 +19,14 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
+	"strconv"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
@@ -43,6 +47,17 @@ func sessionTestCfg() SessionConfig {
 		// PACWAI_K8S_SESSION_PORT's default (spec s10a-b2 §2): the IDE
 		// port the session pod listens on and the proxy dials.
 		SessionPort: 3000,
+		// B2 (spec s10a-b2 §3): the session's ingress boundary. The peer is
+		// the pacwai release's own server pods — namespace + chart name +
+		// instance, so two releases sharing a namespace cannot reach each
+		// other's IDEs — and the CIDRs are the additional explicit peers an
+		// out-of-cluster control plane needs.
+		SessionIngressPeer: &SessionIngressPeer{
+			Namespace: "platform",
+			Name:      "pacwai",
+			Instance:  "prod-1",
+		},
+		SessionIngressCIDRs: []string{"198.51.100.0/24"},
 	}
 }
 
@@ -53,6 +68,7 @@ func sessionTestCfg() SessionConfig {
 // long-lived), and no auto-mounted service-account token.
 func TestBuildSessionPod(t *testing.T) {
 	cfg := sessionTestCfg()
+	cfg.SessionPort = 8443
 	req := SessionRequest{
 		SessionID:     "ses_deadbeef",
 		WorkspaceSlug: "acme",
@@ -91,6 +107,7 @@ func TestBuildSessionPod(t *testing.T) {
 	}
 	for _, want := range []struct{ env, value string }{
 		{"PACWAI_SESSION_ID", req.SessionID},
+		{"PACWAI_SESSION_PORT", "8443"},
 		{"PACWAI_GIT_TOKEN", req.GitToken},
 		{"PACWAI_PROVIDER_TOKEN", req.ProviderToken},
 		{"PACWAI_GIT_REF", req.Ref},
@@ -122,6 +139,9 @@ func TestBuildSessionPodOptionalFields(t *testing.T) {
 	c := pod.Spec.Containers[0]
 	if _, ok := envValue(c, "PACWAI_GIT_REF"); ok {
 		t.Error("empty ref must NOT set PACWAI_GIT_REF")
+	}
+	if v, ok := envValue(c, "PACWAI_SESSION_PORT"); !ok || v != "3000" {
+		t.Errorf("default PACWAI_SESSION_PORT = (%q, %v), want 3000", v, ok)
 	}
 	if v, ok := envValue(c, "PACWAI_GIT_TOKEN"); !ok || v != "" {
 		t.Errorf("PACWAI_GIT_TOKEN = (%q, %v), want an empty value present", v, ok)
@@ -208,7 +228,9 @@ func TestK8sSessionStart(t *testing.T) {
 	if gotNS != ns || gotPod != wantPod {
 		t.Fatalf("StartSession = (%q, %q), want (%q, %q)", gotNS, gotPod, ns, wantPod)
 	}
-	// The namespace and exactly one policy + one pod exist.
+	// The namespace and its policies + pod exist. B2 (spec s10a-b2 §3) adds a
+	// THIRD policy: the ingress-only boundary for session pods, reconciled
+	// next to the run egress policy and the additive session egress policy.
 	if _, err := client.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{}); err != nil {
 		t.Errorf("namespace %q not created: %v", ns, err)
 	}
@@ -216,8 +238,13 @@ func TestK8sSessionStart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list network policies: %v", err)
 	}
-	if len(policies.Items) != 2 {
-		t.Errorf("network policies = %d, want run + session policies", len(policies.Items))
+	if len(policies.Items) != 3 {
+		t.Errorf("network policies = %d, want run egress + session egress + session ingress", len(policies.Items))
+	}
+	for _, want := range []string{"pacwai-egress", "pacwai-session-egress", "pacwai-session-ingress"} {
+		if n := countString(policyNames(policies.Items), want); n != 1 {
+			t.Errorf("policy %q appears %d times, want exactly 1 (have %v)", want, n, policyNames(policies.Items))
+		}
 	}
 	pods, err := client.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -262,6 +289,397 @@ func TestK8sSessionReconcilesSessionEgress(t *testing.T) {
 	got := egressCIDRs(pol)
 	if len(got) != 2 || got[1] != "198.51.100.0/24" {
 		t.Errorf("reconciled egress CIDRs = %v, want 198.51.100.0/24", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// B2 (spec s10a-b2 §3): the session ingress boundary
+//
+// The run policy keeps ingress deny-all and the additive session policy keeps
+// changing EGRESS only; B2 adds a THIRD, separate policy that is ingress-only
+// and names its peers explicitly. Two properties carry the whole slice:
+//
+//   - the allowance is narrow — one TCP port, one selector peer (namespace +
+//     chart name + instance + component), plus only the CIDRs an operator
+//     listed. No blanket 0.0.0.0/0, ever.
+//   - removing the configuration must REMOVE the allowance. A policy that
+//     kept the old peer after the env vars went away would leave the IDE
+//     reachable from a peer nobody configured any more.
+// ---------------------------------------------------------------------------
+
+// ingressPeers flattens every peer of every ingress rule of pol.
+func ingressPeers(pol *networkingv1.NetworkPolicy) []networkingv1.NetworkPolicyPeer {
+	var peers []networkingv1.NetworkPolicyPeer
+	for _, rule := range pol.Spec.Ingress {
+		peers = append(peers, rule.From...)
+	}
+	return peers
+}
+
+// ingressCIDRs collects every IPBlock CIDR the policy allows on ingress (the
+// mirror of k8s_test.go's egressCIDRs).
+func ingressCIDRs(pol *networkingv1.NetworkPolicy) []string {
+	var cidrs []string
+	for _, peer := range ingressPeers(pol) {
+		if peer.IPBlock != nil {
+			cidrs = append(cidrs, peer.IPBlock.CIDR)
+		}
+	}
+	slices.Sort(cidrs)
+	return cidrs
+}
+
+// selectorPeers returns the peers carrying BOTH a namespace and a pod
+// selector — the only shape that pins "this chart's server pods, in that
+// namespace". A peer with just one of the two would widen the allowance (a
+// bare podSelector means "in this namespace", a bare namespaceSelector means
+// "every pod in it").
+func selectorPeers(pol *networkingv1.NetworkPolicy) []networkingv1.NetworkPolicyPeer {
+	var out []networkingv1.NetworkPolicyPeer
+	for _, peer := range ingressPeers(pol) {
+		if peer.NamespaceSelector != nil && peer.PodSelector != nil {
+			out = append(out, peer)
+		}
+	}
+	return out
+}
+
+// ingressAllowAll reports whether any rule names no peer at all. In a
+// NetworkPolicy an empty `from` means "any source", so such a rule is an
+// allow-all — the one shape a deny-all policy must never contain.
+func ingressAllowAll(pol *networkingv1.NetworkPolicy) bool {
+	for _, rule := range pol.Spec.Ingress {
+		if len(rule.From) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ingressPorts describes what an ingress policy lets through, one entry per
+// allowed port: "TCP/8443", or "ANY" for a rule that names no port at all.
+// A nil Protocol is reported as TCP — the Kubernetes default — so the
+// assertion is about the PORT and the family, not about spelling out the
+// default.
+func ingressPorts(pol *networkingv1.NetworkPolicy) []string {
+	var out []string
+	for _, rule := range pol.Spec.Ingress {
+		if len(rule.Ports) == 0 {
+			out = append(out, "ANY")
+			continue
+		}
+		for _, p := range rule.Ports {
+			proto := string(corev1.ProtocolTCP)
+			if p.Protocol != nil {
+				proto = string(*p.Protocol)
+			}
+			switch {
+			case p.Port == nil:
+				out = append(out, proto+"/ANY")
+			case p.Port.Type == intstr.Int:
+				out = append(out, proto+"/"+strconv.Itoa(int(p.Port.IntVal)))
+			default:
+				out = append(out, proto+"/"+p.Port.StrVal)
+			}
+		}
+	}
+	return out
+}
+
+func policyNames(pols []networkingv1.NetworkPolicy) []string {
+	names := make([]string, 0, len(pols))
+	for _, p := range pols {
+		names = append(names, p.Name)
+	}
+	return names
+}
+
+// assertIngressPorts pins that the policy lets through exactly `port` on TCP
+// and nothing else: no second port, no all-port rule, no UDP sibling. The rule
+// and peer LAYOUT is deliberately not pinned — one rule per peer and one rule
+// carrying every peer are the same allowance, and pinning the layout would
+// fail a correct implementation.
+func assertIngressPorts(t *testing.T, pol *networkingv1.NetworkPolicy, port int) {
+	t.Helper()
+	got := ingressPorts(pol)
+	if len(got) == 0 {
+		t.Fatalf("ingress allows no port at all, want TCP/%d", port)
+	}
+	want := "TCP/" + strconv.Itoa(port)
+	for _, p := range got {
+		if p != want {
+			t.Errorf("ingress allows %q, want only %q", p, want)
+		}
+	}
+}
+
+// getSessionIngressPolicy reads the reconciled B2 policy back out of the
+// fake API — the object an operator would see with `kubectl get netpol`.
+func getSessionIngressPolicy(t *testing.T, ctx context.Context, client *fake.Clientset, ns string) *networkingv1.NetworkPolicy {
+	t.Helper()
+	pol, err := client.NetworkingV1().NetworkPolicies(ns).Get(ctx, "pacwai-session-ingress", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get network policy pacwai-session-ingress in %q: %v", ns, err)
+	}
+	return pol
+}
+
+// assertSessionIngressPeers pins the peer half of the boundary: exactly the
+// selector peer (when a peer is configured) plus exactly the configured CIDRs,
+// and nothing else. Every assertion here is a widening the policy must not
+// contain — an empty peer, a half-selector, or a blanket CIDR.
+func assertSessionIngressPeers(t *testing.T, pol *networkingv1.NetworkPolicy, peer *SessionIngressPeer, cidrs []string) {
+	t.Helper()
+
+	peers := ingressPeers(pol)
+	if peer == nil && len(cidrs) == 0 {
+		if len(peers) != 0 {
+			t.Fatalf("ingress peers = %d, want none (deny-all names no peer): %v", len(peers), peers)
+		}
+		return
+	}
+
+	wantSelectors := 0
+	if peer != nil {
+		wantSelectors = 1
+	}
+	if got := selectorPeers(pol); len(got) != wantSelectors {
+		t.Fatalf("peers carrying both selectors = %d, want %d (all peers: %v)", len(got), wantSelectors, peers)
+	}
+	if peer != nil {
+		p := selectorPeers(pol)[0]
+		if ns := p.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"]; ns != peer.Namespace {
+			t.Errorf("namespaceSelector %s = %q, want %q", "kubernetes.io/metadata.name", ns, peer.Namespace)
+		}
+		for key, want := range map[string]string{
+			"app.kubernetes.io/name":      peer.Name,
+			"app.kubernetes.io/instance":  peer.Instance,
+			"app.kubernetes.io/component": "server",
+		} {
+			if got := p.PodSelector.MatchLabels[key]; got != want {
+				t.Errorf("podSelector %s = %q, want %q", key, got, want)
+			}
+		}
+	}
+
+	wantCIDRs := slices.Clone(cidrs)
+	slices.Sort(wantCIDRs)
+	if got := ingressCIDRs(pol); !slices.Equal(got, wantCIDRs) {
+		t.Errorf("ingress IPBlocks = %v, want exactly the configured %v", got, wantCIDRs)
+	}
+	for _, p := range peers {
+		if p.IPBlock == nil && p.NamespaceSelector == nil && p.PodSelector == nil {
+			t.Errorf("peer selects nothing, which allows every source: %+v", p)
+		}
+		if p.IPBlock != nil && (p.IPBlock.CIDR == "0.0.0.0/0" || p.IPBlock.CIDR == "::/0") {
+			t.Errorf("ingress IPBlock %q is a blanket allowance", p.IPBlock.CIDR)
+		}
+	}
+}
+
+// TestBuildSessionIngressNetworkPolicy pins the object shape of the B2
+// ingress allowance: a separate ingress-only policy selecting just the session
+// pods, allowing exactly the configured TCP port, from exactly the configured
+// peers.
+func TestBuildSessionIngressNetworkPolicy(t *testing.T) {
+	const ns = "pacwai-acme"
+	peer := &SessionIngressPeer{Namespace: "platform", Name: "pacwai", Instance: "prod-1"}
+	cidrs := []string{"198.51.100.0/24"}
+
+	pol := buildSessionIngressNetworkPolicy(ns, 8443, peer, cidrs)
+	if pol == nil {
+		t.Fatal("buildSessionIngressNetworkPolicy = nil, want a *networkingv1.NetworkPolicy")
+	}
+	if pol.Name != "pacwai-session-ingress" || pol.Namespace != ns {
+		t.Errorf("policy coordinates = %s/%s, want %s/%s", pol.Namespace, pol.Name, ns, "pacwai-session-ingress")
+	}
+	if got := pol.Spec.PodSelector.MatchLabels["app"]; got != "pacwai-session" {
+		t.Errorf("podSelector = %v, want app=pacwai-session (only session pods are selected)", pol.Spec.PodSelector.MatchLabels)
+	}
+	// Ingress ONLY. Listing Egress here would drag the session pods into this
+	// policy's egress set as well, silently coupling the two boundaries.
+	if len(pol.Spec.PolicyTypes) != 1 || pol.Spec.PolicyTypes[0] != networkingv1.PolicyTypeIngress {
+		t.Errorf("policyTypes = %v, want exactly [Ingress]", pol.Spec.PolicyTypes)
+	}
+	if len(pol.Spec.Ingress) == 0 {
+		t.Fatal("ingress rules = 0, want the configured allowance")
+	}
+	// Exactly one port, and it is the one that was passed in — not a
+	// hardcoded 3000, and not "all ports".
+	assertIngressPorts(t, pol, 8443)
+	if ingressAllowAll(pol) {
+		t.Error("an ingress rule with no peers allows every source")
+	}
+	assertSessionIngressPeers(t, pol, peer, cidrs)
+
+	t.Run("no peer and no CIDRs is an ingress-only deny-all", func(t *testing.T) {
+		pol := buildSessionIngressNetworkPolicy(ns, 3000, nil, nil)
+		if pol == nil {
+			t.Fatal("buildSessionIngressNetworkPolicy(ns, port, nil, nil) = nil, want a policy")
+		}
+		// The policy still exists and still selects the session pods — it is
+		// the object that records "nothing is allowed in" — but it names no
+		// peer and contains no rule that would allow one.
+		if n := len(ingressPeers(pol)); n != 0 {
+			t.Errorf("ingress peers = %d, want none: %v", n, ingressPeers(pol))
+		}
+		if ingressAllowAll(pol) {
+			t.Error("a rule with no peers allows every source; deny-all means no rules")
+		}
+		if len(pol.Spec.PolicyTypes) != 1 || pol.Spec.PolicyTypes[0] != networkingv1.PolicyTypeIngress {
+			t.Errorf("policyTypes = %v, want exactly [Ingress]", pol.Spec.PolicyTypes)
+		}
+		if got := pol.Spec.PodSelector.MatchLabels["app"]; got != "pacwai-session" {
+			t.Errorf("podSelector = %v, want app=pacwai-session", pol.Spec.PodSelector.MatchLabels)
+		}
+	})
+
+	t.Run("CIDRs without a peer allow only those CIDRs", func(t *testing.T) {
+		// An out-of-cluster control plane with no in-cluster peer is a valid
+		// configuration: explicit IPBlock peers, no selector peer.
+		cidrs := []string{"198.51.100.0/24", "2001:db8::/32"}
+		pol := buildSessionIngressNetworkPolicy(ns, 3000, nil, cidrs)
+		if got := selectorPeers(pol); len(got) != 0 {
+			t.Errorf("selector peers = %d, want 0 when no peer is configured", len(got))
+		}
+		assertSessionIngressPeers(t, pol, nil, cidrs)
+		assertIngressPorts(t, pol, 3000)
+	})
+
+	t.Run("a blanket CIDR is never synthesised", func(t *testing.T) {
+		// egressRules adds 0.0.0.0/0 for DNS on purpose; the ingress boundary
+		// must not invent an equivalent (config.go rejects it too).
+		for _, in := range [][]string{nil, {}, {"10.0.0.0/8"}} {
+			pol := buildSessionIngressNetworkPolicy(ns, 3000, nil, in)
+			for _, cidr := range ingressCIDRs(pol) {
+				if cidr == "0.0.0.0/0" || cidr == "::/0" {
+					t.Errorf("cidrs %v produced the blanket ingress peer %q", in, cidr)
+				}
+			}
+		}
+	})
+}
+
+// TestK8sSessionStartReconcilesSessionIngress pins the reconciliation half of
+// B2 against a fake API: StartSession creates pacwai-session-ingress from the
+// session configuration, and a later start over the SAME namespace with
+// changed configuration updates that object (the session policies are
+// reconciled, unlike the run policy's create-once contract).
+func TestK8sSessionStartReconcilesSessionIngress(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewSimpleClientset()
+	const ns = "pacwai-acme"
+	req := SessionRequest{SessionID: "ses_ingress_1", WorkspaceSlug: "acme"}
+
+	cfg := sessionTestCfg()
+	cfg.SessionPort = 8443
+	cfg.SessionIngressPeer = &SessionIngressPeer{Namespace: "platform", Name: "pacwai", Instance: "prod-1"}
+	cfg.SessionIngressCIDRs = []string{"198.51.100.0/24"}
+
+	if _, _, err := NewK8sSession(client, cfg).StartSession(ctx, req); err != nil {
+		t.Fatalf("first StartSession = %v", err)
+	}
+	pol := getSessionIngressPolicy(t, ctx, client, ns)
+	// The allowed port is the configured one (8443), not a default — a policy
+	// that allowed a different port than SessionTarget dials would produce a
+	// pod that is up but unreachable.
+	assertIngressPorts(t, pol, 8443)
+	assertSessionIngressPeers(t, pol, cfg.SessionIngressPeer, cfg.SessionIngressCIDRs)
+
+	// A second start with a different peer, port and CIDR set must land on the
+	// SAME object: the namespace keeps exactly three policies and the stored
+	// ingress boundary now describes the new configuration.
+	cfg.SessionPort = 9443
+	cfg.SessionIngressPeer = &SessionIngressPeer{Namespace: "canary", Name: "pacwai", Instance: "next"}
+	cfg.SessionIngressCIDRs = []string{"203.0.113.0/24"}
+	if _, _, err := NewK8sSession(client, cfg).StartSession(ctx, req); err != nil {
+		t.Fatalf("second StartSession = %v", err)
+	}
+	policies, err := client.NetworkingV1().NetworkPolicies(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list network policies: %v", err)
+	}
+	if len(policies.Items) != 3 {
+		t.Errorf("network policies after re-Start = %d (%v), want 3 (no duplicated or dropped policy)",
+			len(policies.Items), policyNames(policies.Items))
+	}
+	pol = getSessionIngressPolicy(t, ctx, client, ns)
+	assertIngressPorts(t, pol, 9443)
+	assertSessionIngressPeers(t, pol, cfg.SessionIngressPeer, cfg.SessionIngressCIDRs)
+}
+
+// TestK8sSessionIngressRemovedConfigDeniesAll is the security regression this
+// slice exists for: an operator who takes the peer/CIDR configuration away
+// must not leave the previous allowance behind. The reconciled policy becomes
+// an ingress-only deny-all, so session pods stop being reachable until
+// configuration says otherwise.
+func TestK8sSessionIngressRemovedConfigDeniesAll(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewSimpleClientset()
+	const ns = "pacwai-acme"
+	req := SessionRequest{SessionID: "ses_ingress_2", WorkspaceSlug: "acme"}
+
+	cfg := sessionTestCfg()
+	if _, _, err := NewK8sSession(client, cfg).StartSession(ctx, req); err != nil {
+		t.Fatalf("first StartSession = %v", err)
+	}
+	// Precondition: the peer really was allowed in, so removing it proves
+	// something. (If this fails, buildSessionIngressNetworkPolicy is wrong and
+	// the removal assertion below would be vacuous.)
+	before := getSessionIngressPolicy(t, ctx, client, ns)
+	if len(ingressPeers(before)) == 0 {
+		t.Fatal("precondition: the first start allowed no peer in — fix the builder before reading this test")
+	}
+
+	cfg.SessionIngressPeer = nil
+	cfg.SessionIngressCIDRs = nil
+	if _, _, err := NewK8sSession(client, cfg).StartSession(ctx, req); err != nil {
+		t.Fatalf("second StartSession = %v", err)
+	}
+
+	after := getSessionIngressPolicy(t, ctx, client, ns)
+	if n := len(ingressPeers(after)); n != 0 {
+		t.Errorf("after removing the peer configuration the policy still names %d ingress peer(s): %v", n, ingressPeers(after))
+	}
+	if ingressAllowAll(after) {
+		t.Error("after removing the peer configuration an ingress rule allows every source")
+	}
+	if len(after.Spec.PolicyTypes) != 1 || after.Spec.PolicyTypes[0] != networkingv1.PolicyTypeIngress {
+		t.Errorf("policyTypes = %v, want exactly [Ingress]", after.Spec.PolicyTypes)
+	}
+}
+
+// TestK8sSessionIngressPolicyExistsWithoutPeer pins that the third policy is
+// reconciled even when nothing is configured: a fresh install gets an explicit
+// ingress-only deny-all for its session pods rather than "whatever the
+// namespace happens to allow", and StartSession does not skip the object.
+func TestK8sSessionIngressPolicyExistsWithoutPeer(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewSimpleClientset()
+	const ns = "pacwai-acme"
+	req := SessionRequest{SessionID: "ses_ingress_3", WorkspaceSlug: "acme"}
+
+	cfg := sessionTestCfg()
+	cfg.SessionIngressPeer = nil
+	cfg.SessionIngressCIDRs = nil
+	if _, _, err := NewK8sSession(client, cfg).StartSession(ctx, req); err != nil {
+		t.Fatalf("StartSession = %v", err)
+	}
+	policies, err := client.NetworkingV1().NetworkPolicies(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list network policies: %v", err)
+	}
+	for _, want := range []string{"pacwai-egress", "pacwai-session-egress", "pacwai-session-ingress"} {
+		if n := countString(policyNames(policies.Items), want); n != 1 {
+			t.Errorf("policy %q appears %d times, want exactly 1 (have %v)", want, n, policyNames(policies.Items))
+		}
+	}
+	pol := getSessionIngressPolicy(t, ctx, client, ns)
+	if n := len(ingressPeers(pol)); n != 0 {
+		t.Errorf("ingress peers = %d, want none when no peer is configured: %v", n, ingressPeers(pol))
+	}
+	if ingressAllowAll(pol) {
+		t.Error("an unconfigured session must not be reachable from every source")
 	}
 }
 

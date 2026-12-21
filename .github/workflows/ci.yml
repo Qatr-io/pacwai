@@ -67,8 +67,10 @@ jobs:
       - name: Lint chart
         run: helm lint deploy/helm/pacwai
       - name: Render templates
-        run: helm template pacwai deploy/helm/pacwai > /dev/null
+        run: helm template pacwai deploy/helm/pacwai > /tmp/pacwai-chart.yaml
+      - name: Check Deployment selector isolation
+        run: python3 deploy/helm/pacwai/tests/selector_isolation.py /tmp/pacwai-chart.yaml
       - name: Render external-db variant
-        run: >
-          helm template pacwai deploy/helm/pacwai --set postgres.enabled=false
-          --set postgres.external.url=postgres://u:p@h:5432/d > /dev/null
+        run: |
+          helm template pacwai deploy/helm/pacwai --set postgres.enabled=false --set postgres.external.url=postgres://u:p@h:5432/d > /tmp/pacwai-chart-external.yaml
+          ! grep -q 'POSTGRES_PASSWORD:' /tmp/pacwai-chart-external.yaml

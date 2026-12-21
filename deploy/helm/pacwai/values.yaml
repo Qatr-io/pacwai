@@ -108,6 +108,13 @@ runner:
     # lifecycle tests, or to the built pacwai-session:s10a image for
     # openvscode-server + OpenCode (deploy/images/pacwai-session-real).
     sessionImage: ""
+    # IDE listener port for interactive session pods
+    # (PACWAI_K8S_SESSION_PORT). ONE value, three consumers, so they cannot
+    # drift: the pod's PACWAI_SESSION_PORT (the image entrypoint passes it to
+    # openvscode-server --port), the control plane's readiness/IDE dial, and
+    # the port the generated pacwai-session-ingress NetworkPolicy allows.
+    # Must be 1-65535 — anything else is refused at startup, not defaulted.
+    sessionPort: 3000
     # Pod-reachable control-plane URL the pods report through (a pod's
     # only credential is its run-scoped GSA token). In-cluster example:
     # http://<fullname>.<namespace>.svc:<service.port>
@@ -126,6 +133,20 @@ runner:
     # namespace policy and never widens stage-run egress. Empty = DNS only;
     # set the destinations your users' git/provider endpoints require.
     sessionEgressCidrs: []
+    # Additional INGRESS peers allowed to reach session IDEs
+    # (PACWAI_K8S_SESSION_INGRESS_CIDRS), as CIDR strings. These are EXTRA
+    # peers — for an out-of-cluster or local control plane that is not the
+    # release's own server pods. When both are set they are additive peers
+    # (selector + CIDRs), never an override; CIDRs-only is supported for a
+    # non-chart/out-of-cluster control plane. Empty by default: the chart
+    # already allows this release's pods.
+    #
+    # WARNING: every host inside a listed range can open a user's IDE, which
+    # runs with --without-connection-token (the per-session IDE cookie is the
+    # only gate). Keep ranges as narrow as the topology allows. Blanket ranges
+    # (0.0.0.0/0, ::/0) are FORBIDDEN — config.Load refuses them at startup
+    # rather than rendering an allow-everything rule.
+    sessionIngressCidrs: []
     # Stub-only knob (S5-c3): pods emit a secret-carrying diff so the
     # server-side scan can be verified end-to-end. Dies with the stub
     # in S7 — never enable against real agents.

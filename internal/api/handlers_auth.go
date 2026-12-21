@@ -1,6 +1,7 @@
 package api
 
 import (
+	"log/slog"
 	"net/http"
 	"regexp"
 	"strings"
@@ -114,8 +115,23 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"user": u})
 }
 
-// Logout clears the session cookie.
-func (h *Handler) Logout(w http.ResponseWriter, _ *http.Request) {
+// Logout clears the login cookie, expires the actor's path-scoped IDE cookies
+// using the server-side session inventory, and closes this replica's IDE
+// sockets. Other replicas still enforce current user/workspace/project/session
+// access at their periodic socket validation; logout is not a distributed
+// login-session revocation mechanism.
+func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
+	userID := actorID(r)
+	sessionIDs, err := h.dom.ListAgentSessionIDs(r.Context(), userID)
+	if err != nil {
+		// Logging out must still succeed locally if the inventory is unavailable.
+		// The login cookie is cleared and every IDE request also requires it.
+		slog.Error("logout: list IDE sessions for cookie cleanup", "err", err)
+	} else {
+		expireIDECookiesForSessions(w, sessionIDs, h.cfg.CookieSecure)
+	}
+	clearIDECookies(w, r, h.cfg.CookieSecure)
+	h.ideSockets.closeUser(userID)
 	auth.ClearSessionCookie(w, h.cfg.CookieSecure)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
