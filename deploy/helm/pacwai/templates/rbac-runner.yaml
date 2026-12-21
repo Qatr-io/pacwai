@@ -5,8 +5,8 @@ verbs — the runner creates one namespace + NetworkPolicy + pod per run
 namespace (pacwai-<workspace-slug>), OUTSIDE the release namespace, so a
 namespaced Role cannot express it. Verbs mirror the runner's exact API
 calls (internal/runner/k8s.go): namespaces get/create, networkpolicies
-create (AlreadyExists tolerated), pods get/create/delete (start, poll,
-stop/timeout supersede).
+create/get/update (run policy create; session policy get/update to reconcile
+it), pods get/create/delete (start, poll, stop/timeout supersede).
 */}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -20,7 +20,7 @@ rules:
     verbs: ["get", "create"]
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
-    verbs: ["create"]
+    verbs: ["create", "get", "update"]
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "create", "delete"]

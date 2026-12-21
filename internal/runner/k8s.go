@@ -156,12 +156,10 @@ func sanitizeSlug(slug string) string {
 	return strings.Trim(nonSlugRE.ReplaceAllString(strings.ToLower(slug), "-"), "-")
 }
 
-// buildNetworkPolicy builds the per-namespace egress policy: ingress is
-// deny-all (no allowances at all — the pod initiates, nothing reaches in),
-// egress explicitly allows DNS (port 53, UDP+TCP, any address) plus one
-// IPBlock per configured CIDR. PolicyTypes must list Ingress and Egress
-// for real clusters to enforce anything at all.
-func buildNetworkPolicy(ns string, egressCIDRs []string) *networkingv1.NetworkPolicy {
+// egressRules builds the DNS + configured-CIDR egress rules shared by the
+// run policy and the session-only additive policy. Each configured CIDR is
+// allowed on all ports; DNS remains UDP/TCP port 53.
+func egressRules(egressCIDRs []string) []networkingv1.NetworkPolicyEgressRule {
 	udp := corev1.ProtocolUDP
 	tcp := corev1.ProtocolTCP
 	dnsPort := intstr.FromInt32(53)
@@ -177,6 +175,14 @@ func buildNetworkPolicy(ns string, egressCIDRs []string) *networkingv1.NetworkPo
 			To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: cidr}}},
 		})
 	}
+	return rules
+}
+
+// buildNetworkPolicy builds the per-namespace run policy: ingress is
+// deny-all (no allowances at all — the pod initiates, nothing reaches in),
+// egress explicitly allows DNS plus the configured CIDRs. PolicyTypes must
+// list Ingress and Egress for real clusters to enforce anything at all.
+func buildNetworkPolicy(ns string, egressCIDRs []string) *networkingv1.NetworkPolicy {
 	return &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "pacwai-egress",
@@ -186,7 +192,25 @@ func buildNetworkPolicy(ns string, egressCIDRs []string) *networkingv1.NetworkPo
 		Spec: networkingv1.NetworkPolicySpec{
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress},
 			Ingress:     []networkingv1.NetworkPolicyIngressRule{}, // deny-all
-			Egress:      rules,
+			Egress:      egressRules(egressCIDRs),
+		},
+	}
+}
+
+// buildSessionNetworkPolicy is additive to the namespace run policy. It
+// selects only interactive session pods and changes EGRESS only; ingress stays
+// deny-all until the S10 proxy installs a separate, narrowly selected rule.
+func buildSessionNetworkPolicy(ns string, egressCIDRs []string) *networkingv1.NetworkPolicy {
+	return &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pacwai-session-egress",
+			Namespace: ns,
+			Labels:    map[string]string{"app": appLabelValue},
+		},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "pacwai-session"}},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+			Egress:      egressRules(egressCIDRs),
 		},
 	}
 }
@@ -395,6 +419,31 @@ func ensureNetworkPolicy(ctx context.Context, client kubernetes.Interface, ns st
 		ctx, buildNetworkPolicy(ns, egressCIDRs), metav1.CreateOptions{})
 	if err != nil && !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("k8s runner: create network policy in %q: %w", ns, err)
+	}
+	return nil
+}
+
+// ensureSessionNetworkPolicy creates or reconciles the additive session-only
+// egress policy. Unlike the run policy's create-once contract, session config
+// may change between starts; updating the existing object makes a pre-existing
+// workspace namespace pick up the new destinations without deleting pods.
+func ensureSessionNetworkPolicy(ctx context.Context, client kubernetes.Interface, ns string, egressCIDRs []string) error {
+	desired := buildSessionNetworkPolicy(ns, egressCIDRs)
+	policies := client.NetworkingV1().NetworkPolicies(ns)
+	existing, err := policies.Get(ctx, desired.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		if _, err := policies.Create(ctx, desired, metav1.CreateOptions{}); err != nil && !apierrors.IsAlreadyExists(err) {
+			return fmt.Errorf("k8s session runner: create session network policy in %q: %w", ns, err)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("k8s session runner: get session network policy in %q: %w", ns, err)
+	}
+	existing.Labels = desired.Labels
+	existing.Spec = desired.Spec
+	if _, err := policies.Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("k8s session runner: reconcile session network policy in %q: %w", ns, err)
 	}
 	return nil
 }

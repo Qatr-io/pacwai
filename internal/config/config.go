@@ -67,6 +67,12 @@ type Config struct {
 	// pods can never report — startup warns when it does not look
 	// reachable (cmd/pacwai warnAPIEgress).
 	K8sEgressCIDRs []string
+	// K8sSessionEgressCIDRs are additional egress destinations for
+	// interactive session pods only (git/provider HTTPS, for example).
+	// They are additive to the namespace policy and never widen run-pod
+	// egress. Empty means DNS only; the real IDE image needs explicit
+	// destinations for clone/push and provider calls.
+	K8sSessionEgressCIDRs []string
 	// K8sAPIURL is the in-cluster base URL the agent pod calls back to
 	// with its GSA token (report path, design §6).
 	K8sAPIURL string
@@ -98,6 +104,13 @@ func Load() (*Config, error) {
 		for _, part := range strings.Split(v, ",") {
 			if p := strings.TrimSpace(part); p != "" {
 				cfg.K8sEgressCIDRs = append(cfg.K8sEgressCIDRs, p)
+			}
+		}
+	}
+	if v := os.Getenv("PACWAI_K8S_SESSION_EGRESS_CIDRS"); v != "" {
+		for _, part := range strings.Split(v, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				cfg.K8sSessionEgressCIDRs = append(cfg.K8sSessionEgressCIDRs, p)
 			}
 		}
 	}
@@ -189,6 +202,11 @@ func Load() (*Config, error) {
 		for _, c := range cfg.K8sEgressCIDRs {
 			if _, err := netip.ParsePrefix(c); err != nil {
 				return nil, fmt.Errorf("PACWAI_K8S_EGRESS_CIDRS: %q: %w", c, err)
+			}
+		}
+		for _, c := range cfg.K8sSessionEgressCIDRs {
+			if _, err := netip.ParsePrefix(c); err != nil {
+				return nil, fmt.Errorf("PACWAI_K8S_SESSION_EGRESS_CIDRS: %q: %w", c, err)
 			}
 		}
 	}

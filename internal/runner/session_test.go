@@ -28,9 +28,10 @@ var (
 
 func sessionTestCfg() SessionConfig {
 	return SessionConfig{
-		NamespacePrefix: "pacwai",
-		SessionImage:    "registry.example/pacwai-session:v1",
-		EgressCIDRs:     []string{"10.0.0.0/8"},
+		NamespacePrefix:    "pacwai",
+		SessionImage:       "registry.example/pacwai-session:v1",
+		RunEgressCIDRs:     []string{"10.0.0.0/8"},
+		SessionEgressCIDRs: []string{"192.0.2.0/24"},
 	}
 }
 
@@ -116,6 +117,29 @@ func TestBuildSessionPodOptionalFields(t *testing.T) {
 	}
 }
 
+// TestBuildSessionNetworkPolicy pins the additive egress boundary: only
+// session pods are selected, only egress is affected, and DNS plus the
+// configured session destinations are present.
+func TestBuildSessionNetworkPolicy(t *testing.T) {
+	pol := buildSessionNetworkPolicy("pacwai-acme", []string{"192.0.2.0/24"})
+	if pol.Name != "pacwai-session-egress" || pol.Namespace != "pacwai-acme" {
+		t.Fatalf("policy coordinates = %s/%s", pol.Namespace, pol.Name)
+	}
+	if pol.Spec.PodSelector.MatchLabels["app"] != "pacwai-session" {
+		t.Errorf("pod selector = %v, want app=pacwai-session", pol.Spec.PodSelector.MatchLabels)
+	}
+	if len(pol.Spec.PolicyTypes) != 1 || pol.Spec.PolicyTypes[0] != "Egress" {
+		t.Errorf("policy types = %v, want Egress only", pol.Spec.PolicyTypes)
+	}
+	if !egressAllowsPort(pol, 53) {
+		t.Error("session policy must retain DNS port 53")
+	}
+	got := egressCIDRs(pol)
+	if len(got) != 2 || got[0] != "0.0.0.0/0" || got[1] != "192.0.2.0/24" {
+		t.Errorf("egress CIDRs = %v, want DNS peer plus 192.0.2.0/24", got)
+	}
+}
+
 // TestBuildSessionPodSecurityContext pins the hardening parity with the stage
 // runner: nobody 65534, FSGroup for the emptyDir, drop ALL, read-only root.
 func TestBuildSessionPodSecurityContext(t *testing.T) {
@@ -177,6 +201,13 @@ func TestK8sSessionStart(t *testing.T) {
 	if _, err := client.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{}); err != nil {
 		t.Errorf("namespace %q not created: %v", ns, err)
 	}
+	policies, err := client.NetworkingV1().NetworkPolicies(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list network policies: %v", err)
+	}
+	if len(policies.Items) != 2 {
+		t.Errorf("network policies = %d, want run + session policies", len(policies.Items))
+	}
 	pods, err := client.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		t.Fatalf("list pods: %v", err)
@@ -196,6 +227,30 @@ func TestK8sSessionStart(t *testing.T) {
 	pods, _ = client.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
 	if len(pods.Items) != 1 {
 		t.Errorf("after re-Start: %d pods, want exactly 1", len(pods.Items))
+	}
+}
+
+// TestK8sSessionReconcilesSessionEgress pins that an existing workspace
+// namespace receives changed session destinations on a later start.
+func TestK8sSessionReconcilesSessionEgress(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewSimpleClientset()
+	cfg := sessionTestCfg()
+	req := SessionRequest{SessionID: "ses_egress", WorkspaceSlug: "acme"}
+	if _, _, err := NewK8sSession(client, cfg).StartSession(ctx, req); err != nil {
+		t.Fatalf("first StartSession = %v", err)
+	}
+	cfg.SessionEgressCIDRs = []string{"198.51.100.0/24"}
+	if _, _, err := NewK8sSession(client, cfg).StartSession(ctx, req); err != nil {
+		t.Fatalf("second StartSession = %v", err)
+	}
+	pol, err := client.NetworkingV1().NetworkPolicies("pacwai-acme").Get(ctx, "pacwai-session-egress", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get session policy: %v", err)
+	}
+	got := egressCIDRs(pol)
+	if len(got) != 2 || got[1] != "198.51.100.0/24" {
+		t.Errorf("reconciled egress CIDRs = %v, want 198.51.100.0/24", got)
 	}
 }
 

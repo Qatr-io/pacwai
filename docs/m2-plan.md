@@ -334,13 +334,14 @@ Follow-ups de revue S5-c1 (backlog, horodatés) :
   user (table dédiée), appliqués au lancement de openvscode-server
   (install des extensions via CLI au boot du container) ; image de base
   avec un set commun d'extensions, profil user en overlay.
-- **Proxy par le control plane** : `/api/v1/vscode/{session_key}/{token}`
+- **Proxy par le control plane** : `/api/v1/vscode/{session_key}`
   (HTTP + WebSocket, sub-resources comprises : scripts, WASM, workers,
-  extensions) — l'accès est gated par un **token cryptographique par
-  session** (claims `{session_key, user_id}`, révocable au stop/delete),
-  pas par le cookie de session ; route cookie séparée pour l'origine de
-  production vérifiée ; le token ne voyage jamais dans l'URL console
-  (handshake : la console demande une URL signée).
+  extensions) — openvscode-server utilise ce préfixe comme
+  `--server-base-path`, donc ses assets absolus restent sous la route.
+  L'accès est gated par un **cookie HttpOnly cryptographique par session**
+  (claims `{session_key, project_id, user_id}`, révocable au stop/delete),
+  distinct du cookie de login ; le handshake authentifié le pose et
+  retourne une URL relative, jamais le token dans l'URL console.
 - **Terminal PTY** : WebSocket par session vers le PTY du container
   (l'UI du CLI agent elle-même : OpenCode, Claude Code, …) ; PTY live
   ré-attachable (survit au départ du navigateur), transcript écrit,
@@ -349,8 +350,10 @@ Follow-ups de revue S5-c1 (backlog, horodatés) :
   jetables — le repo reste la source de vérité (finalize pousse), l'IDE
   n'est qu'une vue de travail.
 - **Sandbox** : le container session n'a ni clé gateway ni token repo du
-  workspace — seulement les credentials du user (ci-dessus) ; egress =
-  même NetworkPolicy que l'agent (S5).
+  workspace — seulement les credentials du user (ci-dessus). Le run
+  conserve sa NetworkPolicy ; les destinations egress supplémentaires des
+  sessions (git/provider) sont dans une policy additive limitée aux pods
+  `app=pacwai-session`.
 - **Tests** : token A (projet A) refusé sur la session B ; token révoqué
   au stop ; viewer lecture seule (IDE + PTY) ; idle kill ; ré-attachement
   PTY ; proxy + matrice d'accès en smoke.

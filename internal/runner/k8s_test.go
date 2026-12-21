@@ -356,8 +356,9 @@ func TestNamespaceFor(t *testing.T) {
 
 // TestBuildNetworkPolicy pins the per-namespace policy shape: ingress is
 // deny-all (no allowances at all), egress explicitly allows DNS (port 53)
-// plus exactly one IPBlock per configured CIDR. policyTypes and the label
-// keys are deliberately NOT pinned — the spec leaves both open.
+// plus exactly one IPBlock per configured CIDR. Both policy types are
+// pinned because dropping either silently disables that isolation direction;
+// label keys are deliberately NOT pinned.
 func TestBuildNetworkPolicy(t *testing.T) {
 	const ns = "pacwai-acme"
 	egress := []string{"10.0.0.0/8", "192.168.0.0/16"}
@@ -377,6 +378,10 @@ func TestBuildNetworkPolicy(t *testing.T) {
 	}
 	if len(pol.Spec.Ingress) != 0 {
 		t.Errorf("ingress allowances = %d, want 0 (deny-all): %v", len(pol.Spec.Ingress), pol.Spec.Ingress)
+	}
+	if !slices.Contains(pol.Spec.PolicyTypes, networkingv1.PolicyTypeIngress) ||
+		!slices.Contains(pol.Spec.PolicyTypes, networkingv1.PolicyTypeEgress) {
+		t.Errorf("policyTypes = %v, want both Ingress and Egress", pol.Spec.PolicyTypes)
 	}
 	if !egressAllowsPort(pol, 53) {
 		t.Error("egress does not explicitly allow DNS port 53")

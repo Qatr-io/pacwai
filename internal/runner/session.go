@@ -14,10 +14,12 @@
 // work, so it runs AS the user's credentials (the mirror of the zero-
 // credential stage runs, design m2-plan S10).
 //
-// Deferred by design (documented follow-ups): the real session image and its
-// writable-volume layout (openvscode-server needs a data dir — S10a), the
-// NetworkPolicy ingress rule the S10a proxy needs to reach the IDE (the
-// shared per-namespace policy here is egress-only, like the run policy), and
+// The real session image (deploy/images/pacwai-session-real) keeps all mutable
+// VS Code/OpenCode state under /workspace through its entrypoint; the stub
+// remains the default for lifecycle tests until that image is selected by
+// configuration. Deferred by design: the NetworkPolicy ingress rule the S10a
+// proxy needs to reach the IDE (the shared per-namespace policy has ingress
+// deny-all, while egress is limited to DNS + configured CIDRs), and
 // Secret-resource injection of the PATs (env vars for now — a documented
 // hardening follow-up, see StartSession).
 package runner
@@ -79,10 +81,14 @@ type SessionConfig struct {
 	// CLIs in S10; a stub for S11a-ii wiring). Distinct from the run agent
 	// image: a session is long-lived and user-credentialed, a run is not.
 	SessionImage string
-	// EgressCIDRs are the egress allowances the per-namespace NetworkPolicy
-	// grants beyond DNS (the same list the stage runner uses — one policy per
-	// namespace, created once).
-	EgressCIDRs []string
+	// RunEgressCIDRs is the shared run policy's CIDR list. It is created here
+	// so session pods inherit the namespace's ingress deny-all; it does not
+	// grant session pods the run policy's destinations.
+	RunEgressCIDRs []string
+	// SessionEgressCIDRs are additional destinations allowed only for pods
+	// labelled app=pacwai-session. The additive policy is reconciled on every
+	// StartSession so existing namespaces pick up configuration changes.
+	SessionEgressCIDRs []string
 }
 
 // workspaceVolume and workspaceMount are the session's writable emptyDir —
@@ -123,10 +129,9 @@ func sessionPodName(sessionID string) string {
 // root filesystem; the emptyDir is group-writable via FSGroup) — the session
 // is the user's code, but it still must not escape the container.
 //
-// NOTE (S10a follow-up): the real openvscode-server image needs writable
-// storage beyond /workspace (its data/config dir); this stub does not, so the
-// read-only root filesystem is safe here and the volume layout lands with the
-// real image.
+// The real openvscode-server image's entrypoint keeps its data/config dirs
+// under this same writable /workspace, so the read-only root filesystem is
+// safe for both the stub and the real image.
 func buildSessionPod(req SessionRequest, ns, podName string, cfg SessionConfig) *corev1.Pod {
 	noAutomount := false
 	nonRoot := true
@@ -195,7 +200,10 @@ func (s *K8sSession) StartSession(ctx context.Context, req SessionRequest) (stri
 	if err := ensureNamespace(ctx, s.client, ns); err != nil {
 		return "", "", err
 	}
-	if err := ensureNetworkPolicy(ctx, s.client, ns, s.cfg.EgressCIDRs); err != nil {
+	if err := ensureNetworkPolicy(ctx, s.client, ns, s.cfg.RunEgressCIDRs); err != nil {
+		return "", "", err
+	}
+	if err := ensureSessionNetworkPolicy(ctx, s.client, ns, s.cfg.SessionEgressCIDRs); err != nil {
 		return "", "", err
 	}
 	podName := sessionPodName(req.SessionID)

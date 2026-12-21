@@ -103,10 +103,10 @@ runner:
     # Stub images (S5-c3) — the real agent images replace them in S7.
     prepareImage: ""
     agentImage: ""
-    # Interactive session workspace image (S11a-ii). Required when mode is
-    # k8s (the server refuses to start without it). The stub just stays
-    # Running so the pod lifecycle is verifiable on a real cluster; the real
-    # openvscode-server + OpenCode image lands in S10a and replaces it.
+    # Interactive session workspace image. Required when mode is k8s (the
+    # server refuses to start without it). Set it to pacwai-session:s5c3 for
+    # lifecycle tests, or to the built pacwai-session:s10a image for
+    # openvscode-server + OpenCode (deploy/images/pacwai-session-real).
     sessionImage: ""
     # Pod-reachable control-plane URL the pods report through (a pod's
     # only credential is its run-scoped GSA token). In-cluster example:
@@ -121,6 +121,11 @@ runner:
     # podCIDR (e.g. 10.244.0.0/24) — NOT the docker bridge (172.19.0.0/16).
     # Trade-off: allowing the Pod CIDR lets run pods reach any cluster pod.
     egressCidrs: []
+    # Additional egress destinations for interactive session pods only
+    # (git/provider HTTPS for the real IDE image). This is additive to the
+    # namespace policy and never widens stage-run egress. Empty = DNS only;
+    # set the destinations your users' git/provider endpoints require.
+    sessionEgressCidrs: []
     # Stub-only knob (S5-c3): pods emit a secret-carrying diff so the
     # server-side scan can be verified end-to-end. Dies with the stub
     # in S7 — never enable against real agents.
@@ -128,7 +133,7 @@ runner:
   rbac:
     # ClusterRole + ClusterRoleBinding granting the control-plane SA the
     # runner's verbs: namespaces get/create (cluster-scoped resource),
-    # networkpolicies create, pods get/create/delete. The runner creates
+    # networkpolicies create/get/update, pods get/create/delete. The runner creates
     # per-workspace namespaces and pods OUTSIDE the release namespace, so
     # this cannot be a namespaced Role.
     create: true
