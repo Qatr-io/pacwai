@@ -40,10 +40,23 @@ type AgentSession struct {
 	Ref          *string `json:"ref"`
 	Status       string  `json:"status"`
 	Saved        bool    `json:"saved"`
-	K8sNamespace *string `json:"k8s_namespace,omitempty"`
-	K8sPod       *string `json:"k8s_pod,omitempty"`
-	CreatedAt    any     `json:"created_at"`
-	UpdatedAt    any     `json:"updated_at"`
+	// PersistentStorage selects the persistent workspace: a deterministic
+	// ReadWriteOnce PVC per (user, project) pair instead of the historical
+	// emptyDir (plan §1). False is the zero value and keeps the emptyDir
+	// behaviour untouched. Never omitted from the JSON: the client always
+	// sees the session's storage mode.
+	PersistentStorage bool `json:"persistent_storage"`
+	// StorageSize is the session's Kubernetes storage quantity (normalized,
+	// e.g. "10Gi"): the requested size for a persistent session and the
+	// effective PVC size once a persistent start recorded it. NULL (nil)
+	// until a persistent start records one — serialized as null, never
+	// omitted. The session PATCH cannot change it (plan §1: a size change
+	// is an explicit growth at start, never a silent field edit).
+	StorageSize   *string `json:"storage_size"`
+	K8sNamespace  *string `json:"k8s_namespace,omitempty"`
+	K8sPod        *string `json:"k8s_pod,omitempty"`
+	CreatedAt     any     `json:"created_at"`
+	UpdatedAt     any     `json:"updated_at"`
 }
 
 // UserSecret is one of the user's stored credentials (git PAT, provider

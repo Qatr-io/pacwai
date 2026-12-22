@@ -52,6 +52,8 @@ export default function SessionsPage() {
   const [createOpen, setCreateOpen] = useState(false)
   const [title, setTitle] = useState('')
   const [ref, setRef] = useState('')
+  const [persistent, setPersistent] = useState(false)
+  const [storageSize, setStorageSize] = useState('')
   const [createErr, setCreateErr] = useState('')
   const [actionErr, setActionErr] = useState('')
   // Which running session has its workspace panel open (null = none).
@@ -67,12 +69,24 @@ export default function SessionsPage() {
     mutationFn: () => api.agentSessions.create(id!, {
       title: title.trim(),
       ref: ref.trim() || undefined,
+      // Checkbox off = historic emptyDir: send neither storage field so the
+      // wire payload stays exactly the legacy create. Checkbox on: an empty
+      // size stays absent so the server applies the admin minimum
+      // (min_storage_size) — never inject a client-side default.
+      ...(persistent
+        ? {
+            persistent_storage: true,
+            ...(storageSize.trim() ? { storage_size: storageSize.trim() } : {}),
+          }
+        : {}),
     }),
     onSuccess: () => {
       invalidate()
       setCreateOpen(false)
       setTitle('')
       setRef('')
+      setPersistent(false)
+      setStorageSize('')
       setCreateErr('')
     },
     onError: (e) => setCreateErr(e instanceof Error ? e.message : 'Request failed'),
@@ -298,6 +312,39 @@ export default function SessionsPage() {
               placeholder="main"
             />
           </Field>
+          <label className="flex cursor-pointer items-start gap-2.5 text-[13px]">
+            <input
+              type="checkbox"
+              className="mt-0.5 h-4 w-4 shrink-0 accent-teal-600"
+              checked={persistent}
+              onChange={(e) => setPersistent(e.target.checked)}
+            />
+            <span>
+              <span className="font-medium">Persistent storage</span>
+              <span className="block text-[12px] text-zinc-500">
+                Keep this session's workspace files across stops and restarts on a
+                dedicated volume. Persistent storage must be enabled by an instance
+                administrator — while it is off, creating a persistent session is
+                refused.
+              </span>
+            </span>
+          </label>
+          {persistent && (
+            <Field label="Storage size (optional)">
+              <input
+                aria-label="Storage size"
+                className="pw-input font-mono"
+                value={storageSize}
+                onChange={(e) => setStorageSize(e.target.value)}
+                placeholder="10Gi"
+              />
+              <p className="mt-1 text-[12px] text-zinc-400">
+                Kubernetes quantity — leave empty for the instance minimum. Explicit
+                sizes must stay within the range an instance admin configured. Existing
+                volumes can only grow: a smaller size is rejected.
+              </p>
+            </Field>
+          )}
           <p className="text-[12px] text-zinc-400">
             The session uses your stored Git and model-provider credentials.
           </p>

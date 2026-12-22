@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button, Card } from '@heroui/react'
 import { Modal } from './Modal'
@@ -15,6 +15,7 @@ import {
   type ProviderType,
 } from '../api'
 import { ErrorBanner, Field } from './ui'
+import { mergeDiscoveredModels, MODEL_CATALOG_LIMIT } from '../modelCatalog'
 
 /**
  * One rendered row: either a scope-local definition (the instance page, where
@@ -38,10 +39,12 @@ function effectiveMeta(row: ProviderRow): EffectiveModelProvider | null {
 }
 
 /**
- * The manual catalog is administered by ID only — there is no network model
- * discovery. The server derives the default (the explicit enabled default, else
- * the first enabled entry), so an empty or all-disabled catalog has none; this
- * mirror renders the same value the API returns as `default_model`.
+ * The manual catalog is administered by ID only. Backend discovery is optional
+ * (operator-gated) and merely pre-fills the draft for review — it never writes
+ * the stored catalog. The server derives the default (the explicit enabled
+ * default, else the first enabled entry), so an empty or all-disabled catalog
+ * has none; this mirror renders the same value the API returns as
+ * `default_model`.
  */
 function derivedDefaultModel(models: ProviderModel[]): string {
   let firstEnabled = ''
@@ -52,9 +55,6 @@ function derivedDefaultModel(models: ProviderModel[]): string {
   }
   return firstEnabled
 }
-
-/** Catalog entry ceiling enforced server-side. */
-const MODEL_CATALOG_LIMIT = 512
 
 /**
  * Client-side mirror of the server's ID rules — trimmed, non-empty, no '#', no
@@ -318,13 +318,26 @@ export function ProvidersSection({
   const [catalog, setCatalog] = useState<ProviderModel[]>([])
   const [newModelId, setNewModelId] = useState('')
   const [catalogErr, setCatalogErr] = useState('')
+  // Non-error feedback from the last discovery run (added/skipped/truncated).
+  const [discoverStatus, setDiscoverStatus] = useState('')
+  // Invalidate an in-flight discovery when the modal target changes or the
+  // catalog is saved. The response must never populate another draft.
+  const discoveryGeneration = useRef(0)
+
+  const closeCatalog = () => {
+    discoveryGeneration.current += 1
+    setCatalogTarget(null)
+    setDiscoverStatus('')
+  }
 
   const openCatalog = (provider: ProviderRow) => {
+    discoveryGeneration.current += 1
     setCatalogTarget(provider)
     // Copy the rows so a discarded draft can never mutate the query cache.
     setCatalog((provider.models ?? []).map((m) => ({ ...m })))
     setNewModelId('')
     setCatalogErr('')
+    setDiscoverStatus('')
   }
 
   const addModel = () => {
@@ -361,12 +374,51 @@ export function ProvidersSection({
       return api.providers.models.put(catalogTarget.id, catalog)
     },
     onSuccess: () => {
-      setCatalogTarget(null)
+      closeCatalog()
       setCatalogErr('')
       invalidate()
     },
     onError: (e) => setCatalogErr(e instanceof Error ? e.message : 'Request failed'),
   })
+
+  // Optional backend discovery (operator-gated). Discovered IDs merge into the
+  // draft for review — no PUT here, nothing is persisted until Save catalog.
+  const discoverModels = useMutation({
+    mutationFn: ({ id }: { id: string; generation: number }) => api.providers.models.discover(id),
+    onSuccess: (result, { generation }) => {
+      if (generation !== discoveryGeneration.current) return
+      // Merge into the latest draft, not the snapshot captured when the
+      // button was pressed: edits made while the request was in flight win.
+      setCatalog((current) => mergeDiscoveredModels(current, result.models))
+      setCatalogErr('')
+      const notes: string[] = []
+      if (result.models.length === 0) {
+        notes.push('Discovery returned no models — the catalog draft is unchanged.')
+      } else {
+        notes.push('Discovered models were merged into the current draft for review.')
+      }
+      if (result.skipped > 0) {
+        notes.push(`${result.skipped} upstream ID${result.skipped === 1 ? '' : 's'} skipped.`)
+      }
+      if (result.truncated) {
+        notes.push('The upstream list was truncated — some models may be missing.')
+      }
+      setDiscoverStatus(notes.join(' '))
+    },
+    onError: (e, { generation }) => {
+      if (generation === discoveryGeneration.current) {
+        setCatalogErr(e instanceof Error ? e.message : 'Request failed')
+      }
+    },
+  })
+
+  const runDiscover = () => {
+    if (!catalogTarget || discoverModels.isPending || saveCatalog.isPending) return
+    const generation = ++discoveryGeneration.current
+    setCatalogErr('')
+    setDiscoverStatus('')
+    discoverModels.mutate({ id: catalogTarget.id, generation })
+  }
 
   return (
     <>
@@ -709,15 +761,17 @@ export function ProvidersSection({
 
       <Modal
         isOpen={!!catalogTarget}
-        onClose={() => setCatalogTarget(null)}
+        onClose={closeCatalog}
         title={catalogTarget ? `Models — ${catalogTarget.name}` : ''}
         size="xl"
       >
         <ErrorBanner message={catalogErr} />
         <div className="mt-4 space-y-4">
           <p className="text-[12.5px] text-zinc-500">
-            Manual catalog for this provider definition: model IDs only, no network discovery.
-            Saving replaces the whole catalog — IDs, order, enabled state and one enabled default.
+            Manual catalog for this provider definition: model IDs, saved in the order shown —
+            IDs, order, enabled state and one enabled default. Backend discovery is optional
+            (operator-gated): discovered IDs are merged into this draft for review, and nothing
+            is saved until you press Save catalog.
           </p>
 
           <Field label="Add model ID">
@@ -749,9 +803,31 @@ export function ProvidersSection({
             </div>
           </Field>
 
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              isPending={discoverModels.isPending}
+              isDisabled={!catalogTarget || discoverModels.isPending || saveCatalog.isPending}
+              onPress={runDiscover}
+            >
+              <Boxes size={14} /> Discover models
+            </Button>
+            {discoverModels.isPending && (
+              <span className="text-[12px] text-zinc-500">
+                Asking the provider for its model list…
+              </span>
+            )}
+            {discoverStatus && (
+              <span className="text-[12px] font-medium text-teal-700 dark:text-teal-300">
+                {discoverStatus}
+              </span>
+            )}
+          </div>
+
           {catalog.length === 0 ? (
             <p className="rounded-xl border border-dashed border-zinc-300 px-3 py-6 text-center text-[12.5px] text-zinc-500 dark:border-zinc-700">
-              No models yet — add a model ID to build the catalog.
+              No models yet — add a model ID or discover the provider's models to build the catalog.
             </p>
           ) : (
             <div className="divide-y divide-zinc-100 rounded-xl border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
@@ -793,6 +869,12 @@ export function ProvidersSection({
             </div>
           )}
 
+          {catalog.length >= MODEL_CATALOG_LIMIT && (
+            <p className="text-[12px] font-medium text-amber-700 dark:text-amber-300">
+              Catalog limit reached ({MODEL_CATALOG_LIMIT} entries). Remove a model before adding or
+              discovering more.
+            </p>
+          )}
           <p className="text-[12px] text-zinc-400">
             {derivedDefault
               ? `Default model: ${derivedDefault} — sessions using this provider are sent that model. Disabling it moves the default to the next enabled model.`
@@ -805,8 +887,13 @@ export function ProvidersSection({
           </p>
 
           <div className="flex justify-end gap-2 pt-1">
-            <Button variant="secondary" size="sm" onPress={() => setCatalogTarget(null)}>Cancel</Button>
-            <Button size="sm" isPending={saveCatalog.isPending} onPress={() => saveCatalog.mutate()}>
+            <Button variant="secondary" size="sm" onPress={closeCatalog}>Cancel</Button>
+            <Button
+              size="sm"
+              isPending={saveCatalog.isPending}
+              isDisabled={discoverModels.isPending}
+              onPress={() => saveCatalog.mutate()}
+            >
               Save catalog
             </Button>
           </div>

@@ -134,6 +134,15 @@ type createAgentSessionRequest struct {
 	AgentID *string `json:"agent_id"`
 	Ref     *string `json:"ref"`
 	Title   *string `json:"title"`
+	// PersistentStorage / StorageSize are the optional persistent-storage
+	// fields (plan §1): absent or false keeps the historical emptyDir
+	// session; storage_size is a Kubernetes quantity, normalized server-side.
+	// Both are pointers so an absent field is distinguishable from an
+	// explicit false/null. The session PATCH deliberately carries NO
+	// storage fields: a size change is an explicit growth at start, never
+	// a silent field edit (plan §1).
+	PersistentStorage *bool   `json:"persistent_storage"`
+	StorageSize       *string `json:"storage_size"`
 }
 
 type patchAgentSessionRequest struct {
@@ -198,7 +207,11 @@ func (h *Handler) CreateAgentSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	sess, err := h.dom.CreateAgentSession(r.Context(), actorID(r), pw.Project.ID, req.AgentID, req.Ref, req.Title)
+	sess, err := h.dom.CreateAgentSessionWithOptions(r.Context(), actorID(r), pw.Project.ID, req.AgentID, req.Ref, req.Title,
+		domain.AgentSessionStorageOptions{
+			PersistentStorage: req.PersistentStorage != nil && *req.PersistentStorage,
+			StorageSize:       req.StorageSize,
+		})
 	if err != nil {
 		writeErr(w, err)
 		return

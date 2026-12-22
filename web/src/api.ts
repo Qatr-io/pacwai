@@ -250,6 +250,19 @@ export interface ProviderModelsResponse {
 }
 
 /**
+ * Success reply of POST /model-providers/{id}/models/discover. The backend
+ * proxy fetches the provider's upstream model list: `models` carries the
+ * sanitized upstream IDs (trimmed, deduped, discovery order kept); `skipped`
+ * counts IDs the server rejected or saw twice; `truncated` reports that the
+ * upstream list held more results than the reply could carry.
+ */
+export interface ProviderModelsDiscoveryResponse {
+  models: string[]
+  skipped: number
+  truncated: boolean
+}
+
+/**
  * Create payload for a local provider definition. Every endpoint field is
  * optional because a preset-only create is valid: the server resolves
  * name/slug/base_url/provider_type from the public catalog (`preset`) and
@@ -407,14 +420,63 @@ export interface AgentSession {
   ref: string | null
   status: string
   saved: boolean
+  /** True when the session workspace lives on the (user, project) PVC. */
+  persistent_storage: boolean
+  /** Effective PVC size as a Kubernetes quantity; null for emptyDir sessions. */
+  storage_size: string | null
   k8s_namespace?: string | null
   k8s_pod?: string | null
   created_at: string
   updated_at: string
 }
 
+/**
+ * POST /projects/{id}/agent-sessions body. `persistent_storage` and
+ * `storage_size` are optional: absent or false keeps the historic emptyDir
+ * session, true mounts the ReadWriteOnce PVC for the (user, project) pair —
+ * only while an instance admin has enabled persistent storage. An absent
+ * `storage_size` makes the server apply the admin minimum
+ * (`min_storage_size`); an explicit size must stay within the admin
+ * [min_storage_size, max_storage_size] range; an explicit null travels
+ * verbatim. Omitted fields stay absent on the wire — the client never
+ * injects defaults.
+ */
+export interface SessionCreateInput {
+  title: string
+  ref?: string
+  persistent_storage?: boolean
+  /** Kubernetes quantity, e.g. "10Gi"; omit to use the admin minimum. */
+  storage_size?: string | null
+}
+
 export interface WorkspaceSettings {
   default_policy_definition_id: string | null
+}
+
+/**
+ * GET/PUT /instance/settings/session-storage (instance admin) — exactly
+ * {enabled, min_storage_size, max_storage_size}. The initial/disabled shape
+ * is {enabled:false, min_storage_size:null, max_storage_size:null}; an
+ * enabled setting carries two positive Kubernetes quantities with
+ * min_storage_size <= max_storage_size, enforced server-side. PUT is an
+ * atomic full replacement: disabling sends false with both bounds null and
+ * never resizes or removes existing PVCs — it only refuses new persistent
+ * starts until re-enabled with explicit bounds.
+ */
+export interface InstanceSessionStorageSettings {
+  enabled: boolean
+  min_storage_size: string | null
+  max_storage_size: string | null
+}
+
+/**
+ * GET/PUT /instance/settings/git-clone (instance admin) — exact canonical
+ * hosts ("host" or "host:port") that may receive the personal PAT over
+ * HTTPS. No wildcards or suffixes; an empty list is a valid fail-closed
+ * replacement. PUT replaces the whole list atomically.
+ */
+export interface InstanceGitCloneSettings {
+  allowed_hosts: string[]
 }
 
 // ---------- S11b session workspace types ----------
@@ -459,6 +521,91 @@ export interface SessionPushData {
   acceptance_criteria?: string
   seed_id?: string
   policy_definition_id?: string
+}
+
+// ---------- Git repository registry types (workspace repos, project links) ----------
+
+/** Declared capability of a repository credential: read or read_write. */
+export type RepoAccess = 'read' | 'read_write'
+
+/**
+ * Per-stage access matrix of a workspace repo. A stage absent from the
+ * matrix is denied (fail-closed). PATCH /repos/{id} replaces the matrix
+ * atomically and may carry a sparse subset of the five stages.
+ */
+export type StagePermissions = Partial<
+  Record<'ideate' | 'plan' | 'review' | 'execute' | 'merge', RepoAccess>
+>
+
+/** Which credential a project link resolves to: the workspace token or a project override. */
+export type RepoCredentialSource = 'workspace' | 'project'
+
+/**
+ * Sanitized workspace-registry row: metadata and presence flags only. List
+ * and GET rows never carry a plaintext token or an encrypted credential
+ * blob — the token is echoed once on the create/rotate response only.
+ * Override state belongs exclusively to project links, never the registry.
+ */
+export interface Repo {
+  id: string
+  workspace_id: string
+  provider: string
+  base_url: string
+  owner: string
+  name: string
+  /** Declared capability of the inherited workspace credential. */
+  token_access: RepoAccess
+  stage_permissions: StagePermissions
+  token_set: boolean
+  created_by: string | null
+  created_at: string
+}
+
+/**
+ * Sanitized project-link row: the registry metadata plus the link state.
+ * `id` is the repo ID (there is no separate repo_id); `source` names the
+ * credential the link resolves to. The override fields appear only here.
+ */
+export interface ProjectRepo extends Repo {
+  project_id: string
+  source: RepoCredentialSource
+  override_token_set: boolean
+  /** Present only when an override exists (override_token_set = true). */
+  override_token_access?: RepoAccess
+}
+
+/**
+ * POST /workspaces/{ref}/repos body. `token` travels in the JSON body only
+ * and is shown once in the create response; later reads expose `token_set`.
+ * Stage permissions are not settable at creation — they are replaced
+ * atomically through PATCH /repos/{id}.
+ */
+export interface RepoInput {
+  provider: string
+  base_url: string
+  owner: string
+  name: string
+  token: string
+  /** Caps the inherited workspace credential; server default when absent. */
+  token_access?: RepoAccess
+}
+
+/**
+ * PATCH /repos/{id} body. `stage_permissions` replaces the whole matrix
+ * atomically (absent = unchanged); `token` rotates the workspace credential
+ * and its value is returned once.
+ */
+export interface RepoPatch {
+  base_url?: string
+  token?: string
+  token_access?: RepoAccess
+  stage_permissions?: StagePermissions
+}
+
+/** PUT /projects/{id}/repos/{repoId}/token body — create or replace an override. */
+export interface ProjectRepoTokenInput {
+  token: string
+  token_access: RepoAccess
 }
 
 // ---------- auth ----------
@@ -591,6 +738,22 @@ export const api = {
       create: (data: ProviderInput) =>
         post<{ model_provider: ModelProvider }>('/instance/model-providers', data),
     },
+
+    // Instance admin settings: dedicated routes only, no generic key/value
+    // API. Both routes sit behind requireInstanceAdmin on the server.
+    // get/put relay the settings object verbatim — false and null bounds
+    // included — never dropping keys or coercing the payload.
+    sessionStorage: {
+      get: () => get<InstanceSessionStorageSettings>('/instance/settings/session-storage'),
+      put: (data: InstanceSessionStorageSettings) =>
+        put<InstanceSessionStorageSettings>('/instance/settings/session-storage', data),
+    },
+    gitClone: {
+      get: () => get<InstanceGitCloneSettings>('/instance/settings/git-clone'),
+      /** `allowed_hosts` replaces the list atomically — an empty array is valid. */
+      put: (data: InstanceGitCloneSettings) =>
+        put<InstanceGitCloneSettings>('/instance/settings/git-clone', data),
+    },
   },
 
   projects: {
@@ -615,7 +778,7 @@ export const api = {
   agentSessions: {
     list: (projectId: string) =>
       get<{ sessions: AgentSession[] }>(`/projects/${projectId}/agent-sessions`),
-    create: (projectId: string, data: { title: string; ref?: string }) =>
+    create: (projectId: string, data: SessionCreateInput) =>
       post<{ session: AgentSession }>(`/projects/${projectId}/agent-sessions`, data),
     get: (projectId: string, id: string) =>
       get<{ session: AgentSession }>(`/projects/${projectId}/agent-sessions/${id}`),
@@ -745,6 +908,14 @@ export const api = {
     models: {
       put: (id: string, entries: ProviderModel[]) =>
         put<ProviderModelsResponse>(`/model-providers/${id}/models`, { models: entries }),
+      /**
+       * Optional backend discovery (operator-gated, POST-only by design).
+       * No request body: the server derives everything from the provider
+       * definition. Discovery only pre-fills a draft — it never writes the
+       * stored catalog.
+       */
+      discover: (id: string) =>
+        post<ProviderModelsDiscoveryResponse>(`/model-providers/${id}/models/discover`),
     },
     override: {
       put: (scope: ProviderScope, id: string, data: ProviderKeyOverrideInput, options?: ProviderOverrideOptions) =>
@@ -755,6 +926,36 @@ export const api = {
       delete: (scope: ProviderScope, id: string, options?: ProviderOverrideOptions) =>
         del<{ ok: boolean }>(providerOverridePath(scope, id, options)),
     },
+  },
+
+  // Git repository registry: workspace-scoped repos (show-once tokens) and
+  // project links that inherit the workspace credential or override it.
+  // Credentials travel in JSON bodies on write calls only — never in URLs —
+  // and list/GET rows expose metadata plus token_set/override_token_set
+  // presence flags, never plaintext tokens or encrypted blobs.
+  repos: {
+    wsList: (ref: string) => get<{ repos: Repo[] }>(`/workspaces/${ref}/repos`),
+    wsCreate: (ref: string, data: RepoInput) =>
+      post<{ repo: Repo; token: string }>(`/workspaces/${ref}/repos`, data),
+    get: (id: string) => get<{ repo: Repo }>(`/repos/${id}`),
+    /** Token rotation: the rotated value is echoed once, alongside the row. */
+    patch: (id: string, data: RepoPatch) => patch<{ repo: Repo; token?: string }>(`/repos/${id}`, data),
+    remove: (id: string) => del<{ ok: boolean }>(`/repos/${id}`),
+    projectList: (projectId: string) =>
+      get<{ repos: ProjectRepo[] }>(`/projects/${projectId}/repos`),
+    projectOptions: (projectId: string) =>
+      get<{ repos: Repo[] }>(`/projects/${projectId}/repos/options`),
+    projectLink: (projectId: string, repoId: string) =>
+      post<{ project_repo: ProjectRepo }>(`/projects/${projectId}/repos`, { repo_id: repoId }),
+    projectUnlink: (projectId: string, repoId: string) =>
+      del<{ ok: boolean }>(`/projects/${projectId}/repos/${repoId}`),
+    putProjectToken: (projectId: string, repoId: string, data: ProjectRepoTokenInput) =>
+      put<{ project_repo: ProjectRepo; token: string }>(
+        `/projects/${projectId}/repos/${repoId}/token`,
+        data,
+      ),
+    clearProjectToken: (projectId: string, repoId: string) =>
+      del<{ project_repo: ProjectRepo }>(`/projects/${projectId}/repos/${repoId}/token`),
   },
 
   seeds: {

@@ -3,10 +3,13 @@ package domain
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/Qatr-io/pacwai/internal/crypto"
 	"github.com/Qatr-io/pacwai/internal/models"
+	"github.com/Qatr-io/pacwai/internal/org"
 )
 
 // providerDefaultOrder is the SQL counterpart of the stable sort used by
@@ -91,6 +94,19 @@ func (s *Service) loadModelProviderOverrides(ctx context.Context, ids []string) 
 	return overrides, nil
 }
 
+// loadEffectiveModelProvider merges one already-visible definition with only
+// its own overrides through newEffectiveModelProvider. Both targeted read
+// paths (the session default lookup and model discovery) share it, so a
+// targeted result can never drift from ListEffectiveModelProviders.
+func (s *Service) loadEffectiveModelProvider(ctx context.Context, p *models.ModelProvider, context ProviderContext) (*models.EffectiveModelProvider, error) {
+	overrides, err := s.loadModelProviderOverrides(ctx, []string{p.ID})
+	if err != nil {
+		return nil, err
+	}
+	effective := newEffectiveModelProvider(*p, overrides[p.ID], context)
+	return &effective, nil
+}
+
 // findDefaultModelProviderForContext performs the targeted default lookup used
 // by session startup. It returns (nil, nil) when no default is visible, which
 // lets StartAgentSession distinguish the legacy fallback from a real provider.
@@ -109,11 +125,34 @@ func (s *Service) findDefaultModelProviderForContext(ctx context.Context, contex
 	if err != nil {
 		return nil, err
 	}
-	overrides, err := s.loadModelProviderOverrides(ctx, []string{p.ID})
+	effective, err := s.loadEffectiveModelProvider(ctx, p, context)
 	if err != nil {
 		return nil, err
 	}
-	effective := newEffectiveModelProvider(*p, overrides[p.ID], context)
 	effective.IsEffectiveDefault = true
-	return &effective, nil
+	return effective, nil
+}
+
+// DecryptModelProviderCredential returns the plaintext credential of an
+// already resolved effective provider: "", nil when the effective view holds no
+// key (keyless definition or a cleared override, both valid configurations),
+// and the decryption of the winning encrypted blob otherwise.
+//
+// Backend-only. The result feeds the outbound provider request or the session
+// container and must never be written to a response, a log or a catalog;
+// EffectiveModelProvider.APIKeyEncrypted stays `json:"-"` for that reason. A
+// failure is wrapped without carrying the plaintext or the stored blob, so the
+// error cannot be used as a decryption oracle.
+func (s *Service) DecryptModelProviderCredential(effective *models.EffectiveModelProvider) (string, error) {
+	if effective == nil {
+		return "", org.ErrInvalidf("effective model provider is required")
+	}
+	if len(effective.APIKeyEncrypted) == 0 {
+		return "", nil
+	}
+	plain, err := crypto.Decrypt(s.encKey, effective.APIKeyEncrypted)
+	if err != nil {
+		return "", fmt.Errorf("decrypt effective model provider credential: %w", err)
+	}
+	return plain, nil
 }

@@ -36,6 +36,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -83,6 +84,72 @@ type SessionRequest struct {
 	// the JSON or resolves credential placeholders. Empty means no provider
 	// configuration and preserves the legacy session behavior.
 	OpenCodeConfig string
+	// UserID is the owning user's row id. With ProjectID it is the identity
+	// half of the persistent-storage contract: one RWO PVC per
+	// (UserID, ProjectID) pair, its name derived deterministically from the
+	// pair (session_pvc.go). The domain resolves it before the call. Empty
+	// together with PersistentStorage=true is rejected fail-closed — a
+	// pair-less claim could never be attributed or adopted safely.
+	UserID string
+	// ProjectID is the project the session belongs to — the second half of
+	// the persistent-storage identity pair (see UserID).
+	ProjectID string
+	// PersistentStorage selects the persistent workspace: a deterministic
+	// ReadWriteOnce PVC per (UserID, ProjectID) mounted at /workspace instead
+	// of the historical emptyDir. False (the zero value) keeps the emptyDir
+	// behavior untouched. The PVC survives session stop/delete and the runner
+	// never deletes it (plan §1; RBAC carries no delete verb).
+	PersistentStorage bool
+	// StorageSize is the requested Kubernetes storage quantity for the
+	// session's PVC (e.g. "20Gi"). Empty means "reuse the retained size" on
+	// an existing claim; on a NEW claim it is refused fail-closed
+	// (ErrSessionStorageSizeRequired) — selecting the initial size is an
+	// admin/domain policy decision and the runner never invents a default. A
+	// size below the retained claim's spec.resources.requests.storage is
+	// rejected (a PVC is never shrunk); a larger size triggers one explicit
+	// growth Update. Quantities are compared as resource.Quantity values,
+	// never as strings (plan §1).
+	StorageSize string
+	// Repos is the full, ordered set of the project's linked repositories as
+	// sanitized metadata (SessionRepo) — never their tokens. The runner
+	// injects them as the PACWAI_WORKSPACE_REPOS manifest; a non-empty list
+	// also arms the bounded clone-readiness gate on StartSession (plan §5).
+	// Empty keeps the historical local-baseline behavior.
+	Repos []SessionRepo
+	// AllowedHosts is the non-secret git host allowlist the domain validated
+	// the repo links against. With repos present it is transported to the pod
+	// as the comma-joined PACWAI_GIT_ALLOWED_HOSTS, so the entrypoint's
+	// tokenless askpass discloses the PAT only to an exact allowlisted host
+	// (plan §3). It carries hosts and nothing else — no credential field can
+	// ride along. StartSession revalidates every entry against the canonical
+	// exact-host rule and refuses a missing or malformed list BEFORE any pod
+	// exists; the entrypoint revalidates again and fails closed before
+	// cloning. The runner never invents hosts.
+	AllowedHosts []string
+}
+
+// SessionRepo is one linked repository's sanitized metadata as the runner
+// transports it: the identity the session image's entrypoint needs to clone
+// and reuse the repository, and nothing else. It deliberately carries NO
+// credential — the personal PAT travels through the pod's existing credential
+// channel (PACWAI_GIT_TOKEN) and reaches the clone only through the
+// tokenless askpass, never through this manifest (plan §3).
+type SessionRepo struct {
+	// ID is the repo link's row id (rpo_…).
+	ID string `json:"id"`
+	// Provider is the repository provider key (github, gitlab, …).
+	Provider string `json:"provider"`
+	// BaseURL is the repository host base (e.g. "https://github.com") — the
+	// host the admin allowlist validated, not a full clone URL.
+	BaseURL string `json:"base_url"`
+	// Owner is the normalized owner path; GitLab subgroups stay one owner
+	// segment ("group/subgroup").
+	Owner string `json:"owner"`
+	// Name is the repository name.
+	Name string `json:"name"`
+	// Path is the normalized workspace-relative target under the provider
+	// root (e.g. "github/acme/api", "gitlab/group/subgroup/tool").
+	Path string `json:"path"`
 }
 
 // SessionRunner launches and tears down interactive session pods (see the
@@ -126,6 +193,23 @@ type SessionTarget struct {
 // window instead of parsing error text — a not-ready target is a transient
 // boot state, not a failure.
 var ErrSessionTargetNotReady = errors.New("session target not ready")
+
+// ErrSessionPodBusy is the bounded-wait rejection of the delete-then-create
+// and stop paths (plan §2): the previous pod is still present — Terminating,
+// or holding an RWO attachment that is not yet released — so the workspace
+// volume cannot be re-attached and no replacement pod may be created. It is
+// retryable: the caller retries once the old pod is actually gone, and no
+// lease/coordinates are released early on this error.
+var ErrSessionPodBusy = errors.New("session pod still terminating")
+
+// ErrSessionCloneStartupFailed is the typed failure of the bounded clone
+// startup gate (plan §5): with at least one repo to clone, the pod either
+// never became Ready inside the startup window, its session container
+// terminated (a clone/ref/auth failure), or it disappeared. The runner stops
+// and awaits the pod before returning, so the domain can mark the session
+// 'error' — a failed clone is never left presented as a running session with
+// an empty workspace.
+var ErrSessionCloneStartupFailed = errors.New("session clone startup failed")
 
 // SessionIngressPeer identifies the control-plane release allowed to reach a
 // session's IDE (spec s10a-b2 §3). It is a triple, not a pair: the peer is
@@ -294,7 +378,10 @@ func sessionPodName(sessionID string) string {
 
 // buildSessionPod builds the session's workspace pod: ONE hardened container
 // running cfg.SessionImage, the session id + resolved IDE port + the user's
-// decrypted PATs injected as env, a writable /workspace emptyDir, and no
+// decrypted PATs injected as env, the tokenless PACWAI_WORKSPACE_REPOS
+// manifest when the project has repo links, a writable /workspace (the
+// historical emptyDir, or the deterministic per-(user, project) RWO PVC for
+// a persistent session), and no
 // service-account token. RestartPolicy
 // Always (a session is long-lived — a crashed container restarts). The
 // hardening mirrors the stage runner's pod (nobody 65534, drop ALL, read-only
@@ -336,6 +423,13 @@ func buildSessionPod(req SessionRequest, ns, podName string, cfg SessionConfig) 
 		{Name: "GIT_CONFIG_COUNT", Value: "1"},
 		{Name: "GIT_CONFIG_KEY_0", Value: "safe.directory"},
 		{Name: "GIT_CONFIG_VALUE_0", Value: workspaceMount},
+		// The entrypoint maintains ONE global git config at this fixed path
+		// (plan §6): per-clone safe.directory entries land there, never in a
+		// repo's own .git/config. Exporting it through the pod environment —
+		// not only inside the entrypoint's shell — is what makes the file
+		// visible to the pods/exec runner and the IDE terminal, which never
+		// pass through the entrypoint's exports.
+		{Name: "GIT_CONFIG_GLOBAL", Value: workspaceMount + "/.config/git/config"},
 	}
 	if req.PreferredAgent != "" {
 		env = append(env, corev1.EnvVar{Name: "PACWAI_PREFERRED_AGENT", Value: req.PreferredAgent})
@@ -345,6 +439,31 @@ func buildSessionPod(req SessionRequest, ns, podName string, cfg SessionConfig) 
 	}
 	if req.OpenCodeConfig != "" {
 		env = append(env, corev1.EnvVar{Name: "PACWAI_OPENCODE_CONFIG", Value: req.OpenCodeConfig})
+	}
+	if len(req.Repos) > 0 {
+		// The tokenless multi-repo manifest (plan §3): every linked repo's
+		// sanitized metadata as one JSON array, in the domain's stable order.
+		// Every SessionRepo field is a string, so this marshal cannot fail —
+		// and StartSession pre-checks the same marshal and fails closed before
+		// the pod is built, so the error branch is unreachable.
+		manifest, _ := sessionReposManifest(req.Repos)
+		env = append(env, corev1.EnvVar{Name: workspaceReposManifestEnv, Value: string(manifest)})
+		// The non-secret host allowlist (plan §3): comma-joined, hosts only,
+		// never a credential. StartSession refuses an empty or malformed list
+		// when repos are present, so this join only ever runs over validated
+		// exact hosts; the runner never invents hosts.
+		env = append(env, corev1.EnvVar{Name: "PACWAI_GIT_ALLOWED_HOSTS", Value: strings.Join(req.AllowedHosts, ",")})
+	}
+	// The workspace volume: the historical emptyDir, or — for a persistent
+	// session — the deterministic per-(user, project) RWO PVC (plan §1).
+	// StartSession get-or-creates that claim (ownership-checked, grow-only)
+	// before submitting this pod, so the mount always names a claim that
+	// exists and belongs to this pair.
+	workspaceSource := corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}
+	if req.PersistentStorage {
+		workspaceSource = corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+			ClaimName: sessionPVCName(req.UserID, req.ProjectID),
+		}}
 	}
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -373,7 +492,7 @@ func buildSessionPod(req SessionRequest, ns, podName string, cfg SessionConfig) 
 			}},
 			Volumes: []corev1.Volume{{
 				Name:         workspaceVolume,
-				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+				VolumeSource: workspaceSource,
 			}},
 		},
 	}
@@ -384,10 +503,29 @@ func buildSessionPod(req SessionRequest, ns, podName string, cfg SessionConfig) 
 // additive session egress, session ingress), then last-write the deterministically
 // named pod and return its coordinates. Delete-then-create keeps re-Start
 // idempotent (one pod, never a duplicate) even if a previous pod lingered.
+//
+// The persistent-storage slice adds three bounded gates around that core
+// (plan §1/§2/§5):
+//
+//   - the previous pod must be CONFIRMED ABSENT before the workspace volume
+//     is touched or a replacement pod is created — a lingering (Terminating)
+//     pod returns ErrSessionPodBusy instead of racing the RWO attachment;
+//   - a persistent session get-or-creates its per-(user, project) PVC
+//     (ownership-checked adoption, grow-only size protocol) BEFORE the pod is
+//     created, so a rejected size never leaves a pod behind;
+//   - a session with repos to clone waits, bounded, for the pod to become
+//     Ready or a container to fail — and stops/awaits the pod on failure, so
+//     a failed clone is never presented as a running session.
 func (s *K8sSession) StartSession(ctx context.Context, req SessionRequest) (string, string, error) {
 	ns, err := namespaceFor(s.cfg.NamespacePrefix, req.WorkspaceSlug)
 	if err != nil {
 		return "", "", fmt.Errorf("k8s session runner: %w", err)
+	}
+	if req.PersistentStorage && (req.UserID == "" || req.ProjectID == "") {
+		// The claim name and its ownership markers are derived from the pair;
+		// a pair-less persistent session could never be attributed, so it is
+		// refused fail-closed rather than sharing a degenerate claim.
+		return "", "", fmt.Errorf("k8s session runner: persistent storage requires both a user and a project identity")
 	}
 	if err := ensureNamespace(ctx, s.client, ns); err != nil {
 		return "", "", err
@@ -407,20 +545,301 @@ func (s *K8sSession) StartSession(ctx context.Context, req SessionRequest) (stri
 		return "", "", err
 	}
 	podName := sessionPodName(req.SessionID)
+	// Fail closed before anything is created: a session that cannot transport
+	// its repo manifest must not start without it — the manifest is what tells
+	// the entrypoint what to clone.
+	if _, err := sessionReposManifest(req.Repos); err != nil {
+		return "", "", fmt.Errorf("k8s session runner: workspace repos manifest: %w", err)
+	}
+	if len(req.Repos) > 0 {
+		// The host allowlist is a security decision (plan §3): the PAT reaches
+		// the pod only for an exact allowlisted host, so a missing or malformed
+		// list refuses the start BEFORE any pod is created.
+		if err := validateSessionAllowedHosts(req.AllowedHosts); err != nil {
+			return "", "", fmt.Errorf("k8s session runner: %w", err)
+		}
+	}
 	pod := buildSessionPod(req, ns, podName, s.cfg)
+	// Bounded delete-then-create: the previous pod (if any) must be gone
+	// before the workspace volume is re-attached or a replacement pod created
+	// (plan §2). ErrSessionPodBusy on a lingering pod is retryable.
 	if err := deletePod(ctx, s.client, ns, podName); err != nil {
 		return "", "", err
+	}
+	if err := waitForPodAbsent(ctx, s.client, ns, podName); err != nil {
+		return "", "", err
+	}
+	if req.PersistentStorage {
+		// Get-or-create the per-(user, project) PVC and run the size protocol
+		// BEFORE the pod exists: a shrink, an ownership mismatch or a failed
+		// growth must not leave a pod behind (plan §1).
+		if _, err := s.ensureSessionPVC(ctx, ns, req); err != nil {
+			return "", "", err
+		}
 	}
 	if _, err := s.client.CoreV1().Pods(ns).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 		return "", "", fmt.Errorf("k8s session runner: create pod %q in %q: %w", podName, ns, err)
 	}
+	if len(req.Repos) > 0 {
+		// The clone startup gate (plan §5): a pending pod is not success. On
+		// any failure the pod is stopped and its disappearance awaited before
+		// the error reaches the domain, which marks the session 'error'.
+		if err := s.waitForSessionCloneReady(ctx, ns, podName); err != nil {
+			s.abandonFailedClonePod(ctx, ns, podName)
+			return "", "", err
+		}
+	}
 	return ns, podName, nil
 }
 
-// StopSession implements SessionRunner: delete the pod, tolerating NotFound
-// (already gone — the caller gets the stopped session it asked for).
+// StopSession implements SessionRunner: delete the session's workspace pod,
+// tolerating NotFound (already gone — the caller gets the stopped session it
+// asked for), then wait — bounded by ctx — for the pod to be CONFIRMED ABSENT
+// (plan §2). A persistent session's PVC is never touched here: stop retains
+// it for the next start of the same (user, project) pair. A pod still present
+// after the wait returns ErrSessionPodBusy (retryable) instead of pretending
+// the stop succeeded while an RWO attachment may still be held.
 func (s *K8sSession) StopSession(ctx context.Context, ns, pod string) error {
-	return deletePod(ctx, s.client, ns, pod)
+	if err := deletePod(ctx, s.client, ns, pod); err != nil {
+		return err
+	}
+	return waitForPodAbsent(ctx, s.client, ns, pod)
+}
+
+// sessionPodWaitBackstop bounds the pod-presence and clone-readiness waits
+// even when the caller passes a context without a deadline. The domain bounds
+// every start to the plan's 2-minute startup window (plan §2), so this
+// backstop only ever fires for callers that did not bound their context — it
+// exists so the runner can never hang forever on a pod that is Terminating or
+// never becomes Ready. An earlier caller deadline always wins.
+const sessionPodWaitBackstop = 2 * time.Minute
+
+// sessionPodPresencePollInterval is how often the bounded waits re-check pod
+// presence / readiness: short enough to react promptly, long enough not to
+// hammer the API server.
+const sessionPodPresencePollInterval = 250 * time.Millisecond
+
+// waitForPodAbsent polls until the pod is confirmed gone (NotFound) or the
+// wait window closes. A still-present pod at the deadline returns
+// ErrSessionPodBusy (wrapped with the context error): retryable, and the
+// caller must NOT treat the pod as released — no early lease release and no
+// RWO re-attach race (plan §2).
+func waitForPodAbsent(ctx context.Context, client kubernetes.Interface, ns, pod string) error {
+	waitCtx, cancel := context.WithTimeout(ctx, sessionPodWaitBackstop)
+	defer cancel()
+	for {
+		_, err := client.CoreV1().Pods(ns).Get(waitCtx, pod, metav1.GetOptions{})
+		if err == nil {
+			// Still present: bounded wait, then the retryable rejection below.
+		} else if apierrors.IsNotFound(err) {
+			return nil
+		} else if waitCtx.Err() == nil {
+			return fmt.Errorf("k8s session runner: watch pod %q in %q: %w", pod, ns, err)
+		}
+		select {
+		case <-waitCtx.Done():
+			return fmt.Errorf("k8s session runner: pod %q in %q is still present: %w: %w", pod, ns, waitCtx.Err(), ErrSessionPodBusy)
+		case <-time.After(sessionPodPresencePollInterval):
+		}
+	}
+}
+
+// sessionReposManifest renders the PACWAI_WORKSPACE_REPOS payload: the full
+// ordered tokenless manifest as one JSON array. An empty list renders no
+// manifest — the historical local-baseline behavior.
+func sessionReposManifest(repos []SessionRepo) ([]byte, error) {
+	if len(repos) == 0 {
+		return nil, nil
+	}
+	return json.Marshal(repos)
+}
+
+// validateSessionAllowedHosts is the runner's own fail-closed gate on the
+// host allowlist (plan §3): with repo links present the list must be
+// non-empty, and every entry must be ONE canonical exact host. The domain
+// validated these entries before the call; this re-check is what refuses a
+// missing or malformed list BEFORE any pod exists — the entrypoint's
+// fail-closed clone check is the second gate, not the first. The rules mirror
+// the domain's canonical exact-host form so the two cannot drift into
+// disagreeing about what a host is.
+func validateSessionAllowedHosts(hosts []string) error {
+	if len(hosts) == 0 {
+		return fmt.Errorf("git host allowlist is required when a session has repo links")
+	}
+	for i, host := range hosts {
+		if err := validateSessionAllowedHost(host); err != nil {
+			return fmt.Errorf("git host allowlist entry %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// validateSessionAllowedHost enforces the canonical exact-host form of one
+// allowlist entry: "host" or "host:port", and nothing else. No scheme, no
+// wildcard, no path or trailing slash, no credentials, no whitespace — the
+// allowlist decides where the personal PAT may be sent, so anything ambiguous
+// is rejected (plan §1: canonical exact hosts, never a wildcard or a suffix).
+// Bracketed IPv6 literals are accepted; a bare IPv6 address is not (it is
+// indistinguishable from a host:port pair).
+//
+// The comma is rejected on top of the domain's rules: it is the transport
+// separator of PACWAI_GIT_ALLOWED_HOSTS, so an entry carrying one would
+// forge additional hosts inside the joined value the entrypoint parses.
+func validateSessionAllowedHost(entry string) error {
+	invalid := func(reason string) error {
+		return fmt.Errorf("entry %q is not a canonical exact host (%s)", entry, reason)
+	}
+	if entry == "" {
+		return invalid("empty entry")
+	}
+	if strings.ContainsAny(entry, " \t\r\n") {
+		return invalid("whitespace")
+	}
+	if strings.Contains(entry, ",") {
+		return invalid("comma (reserved as the transport separator)")
+	}
+	if strings.ContainsAny(entry, "/\\?#") {
+		return invalid("path, query or scheme")
+	}
+	if strings.Contains(entry, "@") {
+		return invalid("credentials")
+	}
+	if strings.Contains(entry, "*") {
+		return invalid("wildcard")
+	}
+	host, port := entry, ""
+	if i := strings.LastIndex(entry, ":"); i >= 0 {
+		host, port = entry[:i], entry[i+1:]
+		if p, err := strconv.Atoi(port); err != nil || p < 1 || p > 65535 {
+			return invalid("port must be a number in 1..65535")
+		}
+	}
+	if host == "" {
+		return invalid("empty host")
+	}
+	if strings.HasPrefix(host, "[") {
+		if !strings.HasSuffix(host, "]") || net.ParseIP(host[1:len(host)-1]) == nil {
+			return invalid("expected a bracketed IPv6 literal")
+		}
+		return nil
+	}
+	if strings.Contains(host, ":") {
+		return invalid("bare IPv6 literal (bracket it)")
+	}
+	return nil
+}
+
+// waitForSessionCloneReady implements the plan §5 startup gate: with at least
+// one repo to clone, the pod must become Ready (Running, PodReady condition,
+// session container ready) or a session container failure ends the wait with
+// a typed error. A pending pod is NOT success. The wait is bounded by ctx and
+// by sessionPodWaitBackstop.
+func (s *K8sSession) waitForSessionCloneReady(ctx context.Context, ns, pod string) error {
+	waitCtx, cancel := context.WithTimeout(ctx, sessionPodWaitBackstop)
+	defer cancel()
+	for {
+		podObj, err := s.client.CoreV1().Pods(ns).Get(waitCtx, pod, metav1.GetOptions{})
+		if err != nil {
+			switch {
+			case apierrors.IsNotFound(err):
+				return fmt.Errorf("k8s session runner: session pod %q in %q disappeared during clone startup: %w", pod, ns, ErrSessionCloneStartupFailed)
+			case waitCtx.Err() != nil:
+				// The window closed while watching: fall through to the
+				// bounded rejection below.
+			default:
+				return fmt.Errorf("k8s session runner: watch clone startup of pod %q in %q: %w: %w", pod, ns, err, ErrSessionCloneStartupFailed)
+			}
+		} else {
+			if reason, failed := sessionContainerFailure(podObj); failed {
+				return fmt.Errorf("k8s session runner: clone startup of pod %q in %q failed (%s): %w", pod, ns, reason, ErrSessionCloneStartupFailed)
+			}
+			if sessionPodCloneReady(podObj) {
+				return nil
+			}
+		}
+		select {
+		case <-waitCtx.Done():
+			return fmt.Errorf("k8s session runner: pod %q in %q was not Ready before the clone startup window closed: %w: %w", pod, ns, waitCtx.Err(), ErrSessionCloneStartupFailed)
+		case <-time.After(sessionPodPresencePollInterval):
+		}
+	}
+}
+
+// sessionContainerFailure reports whether the session container has terminated
+// — the clone/ref/auth failure signal the plan §5 watches for — and renders a
+// bounded reason. A terminated session container, whatever its exit code,
+// ends the clone startup gate: with RestartPolicy Always the kubelet would
+// restart it into a CrashLoopBackOff, exactly the state the plan forbids
+// leaving a "running" session in.
+func sessionContainerFailure(pod *corev1.Pod) (string, bool) {
+	for i := range pod.Status.ContainerStatuses {
+		c := &pod.Status.ContainerStatuses[i]
+		if c.Name != sessionContainerName || c.State.Terminated == nil {
+			continue
+		}
+		reason := strings.TrimSpace(c.State.Terminated.Reason)
+		if msg := strings.TrimSpace(c.State.Terminated.Message); msg != "" {
+			if reason != "" {
+				reason += ": "
+			}
+			reason += msg
+		}
+		if reason == "" {
+			reason = "session container terminated"
+		}
+		return reason, true
+	}
+	if pod.Status.Phase == corev1.PodFailed {
+		return "pod phase Failed without a terminated session-container status", true
+	}
+	return "", false
+}
+
+// sessionPodCloneReady reports the Ready state the clone gate accepts: the pod
+// Running, the PodReady condition true, and the session container ready. The
+// IDE port is NOT dialled here — that is SessionTarget's job during the
+// handshake; this gate only proves the clone startup ended well.
+func sessionPodCloneReady(pod *corev1.Pod) bool {
+	if pod.Status.Phase != corev1.PodRunning {
+		return false
+	}
+	ready := false
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
+			ready = true
+			break
+		}
+	}
+	if !ready {
+		return false
+	}
+	for i := range pod.Status.ContainerStatuses {
+		if c := &pod.Status.ContainerStatuses[i]; c.Name == sessionContainerName && c.Ready {
+			return true
+		}
+	}
+	return false
+}
+
+// sessionCloneCleanupTimeout bounds the post-failure pod cleanup: the failed
+// clone pod is deleted and its disappearance awaited on a context detached
+// from the (possibly already expired) startup context, so the domain can mark
+// the session 'error' knowing no pod survives the failure (plan §5).
+const sessionCloneCleanupTimeout = 2 * time.Minute
+
+// abandonFailedClonePod is best-effort cleanup after a clone startup failure:
+// delete the pod and await its absence. The caller already holds the failure
+// error and must not have it masked by a cleanup problem; the domain owns the
+// session row and the retry/lease rules (plan §5), and a cleanup that cannot
+// complete is surfaced by the next lifecycle call against the same
+// coordinates, never by swallowing the original failure.
+func (s *K8sSession) abandonFailedClonePod(ctx context.Context, ns, pod string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionCloneCleanupTimeout)
+	defer cancel()
+	if err := deletePod(cleanupCtx, s.client, ns, pod); err != nil {
+		return
+	}
+	_ = waitForPodAbsent(cleanupCtx, s.client, ns, pod)
 }
 
 // SessionTarget implements SessionRunner (spec s10a-b2 §2): read the pod,
@@ -510,6 +929,15 @@ func dialSessionPort(ctx context.Context, host string, port int) error {
 	return conn.Close()
 }
 
+// sessionStorageKey identifies one persistent workspace: the (user, project)
+// pair the RWO PVC belongs to. The mock mirrors the Kubernetes contract —
+// persistent state survives pod replacement for the pair, ephemeral state
+// does not.
+type sessionStorageKey struct {
+	userID    string
+	projectID string
+}
+
 // MockSession is the in-process session runner for dev/CI/smoke (no cluster).
 // Its lifecycle half is coordinate-only: StartSession returns deterministic
 // synthetic coordinates ("pacwai-mock" namespace, the session's pod name) and
@@ -518,10 +946,15 @@ func dialSessionPort(ctx context.Context, host string, port int) error {
 //
 // Its S11b workspace half keeps one in-memory workspace per (namespace, pod)
 // (see session_workspace.go). That is the only mutable state, every access
-// holds mu, StartSession resets it and StopSession clears it, so a stopped
-// session's files cannot be read back through stale coordinates.
+// holds mu, and StartSession resets an EPHEMERAL session's workspace while
+// StopSession clears its coordinate entry — so a stopped ephemeral session's
+// files cannot be read back through stale coordinates. A PERSISTENT session
+// (req.PersistentStorage) instead re-attaches the (user, project)'s retained
+// workspace: StopSession never discards it and the pair's next StartSession
+// mounts the very same state — the mock's observable model of the PVC
+// retention contract (plan §1/§5).
 type MockSession struct {
-	// mu guards started and sessions.
+	// mu guards started, sessions, persistent and persistentPod.
 	mu sync.Mutex
 	// started is the set of (namespace, pod) coordinates StartSession has
 	// handed out and StopSession has not taken back. It decides whether the
@@ -531,19 +964,34 @@ type MockSession struct {
 	started map[sessionKey]struct{}
 	// sessions holds one workspace per (namespace, pod) coordinate — the file
 	// state, isolated per session so two sessions never see each other's files.
+	// A persistent coordinate's entry aliases the pair's retained workspace.
 	sessions map[sessionKey]*mockSessionWorkspace
+	// persistent holds one workspace per (user, project) for PERSISTENT
+	// sessions. It is the mock's model of the RWO PVC: StopSession never
+	// discards it, and the next StartSession for the same pair re-attaches
+	// the very same workspace object — files written before a stop are
+	// readable after a restart (plan §1 retention).
+	persistent map[sessionStorageKey]*mockSessionWorkspace
+	// persistentPod maps a live coordinate to the persistent workspace it
+	// holds, so StopSession knows the coordinate is backed by retained state.
+	persistentPod map[sessionKey]sessionStorageKey
 }
 
 // NewMockSession builds the mock session runner.
 func NewMockSession() *MockSession {
 	return &MockSession{
-		started:  map[sessionKey]struct{}{},
-		sessions: map[sessionKey]*mockSessionWorkspace{},
+		started:       map[sessionKey]struct{}{},
+		sessions:      map[sessionKey]*mockSessionWorkspace{},
+		persistent:    map[sessionStorageKey]*mockSessionWorkspace{},
+		persistentPod: map[sessionKey]sessionStorageKey{},
 	}
 }
 
 // StartSession implements SessionRunner: return deterministic synthetic
-// coordinates and reset that session's in-memory workspace.
+// coordinates. An EPHEMERAL session resets its in-memory workspace — a re-Start
+// is a new session lifetime, so whatever the previous one left behind is gone.
+// A PERSISTENT session re-attaches the (user, project)'s retained workspace,
+// creating it on first use: the mock's observable model of the PVC mount.
 func (m *MockSession) StartSession(_ context.Context, req SessionRequest) (string, string, error) {
 	ns, pod := "pacwai-mock", sessionPodName(req.SessionID)
 	key := sessionKey{namespace: ns, pod: pod}
@@ -555,24 +1003,56 @@ func (m *MockSession) StartSession(_ context.Context, req SessionRequest) (strin
 	if m.sessions == nil {
 		m.sessions = map[sessionKey]*mockSessionWorkspace{}
 	}
+	if m.persistent == nil {
+		m.persistent = map[sessionStorageKey]*mockSessionWorkspace{}
+	}
+	if m.persistentPod == nil {
+		m.persistentPod = map[sessionKey]sessionStorageKey{}
+	}
 	m.started[key] = struct{}{}
-	// Reset, never merge: a re-Start is a new session lifetime, so whatever the
-	// previous one left behind is gone.
-	m.sessions[key] = newMockSessionWorkspace()
+	if req.PersistentStorage {
+		if req.UserID == "" || req.ProjectID == "" {
+			// Same fail-closed identity rule as the Kubernetes runner: the
+			// retained state is keyed by the pair, so a pair-less persistent
+			// session could never be attributed.
+			return "", "", fmt.Errorf("mock session runner: persistent storage requires both a user and a project identity")
+		}
+		storageKey := sessionStorageKey{userID: req.UserID, projectID: req.ProjectID}
+		ws, ok := m.persistent[storageKey]
+		if !ok {
+			ws = newMockSessionWorkspace()
+			m.persistent[storageKey] = ws
+		}
+		m.sessions[key] = ws
+		m.persistentPod[key] = storageKey
+		// The retained workspace presents the CURRENT start's repo tree — the
+		// mock's model of the manifest the new pod is started with.
+		ws.repoRoots = sessionWorkspaceRepoRoots(req.Repos)
+		return ns, pod, nil
+	}
+	// Ephemeral: reset, never merge, and never touch the retained pair state.
+	delete(m.persistentPod, key)
+	ws := newMockSessionWorkspace()
+	ws.repoRoots = sessionWorkspaceRepoRoots(req.Repos)
+	m.sessions[key] = ws
 	return ns, pod, nil
 }
 
-// StopSession implements SessionRunner: drop the session's workspace and treat
-// the pod as gone (idempotent by construction — the caller asked for a stopped
-// session and gets one). When the last session of a namespace stops, that
-// namespace's leftover workspaces go with it: a stopped session's files must
-// not be readable through coordinates that outlive it.
+// StopSession implements SessionRunner: treat the pod as gone (idempotent by
+// construction — the caller asked for a stopped session and gets one) and drop
+// its coordinate workspace entry. A PERSISTENT session's workspace is NOT
+// discarded: the (user, project) entry in m.persistent survives, so the pair's
+// next start re-attaches it (the mock's model of the retained PVC — plan §1).
+// When the last session of a namespace stops, that namespace's leftover
+// coordinate workspaces go with it; retained persistent workspaces are keyed
+// by pair, not by namespace, and are never swept here.
 func (m *MockSession) StopSession(_ context.Context, ns, pod string) error {
 	key := sessionKey{namespace: ns, pod: pod}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.started, key)
 	delete(m.sessions, key)
+	delete(m.persistentPod, key)
 	if !m.namespaceStarted(ns) {
 		for existing := range m.sessions {
 			if existing.namespace == ns {

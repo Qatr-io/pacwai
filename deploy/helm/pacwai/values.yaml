@@ -28,6 +28,14 @@ config:
   sessionTTL: ""
   # Scheduler tick period (Go duration, e.g. "15s"). Empty = 15s.
   schedulerInterval: ""
+  # Optional backend discovery of upstream provider model IDs. It is disabled
+  # by default; discovered IDs only pre-fill the UI draft and are never saved
+  # automatically. Allowlist entries are exact normalized base URLs, not domain
+  # suffixes. Internal CIDRs are an explicit opt-in for private gateways.
+  modelDiscovery:
+    enabled: false
+    allowlist: []
+    allowInternalCidrs: []
 
 # --- Secrets (Kubernetes Secret) --------------------------------------------
 secret:

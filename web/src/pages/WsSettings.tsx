@@ -8,6 +8,7 @@ import { useMe } from '../lib/hooks'
 import { ErrorBanner, Field, RoleChip, Spinner } from '../components/ui'
 import { WsNav } from '../components/WsNav'
 import { ProvidersSection } from '../components/Providers'
+import { GitRepoRegistry } from '../components/GitRepositories'
 
 export default function WsSettingsPage() {
   const { slug } = useParams()
@@ -254,6 +255,10 @@ export default function WsSettingsPage() {
         Inherited definitions are read-only here — edit them at the scope that owns them; key
         overrides are separate. Keys are stored encrypted and never returned or displayed.
       </p>
+
+      {/* Git repositories are workspace-admin-only: the section (and its
+          admin-gated list endpoint) stays hidden from other roles. */}
+      {isWsAdmin && <GitRepoRegistry slug={slug!} />}
     </div>
   )
 }

@@ -52,6 +52,21 @@ func (h *Handler) Routes() http.Handler {
 				r.Get("/users", h.InstanceListUsers)
 				r.Post("/users", h.InstanceCreateUser)
 				r.Patch("/users/{id}", h.InstancePatchUser)
+				// Dedicated instance-admin settings (plan §1): the
+				// persistent-session storage ceiling and the git-clone
+				// host allowlist. Two dedicated routes, no generic
+				// key/value settings API; the values persist in
+				// PostgreSQL (instance_setting, migration 0017).
+				r.Route("/settings", func(r chi.Router) {
+					r.Route("/session-storage", func(r chi.Router) {
+						r.Get("/", h.GetInstanceSessionStorageSettings)
+						r.Put("/", h.PutInstanceSessionStorageSettings)
+					})
+					r.Route("/git-clone", func(r chi.Router) {
+						r.Get("/", h.GetInstanceGitCloneSettings)
+						r.Put("/", h.PutInstanceGitCloneSettings)
+					})
+				})
 				r.Route("/policy-definitions", func(r chi.Router) {
 					r.Get("/", h.InstanceListPolicyDefs)
 					r.Post("/", h.InstanceCreatePolicyDef)
@@ -174,6 +189,7 @@ func (h *Handler) Routes() http.Handler {
 				r.Get("/", h.GetModelProvider)
 				r.Patch("/", h.PatchModelProvider)
 				r.Put("/models", h.PutModelProviderModels)
+				r.Post("/models/discover", h.DiscoverModelProviderModels)
 				r.Delete("/", h.DeleteModelProvider)
 			})
 
@@ -223,6 +239,18 @@ func (h *Handler) Routes() http.Handler {
 						r.Put("/", h.PutProjectKeyOverride)
 						r.Delete("/", h.DeleteProjectKeyOverride)
 					})
+				})
+				// Git credentials (M3): links from the project to the
+				// workspace repo registry, with per-link encrypted token
+				// overrides. Reads need a visible project; the options
+				// listing and every mutation need maintainer or ws admin.
+				r.Route("/repos", func(r chi.Router) {
+					r.Get("/", h.ListProjectRepos)
+					r.Get("/options", h.ListProjectRepoOptions)
+					r.Post("/", h.LinkProjectRepo)
+					r.Delete("/{repoId}", h.UnlinkProjectRepo)
+					r.Put("/{repoId}/token", h.SetProjectRepoToken)
+					r.Delete("/{repoId}/token", h.ClearProjectRepoToken)
 				})
 				r.Route("/policy-definitions/{pldId}", func(r chi.Router) {
 					r.Route("/stages", func(r chi.Router) {

@@ -27,6 +27,11 @@ const (
 
 	RepoProviderGitea  = "gitea"
 	RepoProviderGitHub = "github"
+	// RepoProviderGitLab joins the vocabulary in the persistent-storage
+	// slice (plan §3, migration 0017). GitLab subgroup owners
+	// (owner="group/subgroup") are first-class: the owner path stays one
+	// normalized segment string downstream.
+	RepoProviderGitLab = "gitlab"
 )
 
 func NewRunID() string      { return newDomainID("run") }
@@ -90,15 +95,20 @@ type ApprovalDecision struct {
 // stored AES-256-GCM encrypted (SecretsEncrypted json:"-") and returned
 // once at creation (PAT / model-provider pattern). Uniqueness is
 // case-insensitive on (workspace, provider, owner, name) — Gitea and
-// GitHub treat repository names case-insensitively.
+// GitHub treat repository names case-insensitively. TokenAccess declares
+// the capability of the stored credential and StagePermissions the
+// workspace stage policy ({stage: "read"|"read_write"}; an absent stage
+// denies) — see migration 0016.
 type Repo struct {
-	ID               string  `json:"id"`
-	WorkspaceID      string  `json:"workspace_id"`
-	Provider         string  `json:"provider"`
-	BaseURL          string  `json:"base_url"`
-	Owner            string  `json:"owner"`
-	Name             string  `json:"name"`
-	SecretsEncrypted []byte  `json:"-"`
-	CreatedBy        *string `json:"created_by"`
-	CreatedAt        any     `json:"created_at"`
+	ID               string            `json:"id"`
+	WorkspaceID      string            `json:"workspace_id"`
+	Provider         string            `json:"provider"`
+	BaseURL          string            `json:"base_url"`
+	Owner            string            `json:"owner"`
+	Name             string            `json:"name"`
+	TokenAccess      string            `json:"token_access"`
+	StagePermissions map[string]string `json:"stage_permissions"`
+	SecretsEncrypted []byte            `json:"-"`
+	CreatedBy        *string           `json:"created_by"`
+	CreatedAt        any               `json:"created_at"`
 }

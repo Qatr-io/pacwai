@@ -43,7 +43,10 @@ type Handler struct {
 	ideSockets           *ideSocketRegistry
 	ideStartupTimeout    time.Duration
 	ideValidatorInterval time.Duration
-	cfg                  *config.Config
+	// modelDiscovery is the only outbound client allowed to receive a decrypted
+	// provider credential for dynamic model catalog discovery.
+	modelDiscovery *modelDiscoveryClient
+	cfg            *config.Config
 }
 
 // New builds the handler set.
@@ -65,6 +68,7 @@ func New(pool *pgxpool.Pool, svc *org.Service, dom *domain.Service, a *auth.Auth
 		ideSockets:           newIDESocketRegistry(),
 		ideStartupTimeout:    30 * time.Second,
 		ideValidatorInterval: validatorInterval,
+		modelDiscovery:       newModelDiscoveryClient(cfg),
 		cfg:                  cfg,
 	}
 }

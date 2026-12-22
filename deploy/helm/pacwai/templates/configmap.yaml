@@ -9,6 +9,9 @@ data:
   PACWAI_HTTP_ADDR: ":8080"
   PACWAI_OPEN_REGISTER: {{ .Values.config.openRegister | quote }}
   PACWAI_COOKIE_SECURE: {{ .Values.config.cookieSecure | quote }}
+  PACWAI_MODEL_DISCOVERY_ENABLED: {{ .Values.config.modelDiscovery.enabled | quote }}
+  PACWAI_MODEL_DISCOVERY_ALLOWLIST: {{ join "," .Values.config.modelDiscovery.allowlist | quote }}
+  PACWAI_MODEL_DISCOVERY_ALLOW_INTERNAL_CIDRS: {{ join "," .Values.config.modelDiscovery.allowInternalCidrs | quote }}
   PACWAI_RUNNER_MODE: {{ .Values.runner.mode | quote }}
   {{- if eq .Values.runner.mode "k8s" }}
   PACWAI_K8S_NAMESPACE_PREFIX: {{ .Values.runner.k8s.namespacePrefix | quote }}

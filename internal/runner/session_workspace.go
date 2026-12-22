@@ -257,6 +257,14 @@ var workspaceProtectedPrefixes = [][]string{
 	{".openvscode-server-data"},
 	{".vscode-server"},
 	{".config", "opencode"},
+	// The entrypoint maintains the session's ONE global git configuration at
+	// this fixed path (plan §6) and the pod exports it as GIT_CONFIG_GLOBAL,
+	// so the file API must never read, write, delete or diff through it —
+	// its safe.directory entries decide which repositories git trusts. The
+	// protection is for the global Git configuration, not for every .config
+	// path: sibling descendants such as ".config/editor/…" stay ordinary
+	// user files.
+	{".config", "git"},
 	{".local", "share", "opencode"},
 	{".local", "state", "opencode"},
 	{".cache", "opencode"},
@@ -423,6 +431,14 @@ type sessionKey struct {
 // pretending otherwise would make discard and diff lie about what they did.
 type mockSessionWorkspace struct {
 	files map[string]string
+	// repoRoots are the workspace-relative roots of the session's managed
+	// repos — the mock's model of the PACWAI_WORKSPACE_REPOS manifest. They
+	// shape LISTINGS only: a root presents itself as a directory in its
+	// parent's listing even before any file exists below it, so a started
+	// multi-repo session shows the same tree the Kubernetes side would.
+	// There is still no git baseline here, so discard keeps its honest
+	// remove-the-files semantics.
+	repoRoots []string
 }
 
 func newMockSessionWorkspace() *mockSessionWorkspace {
@@ -456,6 +472,25 @@ func (w *mockSessionWorkspace) list(rel string) []WorkspaceEntry {
 			entry.Size = int64(len(content))
 		}
 		seen[child] = entry
+		if len(seen) >= maxWorkspaceListEntries {
+			break
+		}
+	}
+	// Managed repo roots are directories the session presents even before a
+	// single file exists below them: synthesise the next path segment of every
+	// root that lies below rel, so a started multi-repo session shows its repo
+	// tree (plan §4/§6, the mock half of the shared contract). A root's own
+	// listing comes from the files below it — workspaceChildBelow declines the
+	// exact-root case.
+	for _, root := range w.repoRoots {
+		child, ok := workspaceChildBelow(root, prefix)
+		if !ok {
+			continue
+		}
+		if _, exists := seen[child]; exists {
+			continue
+		}
+		seen[child] = WorkspaceEntry{Path: child, Dir: true}
 		if len(seen) >= maxWorkspaceListEntries {
 			break
 		}
@@ -1315,10 +1350,26 @@ func (s *K8sSession) workspaceRepoCheck(ctx context.Context, ns, pod string) err
 // normal case for a file the session just created), so steps 1 and 2 tolerate a
 // command that exits non-zero; a transport failure is still an error, and step 3
 // must succeed for the call to report success.
+//
+// A session whose pod carries the multi-repo manifest takes the per-repo path
+// instead (session_workspace_repos.go): the same sequence scoped to the
+// longest-prefix managed repo, root aggregation over every managed repo, and
+// the typed ErrWorkspaceUnmanagedRepo refusal around orphan repo directories.
 func (s *K8sSession) DiscardSessionFiles(ctx context.Context, ns, pod, path string) error {
 	rel, err := cleanWorkspaceRelPath(path, true)
 	if err != nil {
 		return err
+	}
+	// A session started with repo links discards per managed repo (longest
+	// prefix), aggregates the roots for ".", and refuses around unmanaged repo
+	// directories; a repo-less session keeps the historical single-repo flow
+	// below, command for command (session_workspace_repos.go).
+	repos, err := s.workspaceReposManifest(ctx, ns, pod)
+	if err != nil {
+		return err
+	}
+	if len(repos) > 0 {
+		return s.discardSessionFilesMultiRepo(ctx, ns, pod, rel, repos)
 	}
 	if err := s.workspaceRepoCheck(ctx, ns, pod); err != nil {
 		return err
@@ -1375,7 +1426,19 @@ func workspaceDiffExcludes() []string {
 // workspace could make git run an external program or expand a text conversion
 // over the whole diff. Every argument is a literal array element; no user data
 // is ever interpolated into a command line.
+//
+// A session whose pod carries the multi-repo manifest renders one diff for the
+// whole workspace instead (session_workspace_repos.go): every managed repo's
+// tracked changes with workspace-relative patch headers, every repo's
+// untracked files, and the non-repo files at the workspace root.
 func (s *K8sSession) SessionWorkspaceDiff(ctx context.Context, ns, pod string) (string, error) {
+	repos, err := s.workspaceReposManifest(ctx, ns, pod)
+	if err != nil {
+		return "", err
+	}
+	if len(repos) > 0 {
+		return s.sessionWorkspaceDiffMultiRepo(ctx, ns, pod, repos)
+	}
 	if err := s.workspaceRepoCheck(ctx, ns, pod); err != nil {
 		return "", err
 	}

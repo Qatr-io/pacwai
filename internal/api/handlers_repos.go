@@ -1,6 +1,8 @@
 package api
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -31,6 +33,11 @@ func (h *Handler) repoAccess(r *http.Request, id string) (*models.Repo, bool, er
 	}
 	scope, err := h.resolveScope(r, repo.WorkspaceID)
 	if err != nil {
+		// A repo in an inaccessible workspace is indistinguishable from a
+		// missing repo. Keep other errors (including database failures) intact.
+		if org.IsNotFound(err) {
+			return nil, false, org.ErrNotFoundf("repo not found")
+		}
 		return nil, false, err
 	}
 	return repo, scope.IsWSAdmin(), nil
@@ -60,15 +67,17 @@ func (h *Handler) ListWSRepos(w http.ResponseWriter, r *http.Request) {
 }
 
 type createRepoReq struct {
-	Provider string `json:"provider"`
-	BaseURL  string `json:"base_url"`
-	Owner    string `json:"owner"`
-	Name     string `json:"name"`
-	Token    string `json:"token"`
+	Provider    string `json:"provider"`
+	BaseURL     string `json:"base_url"`
+	Owner       string `json:"owner"`
+	Name        string `json:"name"`
+	Token       string `json:"token"`
+	TokenAccess string `json:"token_access"`
 }
 
-// CreateWSRepo registers a workspace repo reference (ws admin). The token
-// is shown exactly once, here (PAT pattern).
+// CreateWSRepo registers a workspace repo reference (ws admin). The declared
+// credential access is optional and defaults to "read" (the domain rejects
+// anything else); the token is shown exactly once, here (PAT pattern).
 func (h *Handler) CreateWSRepo(w http.ResponseWriter, r *http.Request) {
 	scope, err := h.resolveScope(r, chi.URLParam(r, "ref"))
 	if err != nil {
@@ -84,9 +93,13 @@ func (h *Handler) CreateWSRepo(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	repo, err := h.dom.CreateRepo(r.Context(), scope.Workspace.ID,
+	tokenAccess := req.TokenAccess
+	if tokenAccess == "" {
+		tokenAccess = models.TokenAccessRead
+	}
+	repo, err := h.dom.CreateRepoWithAccess(r.Context(), scope.Workspace.ID,
 		req.Provider, strings.TrimSpace(req.BaseURL), strings.TrimSpace(req.Owner),
-		strings.TrimSpace(req.Name), req.Token, actorID(r))
+		strings.TrimSpace(req.Name), req.Token, tokenAccess, actorID(r))
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -97,11 +110,18 @@ func (h *Handler) CreateWSRepo(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// GetRepo returns a repo the actor may administer (never the token).
+// GetRepo returns a repo the actor may administer (never the token). The
+// registry is workspace-admin-only — GET is aligned with the rest of the
+// registry: a project maintainer or plain member gets 403, a foreign actor
+// never gets here (repoAccess 404s on the workspace scope).
 func (h *Handler) GetRepo(w http.ResponseWriter, r *http.Request) {
-	repo, _, err := h.repoAccess(r, chi.URLParam(r, "id"))
+	repo, can, err := h.repoAccess(r, chi.URLParam(r, "id"))
 	if err != nil {
 		writeErr(w, err)
+		return
+	}
+	if !can {
+		writeErr(w, org.ErrForbiddenf("workspace admin required"))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"repo": newRepoView(repo)})
@@ -110,10 +130,39 @@ func (h *Handler) GetRepo(w http.ResponseWriter, r *http.Request) {
 type patchRepoReq struct {
 	BaseURL *string `json:"base_url"`
 	Token   *string `json:"token"`
+	// TokenAccess is the new declared credential access (read|read_write);
+	// absent/null leave it unchanged.
+	TokenAccess *string `json:"token_access"`
+	// StagePermissions is decoded tri-state (see decodeStagePermissions):
+	// a json.RawMessage keeps absent, null and {} apart — a plain
+	// *map[string]string would collapse absent and null into one value.
+	StagePermissions json.RawMessage `json:"stage_permissions"`
 }
 
-// PatchRepo updates base_url and/or rotates the token (ws admin of the
-// workspace); a rotated token is shown once.
+// decodeStagePermissions applies the tri-state contract of
+// stage_permissions on PATCH: absent = unchanged (nil pointer), explicit
+// null = 422 (the matrix is never "cleared" by null), present object =
+// atomic full replacement of the five-stage matrix — {} included. The
+// domain re-validates keys, values and the read-only stage caps.
+func decodeStagePermissions(raw json.RawMessage) (*map[string]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if string(bytes.TrimSpace(raw)) == "null" {
+		return nil, org.ErrInvalidf("stage_permissions must be a JSON object (omit the field to keep the current matrix)")
+	}
+	perms := map[string]string{}
+	if err := json.Unmarshal(raw, &perms); err != nil {
+		return nil, org.ErrInvalidf("stage_permissions must be a JSON object of stage: %q|%q",
+			models.TokenAccessRead, models.TokenAccessReadWrite)
+	}
+	return &perms, nil
+}
+
+// PatchRepo updates base_url and/or rotates the token, the declared
+// token_access and the stage matrix (ws admin of the workspace); a rotated
+// token is shown once. stage_permissions follows the tri-state contract:
+// absent = unchanged, null = 422, present map = full replacement.
 func (h *Handler) PatchRepo(w http.ResponseWriter, r *http.Request) {
 	repo, can, err := h.repoAccess(r, chi.URLParam(r, "id"))
 	if err != nil {
@@ -129,11 +178,16 @@ func (h *Handler) PatchRepo(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	stagePerms, err := decodeStagePermissions(req.StagePermissions)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
 	if req.BaseURL != nil {
 		trimmed := strings.TrimSpace(*req.BaseURL)
 		req.BaseURL = &trimmed
 	}
-	updated, err := h.dom.PatchRepo(r.Context(), repo.ID, req.BaseURL, req.Token)
+	updated, err := h.dom.PatchRepoWithAccess(r.Context(), repo.ID, req.BaseURL, req.Token, req.TokenAccess, stagePerms)
 	if err != nil {
 		writeErr(w, err)
 		return

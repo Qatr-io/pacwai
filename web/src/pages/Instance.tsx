@@ -1,13 +1,31 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button, Card } from '@heroui/react'
 import { Modal } from '../components/Modal'
-import { Boxes, Cpu, GitBranch, Plus, Shield, Users } from 'lucide-react'
+import { Boxes, Cpu, Database, GitBranch, Globe, Plus, Shield, Trash2, Users } from 'lucide-react'
 import { api } from '../api'
 import { useMe } from '../lib/hooks'
 import { ErrorBanner, Field, Spinner } from '../components/ui'
 import { PoliciesSection } from '../components/PolicyDefs'
 import { ProvidersSection } from '../components/Providers'
+
+// Conservative Kubernetes quantity reader for client-side guard rails only
+// (positive bound, min <= max). Suffixes outside this table and anything
+// unparseable return null: the server's resource.Quantity validation stays
+// authoritative and its errors surface in the storage card's banner.
+const QUANTITY_SUFFIXES: Record<string, number> = {
+  '': 1,
+  k: 1e3, K: 1e3, M: 1e6, G: 1e9, T: 1e12, P: 1e15, E: 1e18,
+  Ki: 1024, Mi: 1024 ** 2, Gi: 1024 ** 3, Ti: 1024 ** 4, Pi: 1024 ** 5, Ei: 1024 ** 6,
+}
+
+function readQuantity(value: string): number | null {
+  const match = /^(\d+(?:\.\d+)?|\.\d+)([a-zA-Z]*)$/.exec(value)
+  if (!match) return null
+  if (!Object.prototype.hasOwnProperty.call(QUANTITY_SUFFIXES, match[2])) return null
+  const result = Number.parseFloat(match[1]) * QUANTITY_SUFFIXES[match[2]]
+  return Number.isFinite(result) ? result : null
+}
 
 export default function InstancePage() {
   const { user } = useMe()
@@ -31,6 +49,14 @@ export default function InstancePage() {
     queryKey: ['model-providers', 'instance-scope'],
     queryFn: () => api.instance.providers.list(),
   })
+  const storageSettings = useQuery({
+    queryKey: ['instance-settings', 'session-storage'],
+    queryFn: () => api.instance.sessionStorage.get(),
+  })
+  const cloneSettings = useQuery({
+    queryKey: ['instance-settings', 'git-clone'],
+    queryFn: () => api.instance.gitClone.get(),
+  })
 
   const [createUserOpen, setCreateUserOpen] = useState(false)
   const [createWsOpen, setCreateWsOpen] = useState(false)
@@ -39,6 +65,29 @@ export default function InstancePage() {
   const [cu, setCu] = useState({ email: '', password: '', display_name: '', org_role: 'member' })
   const [cw, setCw] = useState({ name: '', slug: '' })
   const [err, setErr] = useState('')
+  // Settings editors mirror the persisted setting until the admin edits it;
+  // hosts stays null until the first load lands so the card never renders an
+  // unpersisted "empty allowlist" as if it were the current state. The
+  // storage editor starts in the initial disabled/null shape (unchecked,
+  // empty bounds) and syncs from the GET once it lands.
+  const [storageEnabled, setStorageEnabled] = useState(false)
+  const [minStorage, setMinStorage] = useState('')
+  const [maxStorage, setMaxStorage] = useState('')
+  const [storageErr, setStorageErr] = useState('')
+  const [hosts, setHosts] = useState<string[] | null>(null)
+  const [newHost, setNewHost] = useState('')
+  const [cloneErr, setCloneErr] = useState('')
+
+  useEffect(() => {
+    if (storageSettings.data) {
+      setStorageEnabled(storageSettings.data.enabled)
+      setMinStorage(storageSettings.data.min_storage_size ?? '')
+      setMaxStorage(storageSettings.data.max_storage_size ?? '')
+    }
+  }, [storageSettings.data])
+  useEffect(() => {
+    if (cloneSettings.data) setHosts(cloneSettings.data.allowed_hosts)
+  }, [cloneSettings.data])
 
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: ['instance-users'] })
@@ -62,6 +111,66 @@ export default function InstancePage() {
     onSuccess: () => { invalidate(); setCreateWsOpen(false); setCw({ name: '', slug: '' }); setErr('') },
     onError: (e) => setErr(e instanceof Error ? e.message : 'Request failed'),
   })
+  const saveStorage = useMutation({
+    mutationFn: () => {
+      if (!storageEnabled) {
+        // Disabling is the atomic replacement to the disabled shape: the
+        // server requires both bounds null. It never resizes or removes
+        // existing PVCs — it only refuses new persistent starts until
+        // re-enabled with explicit bounds.
+        return api.instance.sessionStorage.put({
+          enabled: false,
+          min_storage_size: null,
+          max_storage_size: null,
+        })
+      }
+      const min = minStorage.trim()
+      const max = maxStorage.trim()
+      if (!min || !max) {
+        throw new Error('Minimum and maximum volume sizes are required while persistence is enabled')
+      }
+      const minValue = readQuantity(min)
+      const maxValue = readQuantity(max)
+      if (minValue !== null && minValue <= 0) {
+        throw new Error('Minimum volume size must be a positive quantity')
+      }
+      if (maxValue !== null && maxValue <= 0) {
+        throw new Error('Maximum volume size must be a positive quantity')
+      }
+      // Ordering is only checked when both bounds parse safely; anything
+      // else is left to the server (min_storage_size <= max_storage_size).
+      if (minValue !== null && maxValue !== null && minValue > maxValue) {
+        throw new Error('Minimum volume size must be less than or equal to the maximum')
+      }
+      return api.instance.sessionStorage.put({ enabled: true, min_storage_size: min, max_storage_size: max })
+    },
+    onSuccess: (data) => {
+      setStorageErr('')
+      setStorageEnabled(data.enabled)
+      setMinStorage(data.min_storage_size ?? '')
+      setMaxStorage(data.max_storage_size ?? '')
+      qc.invalidateQueries({ queryKey: ['instance-settings', 'session-storage'] })
+    },
+    onError: (e) => setStorageErr(e instanceof Error ? e.message : 'Request failed'),
+  })
+  // An empty hosts list is a valid atomic replacement: it flips the clone
+  // path back to fail-closed until a host is approved again.
+  const saveHosts = useMutation({
+    mutationFn: () => api.instance.gitClone.put({ allowed_hosts: hosts ?? [] }),
+    onSuccess: (data) => {
+      setCloneErr('')
+      setHosts(data.allowed_hosts)
+      qc.invalidateQueries({ queryKey: ['instance-settings', 'git-clone'] })
+    },
+    onError: (e) => setCloneErr(e instanceof Error ? e.message : 'Request failed'),
+  })
+
+  const addHost = () => {
+    const host = newHost.trim()
+    if (!host) return
+    setHosts((prev) => [...(prev ?? []), host])
+    setNewHost('')
+  }
 
   if (user.org_role !== 'admin') {
     return <ErrorBanner message="Instance admin role required." />
@@ -162,6 +271,144 @@ export default function InstancePage() {
           <p className="px-5 py-8 text-center text-sm text-zinc-500">No workspaces yet.</p>
         )}
       </Card>
+
+      <h2 className="mb-3 mt-8 flex items-center gap-2 text-[15px] font-semibold">
+        <Database size={15} /> Session persistent storage
+      </h2>
+      {storageSettings.error ? (
+        <ErrorBanner message={storageSettings.error.message} />
+      ) : storageSettings.isPending ? (
+        <Spinner />
+      ) : (
+        <Card className="px-5 py-4">
+          <div className="space-y-3">
+            <ErrorBanner message={storageErr} />
+            <label className="flex cursor-pointer items-start gap-2.5 text-[13px]">
+              <input
+                type="checkbox"
+                className="mt-0.5 h-4 w-4 shrink-0 accent-teal-600"
+                checked={storageEnabled}
+                onChange={(e) => setStorageEnabled(e.target.checked)}
+              />
+              <span>
+                <span className="font-medium">Enable persistent session storage</span>
+                <span className="block text-[12px] text-zinc-500">
+                  Allow sessions to keep their workspace on a dedicated volume. While
+                  disabled, starting a persistent session is refused; existing volumes
+                  are never resized or removed.
+                </span>
+              </span>
+            </label>
+            {storageEnabled ? (
+              <>
+                <Field label="Minimum volume size">
+                  <input
+                    aria-label="Minimum persistent volume size"
+                    className="pw-input font-mono"
+                    value={minStorage}
+                    onChange={(e) => setMinStorage(e.target.value)}
+                    placeholder="1Gi"
+                  />
+                </Field>
+                <Field label="Maximum volume size">
+                  <input
+                    aria-label="Maximum persistent volume size"
+                    className="pw-input font-mono"
+                    value={maxStorage}
+                    onChange={(e) => setMaxStorage(e.target.value)}
+                    placeholder="50Gi"
+                  />
+                </Field>
+                <p className="text-[12px] text-zinc-400">
+                  Kubernetes quantities bounding new persistent session volumes. New
+                  sessions without an explicit size use the minimum; explicit sizes must
+                  stay within the range, and existing volumes can only grow.
+                </p>
+              </>
+            ) : (
+              <p className="rounded-xl border border-dashed border-zinc-300 px-3.5 py-3 text-[12.5px] text-zinc-500 dark:border-zinc-700">
+                Persistence is off — enable it and set an explicit size range to let
+                sessions request persistent volumes.
+              </p>
+            )}
+            <div className="flex justify-end">
+              <Button
+                size="sm"
+                isPending={saveStorage.isPending}
+                isDisabled={storageEnabled && (!minStorage.trim() || !maxStorage.trim())}
+                onPress={() => saveStorage.mutate()}
+              >
+                Save
+              </Button>
+            </div>
+          </div>
+        </Card>
+      )}
+
+      <h2 className="mb-3 mt-8 flex items-center gap-2 text-[15px] font-semibold">
+        <Globe size={15} /> Git clone host allowlist
+      </h2>
+      {cloneSettings.error ? (
+        <ErrorBanner message={cloneSettings.error.message} />
+      ) : cloneSettings.isPending || hosts === null ? (
+        <Spinner />
+      ) : (
+        <Card className="px-5 py-4">
+          <div className="space-y-3">
+            <ErrorBanner message={cloneErr} />
+            {hosts.length === 0 ? (
+              <p className="rounded-xl border border-dashed border-zinc-300 px-3.5 py-3 text-[12.5px] text-zinc-500 dark:border-zinc-700">
+                No hosts allowed yet — clones using your personal Git token fail closed
+                until an admin approves a host.
+              </p>
+            ) : (
+              <ul className="divide-y divide-zinc-100 rounded-xl border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-700">
+                {hosts.map((host, i) => (
+                  <li key={`${host}-${i}`} className="flex items-center gap-2.5 px-3 py-2">
+                    <Globe size={13} className="shrink-0 text-zinc-400" />
+                    <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]">{host}</span>
+                    <button
+                      aria-label={`Remove ${host} from the allowlist`}
+                      className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-200/60 hover:text-red-600 dark:hover:bg-zinc-800/60"
+                      onClick={() => setHosts(hosts.filter((_, j) => j !== i))}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="flex gap-2">
+              <input
+                aria-label="New allowed host"
+                className="pw-input font-mono"
+                value={newHost}
+                onChange={(e) => setNewHost(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    addHost()
+                  }
+                }}
+                placeholder="git.example.com or git.example.com:8443"
+              />
+              <Button size="sm" variant="secondary" isDisabled={!newHost.trim()} onPress={addHost}>
+                <Plus size={13} /> Add
+              </Button>
+            </div>
+            <p className="text-[12px] text-zinc-400">
+              Exact canonical HTTPS hosts only ("host" or "host:port") — no wildcards, no URLs.
+              Saving replaces the whole allowlist atomically; an empty list blocks every
+              token-bearing clone.
+            </p>
+            <div className="flex justify-end">
+              <Button size="sm" isPending={saveHosts.isPending} onPress={() => saveHosts.mutate()}>
+                Save allowlist
+              </Button>
+            </div>
+          </div>
+        </Card>
+      )}
 
       <h2 className="mb-3 mt-8 flex items-center justify-between text-[15px] font-semibold">
         <span className="flex items-center gap-2">

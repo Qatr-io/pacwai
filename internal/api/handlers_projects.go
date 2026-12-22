@@ -14,11 +14,19 @@ import (
 // projectScope loads the project then resolves its workspace scope.
 // The project must be visible to the actor (404 otherwise).
 func (h *Handler) projectScope(r *http.Request, projectID string) (*org.Scope, *domain.ProjectWithRole, error) {
-	pw, err := h.dom.GetProjectFor(r.Context(), projectID, actorID(r), h.isInstanceAdmin(r))
+	// Resolve the workspace before the visibility check so a workspace admin
+	// (not only an instance admin) can administer every project in its
+	// workspace, including private ones. Regular members still need either a
+	// project role or workspace visibility; non-members get the same 404.
+	p, err := h.dom.GetProject(r.Context(), projectID)
 	if err != nil {
 		return nil, nil, err
 	}
-	scope, err := h.resolveScope(r, pw.Project.WorkspaceID)
+	scope, err := h.resolveScope(r, p.WorkspaceID)
+	if err != nil {
+		return nil, nil, err
+	}
+	pw, err := h.dom.GetProjectFor(r.Context(), projectID, actorID(r), scope.IsWSAdmin())
 	if err != nil {
 		return nil, nil, err
 	}

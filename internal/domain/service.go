@@ -46,6 +46,11 @@ type Service struct {
 	// runTimeout is the per-run deadline stamped at insert (S5-a);
 	// <=0 = default.
 	runTimeout time.Duration
+	// sessionStorageLeaseTxTimeout and sessionPodTeardownTimeout default to
+	// the lease defaults. They are Service-scoped so regression tests
+	// can shorten them without mutating process-global state.
+	sessionStorageLeaseTxTimeout time.Duration
+	sessionPodTeardownTimeout    time.Duration
 }
 
 // New builds the domain service. secretKey derives the AES key used to
@@ -256,6 +261,11 @@ type PatchProject struct {
 }
 
 // PatchProject updates project fields (maintainer or ws admin — handler).
+// Legacy repo_url/repo_provider are compatible only while the project has no
+// executable project_repo links. The guard and update share one transaction,
+// and the project row lock serializes them with link insertion: a mixed
+// name/visibility + legacy-repo request is refused atomically, while those
+// non-repo fields remain usable when no legacy field is present.
 func (s *Service) PatchProject(ctx context.Context, id string, f PatchProject) (*models.Project, error) {
 	if f.Name != nil && *f.Name == "" {
 		return nil, org.ErrInvalidf("name must not be empty")
@@ -287,9 +297,36 @@ func (s *Service) PatchProject(ctx context.Context, id string, f PatchProject) (
 	if len(sets) == 0 {
 		return s.GetProject(ctx, id)
 	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if f.RepoURL != nil || f.RepoProvider != nil {
+		// FOR UPDATE conflicts with the KEY SHARE taken by project_repo's
+		// project FK. Thus a concurrent link is either visible here (409) or
+		// inserted after this transaction commits (legacy-first ordering).
+		var lockedID string
+		if err := tx.QueryRow(ctx, `SELECT id FROM project WHERE id=$1 FOR UPDATE`, id).Scan(&lockedID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, org.ErrNotFoundf("project not found")
+			}
+			return nil, err
+		}
+		var linked bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM project_repo WHERE project_id=$1)`, id).Scan(&linked); err != nil {
+			return nil, err
+		}
+		if linked {
+			return nil, org.ErrConflictf("legacy repo fields cannot be patched while project repo links exist; unlink them first")
+		}
+	}
+
 	args = append(args, id)
 	var p models.Project
-	err := s.pool.QueryRow(ctx,
+	err = tx.QueryRow(ctx,
 		`UPDATE project SET `+strings.Join(sets, ", ")+` WHERE id=$`+strconv.Itoa(len(args))+
 			` RETURNING id, workspace_id, team_id, name, slug, repo_url, repo_provider,
 			          visibility, created_by, created_at`, args...).
@@ -301,6 +338,9 @@ func (s *Service) PatchProject(ctx context.Context, id string, f PatchProject) (
 		}
 		return nil, err
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
 	return &p, nil
 }
 
@@ -308,16 +348,23 @@ func (s *Service) PatchProject(ctx context.Context, id string, f PatchProject) (
 // FK cascade also removes its agent_session rows — so before the DELETE we
 // tear down any session workspace pods, or they would be orphaned running
 // with the users' credentials and no API path left to stop them.
+//
+// The teardown is GATED for persistent and lease-backed pods (plan §2, see
+// session_project_teardown.go): the project, its session rows and its
+// session_storage_lease rows are all retained when such a pod's absence
+// cannot be confirmed, so a retry can finish the job. Ephemeral pods keep
+// the historical best-effort behaviour. The stop pass hands the final
+// transaction the set of gated coordinates it CONFIRMED gone; the final
+// transaction (project FOR UPDATE, shared with the explicit lease cleanup)
+// rechecks the state still named against that subset — an in-flight start's
+// empty-coordinate lease or a coordinate that appeared between the passes
+// aborts the deletion retryably instead of cascading under a live start.
 func (s *Service) DeleteProject(ctx context.Context, id string) error {
-	s.teardownProjectSessionPods(ctx, id)
-	tag, err := s.pool.Exec(ctx, `DELETE FROM project WHERE id=$1`, id)
+	confirmed, err := s.stopProjectSessionPods(ctx, id)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return org.ErrNotFoundf("project not found")
-	}
-	return nil
+	return s.deleteProjectWithLeaseCleanup(ctx, id, confirmed)
 }
 
 // ---------- project members ----------

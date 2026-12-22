@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -229,11 +230,44 @@ func (s *Service) loadVSCodeProfile(ctx context.Context, userID string) (*models
 
 // ---------- agent sessions ----------
 
+// AgentSessionStorageOptions are the optional persistent-storage fields of
+// session creation (plan §1). The zero value is the historical behaviour:
+// an emptyDir session with no recorded size.
+type AgentSessionStorageOptions struct {
+	// PersistentStorage requests the persistent workspace — one RWO PVC
+	// per (user, project) pair instead of the historical emptyDir. False
+	// (the zero value) keeps the emptyDir behaviour untouched.
+	PersistentStorage bool
+	// StorageSize is the requested PVC size as a Kubernetes quantity
+	// (e.g. "10Gi"); nil asks for the documented default on a new claim
+	// and "reuse the retained size" on an existing one. It is normalized
+	// through resource.Quantity before it is stored — never kept as the
+	// raw request string (plan §1).
+	StorageSize *string
+}
+
 // CreateAgentSession opens a new interactive session owned by the caller
 // in the project. The agent reference is optional; when given it must be
 // an agent the user may run — their own personal agent, or a workspace
 // agent of the project's workspace (no arbitrary-agent references).
+//
+// This is the storage-free form of CreateAgentSessionWithOptions, kept so
+// every existing caller keeps its exact signature: a session created
+// through it is the historical emptyDir session.
 func (s *Service) CreateAgentSession(ctx context.Context, userID, projectID string, agentID *string, ref, title *string) (*models.AgentSession, error) {
+	return s.CreateAgentSessionWithOptions(ctx, userID, projectID, agentID, ref, title, AgentSessionStorageOptions{})
+}
+
+// CreateAgentSessionWithOptions is CreateAgentSession plus the optional
+// persistent-storage fields (plan §1). The storage policy is enforced HERE,
+// before the row is written: a non-null storage_size without persistent
+// storage is a 422, persistent creation while the instance has persistence
+// disabled is a 409, and an explicit size is normalized through
+// resource.Quantity (422 malformed/non-positive) and must lie inside the
+// admin interval (409 carrying the bounds). An omitted size stays NULL —
+// the start resolves it (the admin minimum for a new claim). Absent/false
+// storage fields keep the historical emptyDir semantics untouched.
+func (s *Service) CreateAgentSessionWithOptions(ctx context.Context, userID, projectID string, agentID *string, ref, title *string, opts AgentSessionStorageOptions) (*models.AgentSession, error) {
 	p, err := s.GetProject(ctx, projectID)
 	if err != nil {
 		return nil, err
@@ -252,20 +286,28 @@ func (s *Service) CreateAgentSession(ctx context.Context, userID, projectID stri
 			return nil, err
 		}
 	}
+	storageSize, err := s.resolveCreationStorageSize(ctx, opts.PersistentStorage, opts.StorageSize)
+	if err != nil {
+		return nil, err
+	}
 	sess := &models.AgentSession{
-		ID:        models.NewAgentSessionID(),
-		UserID:    userID,
-		ProjectID: projectID,
-		AgentID:   nilAgentID(agentID),
-		Title:     derefOrEmpty(title),
-		Ref:       ref,
-		Status:    models.SessionCreated,
+		ID:                models.NewAgentSessionID(),
+		UserID:            userID,
+		ProjectID:         projectID,
+		AgentID:           nilAgentID(agentID),
+		Title:             derefOrEmpty(title),
+		Ref:               ref,
+		Status:            models.SessionCreated,
+		PersistentStorage: opts.PersistentStorage,
+		StorageSize:       storageSize,
 	}
 	err = s.pool.QueryRow(ctx, `
-		INSERT INTO agent_session (id, user_id, project_id, agent_id, title, ref, status, saved)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+		INSERT INTO agent_session (id, user_id, project_id, agent_id, title, ref, status, saved,
+		                           persistent_storage, storage_size)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
 		RETURNING created_at, updated_at`,
-		sess.ID, userID, projectID, sess.AgentID, sess.Title, sess.Ref, sess.Status, sess.Saved).
+		sess.ID, userID, projectID, sess.AgentID, sess.Title, sess.Ref, sess.Status, sess.Saved,
+		sess.PersistentStorage, sess.StorageSize).
 		Scan(&sess.CreatedAt, &sess.UpdatedAt)
 	if err != nil {
 		return nil, fmt.Errorf("create agent session: %w", err)
@@ -300,6 +342,7 @@ func (s *Service) ListAgentSessionIDs(ctx context.Context, userID string) ([]str
 func (s *Service) ListAgentSessions(ctx context.Context, userID, projectID string, savedOnly bool, limit int) ([]models.AgentSession, error) {
 	q := `
 		SELECT id, user_id, project_id, agent_id, title, ref, status, saved,
+		       persistent_storage, storage_size,
 		       k8s_namespace, k8s_pod, created_at, updated_at
 		FROM agent_session
 		WHERE user_id=$1 AND project_id=$2`
@@ -329,6 +372,7 @@ func (s *Service) ListAgentSessions(ctx context.Context, userID, projectID strin
 func (s *Service) GetAgentSession(ctx context.Context, userID, projectID, sessionID string) (*models.AgentSession, error) {
 	row := s.pool.QueryRow(ctx, `
 		SELECT id, user_id, project_id, agent_id, title, ref, status, saved,
+		       persistent_storage, storage_size,
 		       k8s_namespace, k8s_pod, created_at, updated_at
 		FROM agent_session
 		WHERE id=$1 AND user_id=$2 AND project_id=$3`, sessionID, userID, projectID)
@@ -352,6 +396,7 @@ func (s *Service) GetAgentSession(ctx context.Context, userID, projectID, sessio
 func (s *Service) GetAgentSessionAccess(ctx context.Context, userID, projectID, sessionID string) (*models.AgentSession, error) {
 	row := s.pool.QueryRow(ctx, `
 		SELECT s.id, s.user_id, s.project_id, s.agent_id, s.title, s.ref, s.status, s.saved,
+		       s.persistent_storage, s.storage_size,
 		       s.k8s_namespace, s.k8s_pod, s.created_at, s.updated_at
 		FROM agent_session s
 		JOIN users u ON u.id=s.user_id AND u.status='active'
@@ -564,6 +609,27 @@ func (s *Service) countRunningSessions(ctx context.Context, userID string) (int,
 // provider exists). On a launch failure the
 // row is marked 'error' (so the user sees it and can retry) and the error is
 // surfaced.
+//
+// Persistent storage (plan §1-§2) layers three ordered gates onto that flow,
+// each BEFORE the runner and — for the two policy gates — before the pair
+// lease is touched, so a refused start never holds the pair's mutex:
+//
+//  1. the instance persistence toggle: a persistent start (new claim or
+//     reattach) is a 409 while persistence is disabled;
+//  2. the size policy: a malformed stored size is a 422, an explicit size
+//     outside [min,max] or below the pair's retained size is a 409 carrying
+//     the bounds / retained size; an omitted size resolves to the admin
+//     minimum on a new claim and reuses the retained size otherwise;
+//  3. the repo-links gate: a project WITH links starts only with a personal
+//     git PAT and every link on an HTTPS, allowlisted host (the workspace /
+//     project tokens never substitute) — a refusal marks the row 'error'.
+//
+// Only after all three gates does the start acquire the session_storage_lease
+// (the pair's RWO mutex, atomic in PostgreSQL), hand the runner the resolved
+// storage fields + the sanitized repo manifest, and record the effective size
+// on the row. The lease is stamped with the runner's pod coordinates and
+// released only once the pod's disappearance is confirmed (stop/delete/start
+// failure).
 func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sessionID string) (*models.AgentSession, error) {
 	sess, err := s.GetAgentSession(ctx, userID, projectID, sessionID)
 	if err != nil {
@@ -604,6 +670,79 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 		return nil, err
 	}
 
+	// Gate 1+2 — persistent storage policy. Ephemeral sessions skip both.
+	// Every refusal here is BEFORE the runner and before the pair lease is
+	// acquired, so a refused start never holds the mutex and never leaves a
+	// leaked lease (the suites pin this).
+	var requestSize, effectiveSize string
+	if sess.PersistentStorage {
+		settings, err := s.GetInstanceSessionStorageSettings(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !settings.Enabled {
+			return nil, persistentStorageDisabledError()
+		}
+		reqSize, effSize, err := s.resolvePersistentStorageSize(ctx, userID, projectID, sess.StorageSize, settings)
+		if err != nil {
+			return nil, err
+		}
+		requestSize, effectiveSize = reqSize, effSize
+	}
+
+	// Gate 3 — repo links. A project WITH links clones with the PERSONAL PAT
+	// only, and only to HTTPS hosts the instance admin allowlisted (fail-
+	// closed: an empty allowlist refuses every link). A refusal marks the row
+	// 'error' (the suites pin it) and never reaches the runner. The sanitized
+	// manifest + the allowlist ride the runner request; workspace/project
+	// tokens never do.
+	links, err := s.ListProjectRepoLinks(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	var repos []runner.SessionRepo
+	var allowedHosts []string
+	if len(links) > 0 {
+		if gitToken == "" {
+			s.markAgentSessionError(ctx, userID, projectID, sessionID)
+			return nil, org.ErrConflictf("this project has linked repositories, but you have no personal git credential — store one under /me/secrets (kind \"git\") to start a session here; workspace and project repo tokens are never used as the clone credential")
+		}
+		gitSettings, err := s.GetInstanceGitCloneSettings(ctx)
+		if err != nil {
+			return nil, err
+		}
+		allowed := make(map[string]bool, len(gitSettings.AllowedHosts))
+		for _, host := range gitSettings.AllowedHosts {
+			allowed[host] = true
+		}
+		for i := range links {
+			l := &links[i]
+			u, err := url.Parse(l.BaseURL)
+			if err != nil || u.Scheme != "https" || u.Host == "" {
+				s.markAgentSessionError(ctx, userID, projectID, sessionID)
+				return nil, org.ErrConflictf("repository %s/%s/%s has base_url %q, which is not an HTTPS URL — the personal-PAT clone path refuses plaintext transports",
+					l.Provider, l.Owner, l.Name, l.BaseURL)
+			}
+			if !allowed[u.Host] {
+				s.markAgentSessionError(ctx, userID, projectID, sessionID)
+				return nil, org.ErrConflictf("repository host %q is not in the instance git-clone allowlist — an instance admin must authorize it before the personal PAT may travel to it",
+					u.Host)
+			}
+			repos = append(repos, runner.SessionRepo{
+				ID:       l.RepoID,
+				Provider: l.Provider,
+				BaseURL:  l.BaseURL,
+				Owner:    l.Owner,
+				Name:     l.Name,
+				// The normalized workspace-relative target under the provider
+				// root; a GitLab subgroup owner stays one segment, so the path
+				// is provider/owner/name verbatim.
+				Path: l.Provider + "/" + l.Owner + "/" + l.Name,
+			})
+		}
+		allowedHosts = gitSettings.AllowedHosts
+	}
+
 	// A resolved provider owns the credential path. Do not even read the
 	// legacy user_secret.provider in this branch: a keyless provider or a
 	// cleared override must not silently resurrect an older personal key.
@@ -634,34 +773,112 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 			}
 		}
 	}
+
+	// The pair's RWO mutex is acquired AFTER every policy gate and IMMEDIATELY
+	// before the runner, so the start window (lease → runner → recording)
+	// stays well under the lease TTL. A held/expired-unrecoverable lease is a
+	// retryable 409; the row is left untouched.
+	if sess.PersistentStorage {
+		if err := s.acquireSessionStorageLease(ctx, userID, projectID, sessionID); err != nil {
+			return nil, err
+		}
+	}
+
 	ref := ""
 	if sess.Ref != nil {
 		ref = *sess.Ref
 	}
-	ns, pod, err := s.sessionRunner.StartSession(ctx, runner.SessionRequest{
-		SessionID:      sess.ID,
-		WorkspaceSlug:  slug,
-		GitToken:       gitToken,
-		ProviderToken:  providerToken,
-		PreferredAgent: preferredAgent,
-		Ref:            ref,
-		OpenCodeConfig: openCodeConfig,
+	startCtx := ctx
+	if sess.PersistentStorage {
+		var cancel context.CancelFunc
+		startCtx, cancel = context.WithTimeout(ctx, sessionStartWindow)
+		defer cancel()
+	}
+	ns, pod, err := s.sessionRunner.StartSession(startCtx, runner.SessionRequest{
+		SessionID:         sess.ID,
+		WorkspaceSlug:     slug,
+		GitToken:          gitToken,
+		ProviderToken:     providerToken,
+		PreferredAgent:    preferredAgent,
+		Ref:               ref,
+		OpenCodeConfig:    openCodeConfig,
+		UserID:            userID,
+		ProjectID:         projectID,
+		PersistentStorage: sess.PersistentStorage,
+		StorageSize:       requestSize,
+		Repos:             repos,
+		AllowedHosts:      allowedHosts,
 	})
 	if err != nil {
-		// Record the failure so the session is observably 'error'
-		// (retryable), then surface the launch error.
-		if _, merr := s.pool.Exec(ctx, `
-			UPDATE agent_session SET status=$4, updated_at=now()
-			WHERE id=$1 AND user_id=$2 AND project_id=$3`,
-			sessionID, userID, projectID, models.SessionError); merr != nil {
+		// The runner returned no pod coordinates, so there is no pod to
+		// retain: release the pair's mutex (a failed start must not wedge the
+		// pair for the whole TTL) and mark the row 'error' (retryable).
+		if sess.PersistentStorage {
+			if relerr := s.releaseSessionStorageLease(ctx, userID, projectID, sessionID); relerr != nil {
+				slog.Error("sessions: release lease after failed start",
+					"user_id", userID, "project_id", projectID, "session_id", sessionID, "err", relerr)
+			}
+		}
+		if merr := s.markAgentSessionError(ctx, userID, projectID, sessionID); merr != nil {
 			return nil, fmt.Errorf("start agent session: %w (also failed to mark error: %v)", err, merr)
+		}
+		// The runner's typed shrink rejection is the authoritative backstop
+		// for the case the domain's retained-size record cannot see (e.g. a
+		// deleted session's record while its PVC is retained): surface it as
+		// the same 409 the pre-check produces, carrying the runner's sizes.
+		if errors.Is(err, runner.ErrSessionStorageShrink) {
+			return nil, org.ErrConflictf("the retained volume cannot be shrunk: %v", err)
 		}
 		return nil, fmt.Errorf("start agent session: %w", err)
 	}
-	if _, uerr := s.pool.Exec(ctx, `
-		UPDATE agent_session SET status=$4, k8s_namespace=$5, k8s_pod=$6, updated_at=now()
-		WHERE id=$1 AND user_id=$2 AND project_id=$3`,
-		sessionID, userID, projectID, models.SessionRunning, ns, pod); uerr != nil {
+
+	// Stamp the runner's pod coordinates onto the lease (the deterministic
+	// crash-recovery record) before the row update, so a crash in between
+	// stays recoverable from the lease alone.
+	if sess.PersistentStorage {
+		if err := s.recordSessionStorageLeasePod(startCtx, userID, projectID, sessionID, ns, pod); err != nil {
+			if serr := s.sessionRunner.StopSession(ctx, ns, pod); serr != nil {
+				slog.Error("sessions: tear down orphan pod after lease-record failure",
+					"namespace", ns, "pod", pod, "err", serr)
+			} else if relerr := s.releaseSessionStorageLease(ctx, userID, projectID, sessionID); relerr != nil {
+				slog.Error("sessions: release lease after orphan teardown",
+					"user_id", userID, "project_id", projectID, "err", relerr)
+			}
+			return nil, fmt.Errorf("start agent session: record lease pod: %w", err)
+		}
+	}
+
+	// The effective size is recorded on the row only for a persistent start
+	// (an ephemeral session has no volume; its storage_size stays NULL).
+	var effectiveSizeAtRest *string
+	if sess.PersistentStorage {
+		effectiveSizeAtRest = &effectiveSize
+	}
+	// The completion UPDATE is OPTIMISTIC: it also requires the row to still
+	// carry the status observed at method entry. A concurrent stop or delete
+	// (or a lease-driven state change) that moved the row mid-start therefore
+	// matches ZERO rows instead of resurrecting the session as running. For a
+	// persistent start it additionally requires the lease still to name this
+	// session: once a takeover moves the lease, an old completion cannot turn
+	// the old owner running. This is written separately from the lease stamp
+	// above on purpose: the committed stamp is the crash-recovery record if
+	// the process dies between the two writes.
+	completionQuery := `
+		UPDATE agent_session SET status=$4, k8s_namespace=$5, k8s_pod=$6, storage_size=$7, updated_at=now()
+		WHERE id=$1 AND user_id=$2 AND project_id=$3 AND status=$8`
+	completionArgs := []any{
+		sessionID, userID, projectID, models.SessionRunning, ns, pod,
+		effectiveSizeAtRest, sess.Status,
+	}
+	if sess.PersistentStorage {
+		completionQuery += ` AND EXISTS (
+			SELECT 1 FROM session_storage_lease AS l
+			WHERE l.user_id=$9 AND l.project_id=$10 AND l.session_id=agent_session.id
+		)`
+		completionArgs = append(completionArgs, userID, projectID)
+	}
+	tag, uerr := s.pool.Exec(startCtx, completionQuery, completionArgs...)
+	if uerr != nil {
 		// The pod is up but its coordinates could not be recorded: tear it
 		// down now. Stop/Delete key off the stored coordinates, so a pod left
 		// running here could never be reclaimed — it would outlive the session
@@ -669,17 +886,76 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 		if serr := s.sessionRunner.StopSession(ctx, ns, pod); serr != nil {
 			slog.Error("sessions: tear down orphan pod after record failure",
 				"namespace", ns, "pod", pod, "err", serr)
+			// The pod may still exist: retain the lease (the pair stays
+			// blocked until the lease expires and a takeover can confirm the
+			// pod gone) rather than risk a double attachment.
+		} else if sess.PersistentStorage {
+			if relerr := s.releaseSessionStorageLease(ctx, userID, projectID, sessionID); relerr != nil {
+				slog.Error("sessions: release lease after orphan teardown",
+					"user_id", userID, "project_id", projectID, "err", relerr)
+			}
 		}
 		return nil, fmt.Errorf("start agent session: record pod: %w", uerr)
+	}
+	if tag.RowsAffected() == 0 {
+		// The row moved under the start (stopped or deleted mid-start): the
+		// start must NOT resurrect it. Tear the returned pod down; release the
+		// lease ONLY if the teardown confirmed absence — an unconfirmed pod may
+		// still hold the volume, so the lease stays for a takeover to deal
+		// with it.
+		if serr := s.sessionRunner.StopSession(ctx, ns, pod); serr != nil {
+			slog.Error("sessions: tear down orphan pod after mid-start state change",
+				"session_id", sessionID, "namespace", ns, "pod", pod, "err", serr)
+		} else if sess.PersistentStorage {
+			if relerr := s.releaseSessionStorageLease(ctx, userID, projectID, sessionID); relerr != nil {
+				slog.Error("sessions: release lease after orphan teardown",
+					"user_id", userID, "project_id", projectID, "err", relerr)
+			}
+		}
+		return nil, org.ErrConflictf("session state changed while the start was launching (observed status %q): the session was stopped or deleted mid-start and its pod was torn down", sess.Status)
 	}
 	return s.GetAgentSession(ctx, userID, projectID, sessionID)
 }
 
+// markAgentSessionError moves a session row to the retryable 'error' status.
+// Used by the start path when a launch cannot proceed (a repo-links gate
+// refusal or a runner failure). It returns the DB error so a caller that must
+// surface it can; callers that treat the mark as best-effort may discard it.
+func (s *Service) markAgentSessionError(ctx context.Context, userID, projectID, sessionID string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE agent_session SET status=$4, updated_at=now()
+		WHERE id=$1 AND user_id=$2 AND project_id=$3`,
+		sessionID, userID, projectID, models.SessionError)
+	return err
+}
+
+// sessionPodCoordinates resolves the pod a stop/delete must tear down: the
+// coordinates recorded on the session row when it has them, otherwise the
+// pair's LEASE coordinates — the deterministic crash-recovery record for a
+// session whose row was never updated (crash between lease acquisition and
+// the row write; plan §2). Empty/empty means nothing addressable.
+func (s *Service) sessionPodCoordinates(ctx context.Context, userID, projectID, sessionID string, sess *models.AgentSession) (string, string, error) {
+	if sess.K8sNamespace != nil && sess.K8sPod != nil {
+		return *sess.K8sNamespace, *sess.K8sPod, nil
+	}
+	lease, ok, err := s.lookupSessionStorageLease(ctx, userID, projectID, sessionID)
+	if err != nil {
+		return "", "", err
+	}
+	if ok && lease.Namespace != "" && lease.Pod != "" {
+		return lease.Namespace, lease.Pod, nil
+	}
+	return "", "", nil
+}
+
 // StopAgentSession tears a session down (owner+project scoped): it deletes
-// the workspace pod (when the row records one) and moves the row to 'stopped',
-// clearing the now-meaningless pod coordinates. Stopping an already-stopped
-// session is a no-op success (idempotent — the caller asked for a stopped
-// session and got one).
+// the workspace pod (keying off the row coordinates, or the lease's when the
+// row has none) and moves the row to 'stopped', clearing the now-meaningless
+// pod coordinates. The pair's storage lease is released ONLY after the pod
+// teardown succeeded and the row moved — a failing teardown keeps the lease
+// (and the running row) so a retry can finish and no other session may take
+// the pair. Stopping an already-stopped session is a no-op success
+// (idempotent — the caller asked for a stopped session and got one).
 func (s *Service) StopAgentSession(ctx context.Context, userID, projectID, sessionID string) (*models.AgentSession, error) {
 	sess, err := s.GetAgentSession(ctx, userID, projectID, sessionID)
 	if err != nil {
@@ -688,33 +964,71 @@ func (s *Service) StopAgentSession(ctx context.Context, userID, projectID, sessi
 	if sess.Status == models.SessionStopped {
 		return sess, nil
 	}
-	if sess.K8sNamespace != nil && sess.K8sPod != nil {
-		if err := s.sessionRunner.StopSession(ctx, *sess.K8sNamespace, *sess.K8sPod); err != nil {
+	ns, pod, err := s.sessionPodCoordinates(ctx, userID, projectID, sessionID, sess)
+	if err != nil {
+		return nil, err
+	}
+	if ns != "" && pod != "" {
+		if err := s.sessionRunner.StopSession(ctx, ns, pod); err != nil {
+			// The pod is not confirmed gone: keep the row running and the
+			// lease held (retryable), never release early.
 			return nil, fmt.Errorf("stop agent session: tear down pod: %w", err)
 		}
 	}
-	if _, err := s.pool.Exec(ctx, `
+	// The row transition and the lease release share one transaction, so a
+	// stopped session never outlives its mutex and a released lease never
+	// precedes the row's move to 'stopped'.
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("stop agent session: begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `
 		UPDATE agent_session SET status=$4, k8s_namespace=NULL, k8s_pod=NULL, updated_at=now()
 		WHERE id=$1 AND user_id=$2 AND project_id=$3`,
 		sessionID, userID, projectID, models.SessionStopped); err != nil {
 		return nil, fmt.Errorf("stop agent session: %w", err)
 	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM session_storage_lease
+		WHERE user_id=$1 AND project_id=$2 AND session_id=$3`,
+		userID, projectID, sessionID); err != nil {
+		return nil, fmt.Errorf("stop agent session: release lease: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("stop agent session: commit: %w", err)
+	}
 	return s.GetAgentSession(ctx, userID, projectID, sessionID)
 }
 
 // DeleteAgentSession removes a session (owner+project scoped) and tears down
-// its workspace pod first (so a deleted session never leaks a running pod).
+// its workspace pod first (so a deleted session never leaks a running pod),
+// keying off the row coordinates or — for a crash-window session — the
+// lease's. The pair's storage lease is released in the SAME transaction as
+// the row deletion (the lease table carries no FK, so the cascade would never
+// touch it): a deleted session never leaves an orphaned mutex behind, and a
+// failing pod teardown aborts before either is removed. The PVC is retained
+// (the runner has no delete seam; plan §1).
 func (s *Service) DeleteAgentSession(ctx context.Context, userID, projectID, sessionID string) error {
 	sess, err := s.GetAgentSession(ctx, userID, projectID, sessionID)
 	if err != nil {
 		return err
 	}
-	if sess.K8sNamespace != nil && sess.K8sPod != nil {
-		if err := s.sessionRunner.StopSession(ctx, *sess.K8sNamespace, *sess.K8sPod); err != nil {
+	ns, pod, err := s.sessionPodCoordinates(ctx, userID, projectID, sessionID, sess)
+	if err != nil {
+		return err
+	}
+	if ns != "" && pod != "" {
+		if err := s.sessionRunner.StopSession(ctx, ns, pod); err != nil {
 			return fmt.Errorf("delete agent session: tear down pod: %w", err)
 		}
 	}
-	tag, err := s.pool.Exec(ctx,
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("delete agent session: begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx,
 		`DELETE FROM agent_session WHERE id=$1 AND user_id=$2 AND project_id=$3`,
 		sessionID, userID, projectID)
 	if err != nil {
@@ -723,48 +1037,16 @@ func (s *Service) DeleteAgentSession(ctx context.Context, userID, projectID, ses
 	if tag.RowsAffected() == 0 {
 		return org.ErrNotFoundf("session not found")
 	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM session_storage_lease
+		WHERE user_id=$1 AND project_id=$2 AND session_id=$3`,
+		userID, projectID, sessionID); err != nil {
+		return fmt.Errorf("delete agent session: release lease: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("delete agent session: commit: %w", err)
+	}
 	return nil
-}
-
-// teardownProjectSessionPods best-effort stops the workspace pods of every
-// session in a project. It runs BEFORE the project row is deleted: the FK
-// cascade (agent_session.project_id ON DELETE CASCADE) would otherwise delete
-// the session rows — and with them the only record of the pod coordinates —
-// leaving running pods (with the users' decrypted PATs in env) orphaned and
-// unreachable through the API forever. Failures are logged, never fatal: the
-// delete must not be blocked by an already-gone pod or a transient API error.
-// The durable backstop is a label-based reaper (the pods carry
-// app=pacwai-session + session-id), a documented follow-up.
-func (s *Service) teardownProjectSessionPods(ctx context.Context, projectID string) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT k8s_namespace, k8s_pod FROM agent_session
-		WHERE project_id=$1 AND k8s_namespace IS NOT NULL AND k8s_pod IS NOT NULL`,
-		projectID)
-	if err != nil {
-		slog.Error("sessions: list pods to tear down before project delete",
-			"project_id", projectID, "err", err)
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var ns, pod *string
-		if err := rows.Scan(&ns, &pod); err != nil {
-			slog.Error("sessions: scan pod coordinates before project delete",
-				"project_id", projectID, "err", err)
-			continue
-		}
-		if ns == nil || pod == nil {
-			continue
-		}
-		if err := s.sessionRunner.StopSession(ctx, *ns, *pod); err != nil {
-			slog.Warn("sessions: tear down pod before project delete",
-				"namespace", *ns, "pod", *pod, "err", err)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		slog.Error("sessions: iterate pods to tear down before project delete",
-			"project_id", projectID, "err", err)
-	}
 }
 
 // scanAgentSession scans one agent_session row. It takes the Scan-only
@@ -775,6 +1057,7 @@ func scanAgentSession(row pgx.Row) (*models.AgentSession, error) {
 	var sess models.AgentSession
 	err := row.Scan(&sess.ID, &sess.UserID, &sess.ProjectID, &sess.AgentID,
 		&sess.Title, &sess.Ref, &sess.Status, &sess.Saved,
+		&sess.PersistentStorage, &sess.StorageSize,
 		&sess.K8sNamespace, &sess.K8sPod, &sess.CreatedAt, &sess.UpdatedAt)
 	if err != nil {
 		return nil, err

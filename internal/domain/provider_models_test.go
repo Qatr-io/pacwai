@@ -369,3 +369,95 @@ func TestModelProviderDefaultModel(t *testing.T) {
 		})
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Dynamic discovery (docs/provider-models-plan.md « Découverte dynamique des
+// modèles »): NormalizeDiscoveredProviderModelID is the exported ID
+// normalizer for discovered models. It reuses the manual catalog rules — trim,
+// valid UTF-8, no control characters, no '#', 256-byte limit, case-sensitive —
+// and ADDITIONALLY rejects Unicode Cf format characters (zero-width / bidi /
+// soft hyphen) that the manual catalog tolerates. Slashes stay valid (upstream
+// model IDs contain them) and case is never folded. Deduplication is the
+// discovery client's job (counted in skipped), not this pure function's.
+//
+// The manual normalizeProviderModels expectations above are unchanged: this
+// stricter rule applies to discovered IDs only.
+// ---------------------------------------------------------------------------
+
+func TestNormalizeDiscoveredProviderModelID(t *testing.T) {
+	t.Run("valid IDs are trimmed and preserved", func(t *testing.T) {
+		cases := []struct {
+			in   string
+			want string
+		}{
+			{"gpt-5", "gpt-5"},
+			{"  gpt-5  ", "gpt-5"},
+			{"\tclaude-sonnet-4-5\n", "claude-sonnet-4-5"},
+			{"GPT-5", "GPT-5"}, // case is significant: never folded
+			{"gpt-5", "gpt-5"},
+			{"pacwai-openrouter/meta-llama/llama-3", "pacwai-openrouter/meta-llama/llama-3"},
+			{"claude-é-4-5", "claude-é-4-5"},
+			{"model-🚀", "model-🚀"},
+			{strings.Repeat("é", 128), strings.Repeat("é", 128)}, // exactly 256 UTF-8 bytes
+		}
+		for _, tc := range cases {
+			got, err := NormalizeDiscoveredProviderModelID(tc.in)
+			if err != nil {
+				t.Errorf("NormalizeDiscoveredProviderModelID(%q) = %v, want nil", tc.in, err)
+				continue
+			}
+			if got != tc.want {
+				t.Errorf("NormalizeDiscoveredProviderModelID(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("manual-rule violations are rejected", func(t *testing.T) {
+		cases := []string{
+			"",
+			"   ",
+			"\t\n",
+			"#",
+			"claude#sonnet",
+			"gpt\n4",
+			"claude\x00sonnet",
+			"model\tname",
+			"claude\u007f-sonnet",
+			"claude\u001b[31m",
+			"gpt" + string([]byte{0xff}) + "4", // invalid UTF-8
+			strings.Repeat("a", 257),
+			strings.Repeat("é", 129), // 258 UTF-8 bytes: byte length, not rune count, controls
+		}
+		for _, id := range cases {
+			got, err := NormalizeDiscoveredProviderModelID(id)
+			if err == nil {
+				t.Errorf("NormalizeDiscoveredProviderModelID(%q) = %q, want an error", id, got)
+			}
+		}
+	})
+
+	t.Run("Unicode Cf format characters are rejected", func(t *testing.T) {
+		cases := []struct {
+			name string
+			id   string
+		}{
+			{"zero-width space", "gpt\u200b5"},
+			{"zero-width non-joiner", "gpt\u200c5"},
+			{"zero-width joiner", "gpt\u200d5"},
+			{"right-to-left override", "gpt\u202e5"},
+			{"left-to-right override", "gpt\u202d5"},
+			{"soft hyphen", "gpt\u00ad5"},
+			{"bidi isolates", "gpt\u2066x\u2069"},
+			{"trailing zero-width space is not trimmed away", "gpt\u200b"},
+			{"Cf hidden among spaces", " \t gpt\u202e \t "},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := NormalizeDiscoveredProviderModelID(tc.id)
+				if err == nil {
+					t.Errorf("NormalizeDiscoveredProviderModelID(%q) = %q, want an error", tc.id, got)
+				}
+			})
+		}
+	})
+}

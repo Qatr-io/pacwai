@@ -74,3 +74,22 @@ Do not use `helm upgrade --force` as a shortcut: it can replace every changed
 resource, including the Service ClusterIP and Secret. Never delete the Postgres
 Deployment or its PVC; the database and its data are independent of this server
 rollout.
+
+## Optional provider model discovery
+
+Discovery is disabled by default. When enabled, the operator must list the
+exact normalized provider base URLs; domain suffixes are not accepted. Internal
+CIDRs are required only for private gateways and plain HTTP, and blanket
+`0.0.0.0/0` or `::/0` prefixes are rejected by the application.
+
+```sh
+helm upgrade pacwai ./deploy/helm/pacwai -n pacwai \
+  --set config.modelDiscovery.enabled=true \
+  --set 'config.modelDiscovery.allowlist={https://gateway.example.com/v1}' \
+  --set 'config.modelDiscovery.allowInternalCidrs={10.20.0.0/16}'
+```
+
+The discovery action only pre-fills the browser draft. It does not save the
+catalog, expose credentials, or fetch arbitrary user-supplied URLs. Keep manual
+model entry available as the fallback when discovery is disabled or not
+allowlisted.

@@ -94,6 +94,25 @@ type Config struct {
 	// the server-side secret-scan (S5-c2) on kind. STUB-ONLY knob — it
 	// dies with the stub image in S7.
 	K8sStubEmitSecret bool
+	// Model discovery (docs/provider-models-plan.md « Découverte
+	// dynamique des modèles »). Unlike the K8s settings, discovery
+	// validation is NOT runner-mode gated: it applies in every runner
+	// mode, because discovery is a backend egress feature — the API sends
+	// the provider's decrypted key to an operator-allowed URL.
+	// ModelDiscoveryEnabled turns dynamic model discovery on. Defaults to
+	// false: a deployment that sets nothing must never egress provider
+	// keys, and enabling it requires a non-empty allowlist.
+	ModelDiscoveryEnabled bool
+	// ModelDiscoveryAllowlist holds the canonicalized base URLs (see
+	// normalizeModelDiscoveryBase) discovery may egress to, from
+	// PACWAI_MODEL_DISCOVERY_ALLOWLIST. Matching is exact: there is no
+	// suffix or prefix matching on domains.
+	ModelDiscoveryAllowlist []string
+	// ModelDiscoveryAllowInternalCIDRs is the operator's explicit opt-in
+	// for internal gateways (PACWAI_MODEL_DISCOVERY_ALLOW_INTERNAL_CIDRS):
+	// only these prefixes may be dialed, and over HTTP the resolved IP
+	// must belong to one of them. Blanket /0 prefixes are rejected.
+	ModelDiscoveryAllowInternalCIDRs []string
 }
 
 // Load reads configuration from the environment, applying defaults.
@@ -260,6 +279,54 @@ func Load() (*Config, error) {
 		}
 		if peerParts != 0 && peerParts != 3 {
 			return nil, fmt.Errorf("PACWAI_K8S_SESSION_PEER_NAMESPACE, PACWAI_K8S_SESSION_PEER_NAME and PACWAI_K8S_SESSION_PEER_INSTANCE must be set together")
+		}
+	}
+	// Model discovery config is validated in EVERY runner mode (unlike the
+	// K8s settings above): discovery is a backend egress feature, and a
+	// typo'd allowlist or CIDR must fail startup the same way in mock and
+	// k8s. Discovery itself stays disabled by default — the security
+	// posture is fail-closed.
+	if v := os.Getenv("PACWAI_MODEL_DISCOVERY_ENABLED"); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("PACWAI_MODEL_DISCOVERY_ENABLED: %w", err)
+		}
+		cfg.ModelDiscoveryEnabled = b
+	}
+	if v := os.Getenv("PACWAI_MODEL_DISCOVERY_ALLOWLIST"); v != "" {
+		for _, part := range strings.Split(v, ",") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			// Every entry is canonicalized at startup: a malformed or
+			// smuggled entry (userinfo, query, fragment, %, backslash,
+			// dot segments, /models base) is refused even when hidden
+			// behind a valid one.
+			base, err := normalizeModelDiscoveryBase(p)
+			if err != nil {
+				return nil, fmt.Errorf("PACWAI_MODEL_DISCOVERY_ALLOWLIST: %q: %w", p, err)
+			}
+			cfg.ModelDiscoveryAllowlist = append(cfg.ModelDiscoveryAllowlist, base.String())
+		}
+	}
+	if cfg.ModelDiscoveryEnabled && len(cfg.ModelDiscoveryAllowlist) == 0 {
+		return nil, fmt.Errorf("PACWAI_MODEL_DISCOVERY_ENABLED=true requires a non-empty PACWAI_MODEL_DISCOVERY_ALLOWLIST")
+	}
+	if v := os.Getenv("PACWAI_MODEL_DISCOVERY_ALLOW_INTERNAL_CIDRS"); v != "" {
+		for _, part := range strings.Split(v, ",") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			prefix, err := netip.ParsePrefix(p)
+			if err != nil {
+				return nil, fmt.Errorf("PACWAI_MODEL_DISCOVERY_ALLOW_INTERNAL_CIDRS: %q: %w", p, err)
+			}
+			if prefix.Bits() == 0 {
+				return nil, fmt.Errorf("PACWAI_MODEL_DISCOVERY_ALLOW_INTERNAL_CIDRS: blanket prefix %q would allow every host", p)
+			}
+			cfg.ModelDiscoveryAllowInternalCIDRs = append(cfg.ModelDiscoveryAllowInternalCIDRs, p)
 		}
 	}
 	if cfg.DBURL == "" {

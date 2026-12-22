@@ -19,6 +19,35 @@ const (
 	providerModelIDByteLimit  = 256
 )
 
+// normalizeProviderModelID trims and validates one model ID with the rules
+// shared by the manual catalog and by dynamic discovery
+// (docs/provider-models-plan.md): non-empty after trimming, no '#', no control
+// characters, valid UTF-8 and at most providerModelIDByteLimit bytes. Case
+// stays significant and '/' is allowed, because upstream model IDs contain it.
+//
+// It returns the trimmed ID and never mutates its argument, so a caller can
+// decide what an invalid ID means: a rejected catalog entry here, a skipped
+// discovered model in NormalizeDiscoveredProviderModelID.
+func normalizeProviderModelID(raw string) (string, error) {
+	id := strings.TrimSpace(raw)
+	if id == "" {
+		return "", org.ErrInvalidf("model ID %q must not be empty", raw)
+	}
+	if strings.ContainsRune(id, '#') {
+		return "", org.ErrInvalidf("model ID %q must not contain #", id)
+	}
+	if strings.IndexFunc(id, unicode.IsControl) >= 0 {
+		return "", org.ErrInvalidf("model ID %q must not contain control characters", id)
+	}
+	if !utf8.ValidString(id) {
+		return "", org.ErrInvalidf("model ID must be valid UTF-8")
+	}
+	if len(id) > providerModelIDByteLimit {
+		return "", org.ErrInvalidf("catalog size limit: model ID %q exceeds %d UTF-8 bytes", id, providerModelIDByteLimit)
+	}
+	return id, nil
+}
+
 // normalizeProviderModels validates and deterministically normalizes a manually
 // administered model catalog. IDs are trimmed and compared case-sensitively;
 // disabled entries never retain the default flag.
@@ -32,22 +61,11 @@ func normalizeProviderModels(entries []models.ProviderModel) ([]models.ProviderM
 	explicitDefaults := 0
 	for _, entry := range entries {
 		model := entry
-		model.ID = strings.TrimSpace(model.ID)
-		if model.ID == "" {
-			return nil, org.ErrInvalidf("model ID %q must not be empty", entry.ID)
+		id, err := normalizeProviderModelID(entry.ID)
+		if err != nil {
+			return nil, err
 		}
-		if strings.ContainsRune(model.ID, '#') {
-			return nil, org.ErrInvalidf("model ID %q must not contain #", model.ID)
-		}
-		if strings.IndexFunc(model.ID, unicode.IsControl) >= 0 {
-			return nil, org.ErrInvalidf("model ID %q must not contain control characters", model.ID)
-		}
-		if !utf8.ValidString(model.ID) {
-			return nil, org.ErrInvalidf("model ID must be valid UTF-8")
-		}
-		if len(model.ID) > providerModelIDByteLimit {
-			return nil, org.ErrInvalidf("catalog size limit: model ID %q exceeds %d UTF-8 bytes", model.ID, providerModelIDByteLimit)
-		}
+		model.ID = id
 		if _, duplicate := seen[model.ID]; duplicate {
 			return nil, org.ErrInvalidf("duplicate model IDs: %q", model.ID)
 		}

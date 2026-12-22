@@ -4,10 +4,13 @@ Runner RBAC (M2 S5/S8 deploy): the control-plane SA needs cross-namespace
 verbs — the runner creates one namespace + NetworkPolicy + pod per run
 namespace (pacwai-<workspace-slug>), OUTSIDE the release namespace, so a
 namespaced Role cannot express it. Verbs mirror the runner's exact API
-calls (internal/runner/k8s.go): namespaces get/create, networkpolicies
-create/get/update (run policy create; session policy get/update to reconcile
-it), pods get/create/delete (start, poll, stop/timeout supersede), and
-pods/exec create (S11b owner-scoped workspace file/draft operations).
+calls (internal/runner/k8s.go, session.go, session_pvc.go): namespaces
+get/create, networkpolicies create/get/update (run policy create; session
+policy get/update to reconcile it), pods get/create/delete (start, poll,
+stop/timeout supersede), pods/exec create (S11b owner-scoped workspace
+file/draft operations), and persistentvolumeclaims get/create/update
+(persistent session storage: adopt/create/grow only — session PVCs are
+retained, never deleted).
 */}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -31,6 +34,13 @@ rules:
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["create"]
+  # Persistent session storage (plan §1): the runner adopts/creates/grows the
+  # per-(user,project) PVC. get/create/update only — session PVCs are retained
+  # across stop/delete, so delete is deliberately absent and must never be
+  # granted.
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "create", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

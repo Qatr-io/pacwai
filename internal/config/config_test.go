@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -239,5 +240,286 @@ func TestLoadSessionPeerOptional(t *testing.T) {
 	if cfg.K8sSessionPeerNamespace != "" || cfg.K8sSessionPeerName != "" || cfg.K8sSessionPeerInstance != "" {
 		t.Errorf("peer = (%q, %q, %q), want all empty when unconfigured",
 			cfg.K8sSessionPeerNamespace, cfg.K8sSessionPeerName, cfg.K8sSessionPeerInstance)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Model discovery (docs/provider-models-plan.md « Découverte dynamique des
+// modèles »): PACWAI_MODEL_DISCOVERY_ENABLED / _ALLOWLIST /
+// _ALLOW_INTERNAL_CIDRS.
+//
+// Discovery is a privileged egress feature — it sends the provider's
+// decrypted key to an operator-allowed URL — so its configuration contract is
+// as strict as the K8s CIDR lists: fail-fast at Load, exact URL normalization
+// (no userinfo/query/fragment/%/backslash/dot segments), and an explicit
+// opt-in for internal CIDRs with blanket /0 prefixes refused. Unlike the K8s
+// settings, discovery validation is NOT runner-mode gated: it applies in mock
+// mode too.
+// ---------------------------------------------------------------------------
+
+// setDiscoveryTestEnv sets the minimal env for Load (explicitly the mock
+// runner — discovery config must validate in every runner mode) and clears
+// the three discovery variables so each case starts from the documented
+// defaults (for os.Getenv, "" == unset).
+func setDiscoveryTestEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("PACWAI_RUNNER_MODE", "mock")
+	t.Setenv("PACWAI_DB_URL", "postgres://pacwai:test@127.0.0.1/pacwai_test?sslmode=disable")
+	t.Setenv("PACWAI_SECRET_KEY", "0123456789abcdef0123456789abcdef")
+	t.Setenv("PACWAI_MODEL_DISCOVERY_ENABLED", "")
+	t.Setenv("PACWAI_MODEL_DISCOVERY_ALLOWLIST", "")
+	t.Setenv("PACWAI_MODEL_DISCOVERY_ALLOW_INTERNAL_CIDRS", "")
+}
+
+// TestLoadModelDiscoveryDisabledByDefault pins the security default:
+// discovery is OFF unless explicitly enabled, and both operator lists stay
+// empty. A deployment that sets nothing must never egress provider keys.
+func TestLoadModelDiscoveryDisabledByDefault(t *testing.T) {
+	setDiscoveryTestEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() = %v, want nil", err)
+	}
+	if cfg.ModelDiscoveryEnabled {
+		t.Error("ModelDiscoveryEnabled = true, want the default false")
+	}
+	if len(cfg.ModelDiscoveryAllowlist) != 0 {
+		t.Errorf("ModelDiscoveryAllowlist = %v, want empty by default", cfg.ModelDiscoveryAllowlist)
+	}
+	if len(cfg.ModelDiscoveryAllowInternalCIDRs) != 0 {
+		t.Errorf("ModelDiscoveryAllowInternalCIDRs = %v, want empty by default", cfg.ModelDiscoveryAllowInternalCIDRs)
+	}
+}
+
+// TestLoadModelDiscoveryEnabledWithAllowlist pins the parsing of the exact
+// allowlist: comma-separated, whitespace-trimmed, empty parts skipped — the
+// same shape as the egress/ingress CIDR lists.
+func TestLoadModelDiscoveryEnabledWithAllowlist(t *testing.T) {
+	setDiscoveryTestEnv(t)
+	t.Setenv("PACWAI_MODEL_DISCOVERY_ENABLED", "true")
+	t.Setenv("PACWAI_MODEL_DISCOVERY_ALLOWLIST", " https://gw.example/v1 ,, https://gw2.example ")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() = %v, want nil", err)
+	}
+	if !cfg.ModelDiscoveryEnabled {
+		t.Error("ModelDiscoveryEnabled = false, want true")
+	}
+	if len(cfg.ModelDiscoveryAllowlist) != 2 ||
+		cfg.ModelDiscoveryAllowlist[0] != "https://gw.example/v1" ||
+		cfg.ModelDiscoveryAllowlist[1] != "https://gw2.example" {
+		t.Fatalf("ModelDiscoveryAllowlist = %v, want [https://gw.example/v1 https://gw2.example]", cfg.ModelDiscoveryAllowlist)
+	}
+}
+
+// TestLoadRejectsEnabledWithoutAllowlist pins the startup contract: an
+// enabled discovery without a non-empty allowlist is a configuration error —
+// discovery never runs on a missing allowlist.
+func TestLoadRejectsEnabledWithoutAllowlist(t *testing.T) {
+	cases := []struct {
+		name      string
+		allowlist string
+	}{
+		{"allowlist unset", ""},
+		{"allowlist only empty parts", " , "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setDiscoveryTestEnv(t)
+			t.Setenv("PACWAI_MODEL_DISCOVERY_ENABLED", "true")
+			t.Setenv("PACWAI_MODEL_DISCOVERY_ALLOWLIST", tc.allowlist)
+			_, err := Load()
+			if err == nil {
+				t.Fatalf("Load() with enabled=true and allowlist %q = nil, want an error", tc.allowlist)
+			}
+			if !strings.Contains(err.Error(), "PACWAI_MODEL_DISCOVERY") {
+				t.Errorf("Load() error = %v, want it to name the discovery settings", err)
+			}
+		})
+	}
+}
+
+// TestLoadRejectsInvalidDiscoveryAllowlistURL pins the exact-URL contract:
+// every allowlist entry is normalized at startup and refused when it carries
+// userinfo, a query, a fragment, a percent escape, a backslash, or ./.. path
+// segments. There is no suffix or prefix matching on domains, so a malformed
+// or smuggled entry is rejected — including one hidden behind a valid entry.
+func TestLoadRejectsInvalidDiscoveryAllowlistURL(t *testing.T) {
+	cases := []struct {
+		name  string
+		entry string
+	}{
+		{"userinfo", "https://user:pass@gw.example/v1"},
+		{"query", "https://gw.example/v1?key=secret"},
+		{"fragment", "https://gw.example/v1#frag"},
+		{"percent escape", "https://gw.example/%761"},
+		{"backslash in path", `https://gw.example/v1\models`},
+		{"backslash in host", `https://gw.example\evil`},
+		{"internationalized host", "https://gw.exämple/v1"},
+		{"path requiring percent escaping", "https://gw.example/v 1"},
+		{"non-ASCII path", "https://gw.example/véf1"},
+		{"dot segment", "https://gw.example/./v1"},
+		{"dot-dot segment", "https://gw.example/../v1"},
+		{"trailing dot segment", "https://gw.example/v1/."},
+		{"hidden behind a valid entry", "https://good.example/v1,https://gw.example/./v1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setDiscoveryTestEnv(t)
+			t.Setenv("PACWAI_MODEL_DISCOVERY_ENABLED", "true")
+			t.Setenv("PACWAI_MODEL_DISCOVERY_ALLOWLIST", tc.entry)
+			_, err := Load()
+			if err == nil {
+				t.Fatalf("Load() accepted allowlist entry %q (%s), want an error", tc.entry, tc.name)
+			}
+			if !strings.Contains(err.Error(), "PACWAI_MODEL_DISCOVERY_ALLOWLIST") {
+				t.Errorf("Load() error = %v, want it to name PACWAI_MODEL_DISCOVERY_ALLOWLIST", err)
+			}
+		})
+	}
+}
+
+// TestLoadModelDiscoveryAllowInternalCIDRs pins the parsing of the explicit
+// internal-CIDR opt-in: comma-separated, whitespace-trimmed, empty parts
+// skipped — validated in mock mode like the rest of the discovery config.
+func TestLoadModelDiscoveryAllowInternalCIDRs(t *testing.T) {
+	setDiscoveryTestEnv(t)
+	t.Setenv("PACWAI_MODEL_DISCOVERY_ENABLED", "true")
+	t.Setenv("PACWAI_MODEL_DISCOVERY_ALLOWLIST", "https://gw.internal/v1")
+	t.Setenv("PACWAI_MODEL_DISCOVERY_ALLOW_INTERNAL_CIDRS", " 127.0.0.0/8 , 10.0.0.0/8 , 2001:db8::/32 ")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() = %v, want nil", err)
+	}
+	if len(cfg.ModelDiscoveryAllowInternalCIDRs) != 3 ||
+		cfg.ModelDiscoveryAllowInternalCIDRs[0] != "127.0.0.0/8" ||
+		cfg.ModelDiscoveryAllowInternalCIDRs[1] != "10.0.0.0/8" ||
+		cfg.ModelDiscoveryAllowInternalCIDRs[2] != "2001:db8::/32" {
+		t.Fatalf("ModelDiscoveryAllowInternalCIDRs = %v, want the 3 trimmed CIDRs", cfg.ModelDiscoveryAllowInternalCIDRs)
+	}
+}
+
+// TestLoadRejectsInvalidDiscoveryInternalCIDR pins the two ways an internal
+// CIDR is refused: one that is not a prefix at all, and one that would
+// re-open the internal-only gate to the entire internet (0.0.0.0/0 and its
+// IPv6 twin). The blanket case is checked per element, not just on the first.
+func TestLoadRejectsInvalidDiscoveryInternalCIDR(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+	}{
+		{"not a CIDR", "not-a-cidr"},
+		{"mask out of range", "10.0.0.0/33"},
+		{"IPv4 blanket", "0.0.0.0/0"},
+		{"IPv6 blanket", "::/0"},
+		{"blanket hidden behind a valid CIDR", "10.0.0.0/8,0.0.0.0/0"},
+		{"IPv6 blanket among valid CIDRs", "10.0.0.0/8,::/0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setDiscoveryTestEnv(t)
+			t.Setenv("PACWAI_MODEL_DISCOVERY_ENABLED", "true")
+			t.Setenv("PACWAI_MODEL_DISCOVERY_ALLOWLIST", "https://gw.internal/v1")
+			t.Setenv("PACWAI_MODEL_DISCOVERY_ALLOW_INTERNAL_CIDRS", tc.value)
+			_, err := Load()
+			if err == nil {
+				t.Fatalf("Load() with PACWAI_MODEL_DISCOVERY_ALLOW_INTERNAL_CIDRS=%q = nil, want an error", tc.value)
+			}
+			if !strings.Contains(err.Error(), "PACWAI_MODEL_DISCOVERY_ALLOW_INTERNAL_CIDRS") {
+				t.Errorf("Load() error = %v, want it to name PACWAI_MODEL_DISCOVERY_ALLOW_INTERNAL_CIDRS", err)
+			}
+		})
+	}
+}
+
+// TestModelDiscoveryTargetURL pins the target construction: a root base and a
+// /v1 base both target <base>/v1/models (existing /v1 segments are never
+// doubled, trailing slashes normalized), while bases ending in /models and
+// bases carrying userinfo/query/fragment/%/backslash/dot segments are
+// refused. The same normalization gates the allowlist, so a base that cannot
+// be normalized can never be discovered.
+func TestModelDiscoveryTargetURL(t *testing.T) {
+	accepts := []struct {
+		name string
+		base string
+		want string
+	}{
+		{"root base", "https://gw.example", "https://gw.example/v1/models"},
+		{"root base with trailing slash", "https://gw.example/", "https://gw.example/v1/models"},
+		{"v1 base", "https://gw.example/v1", "https://gw.example/v1/models"},
+		{"v1 base with trailing slash", "https://gw.example/v1/", "https://gw.example/v1/models"},
+		{"port is preserved", "https://gw.example:8443/v1", "https://gw.example:8443/v1/models"},
+		{"default HTTPS port and host case are canonicalized", "HTTPS://GW.EXAMPLE:443/v1/", "https://gw.example/v1/models"},
+		{"default HTTP port is canonicalized", "http://GW.EXAMPLE:80", "http://gw.example/v1/models"},
+		{"default port with leading zeroes is canonicalized", "https://gw.example:0443", "https://gw.example/v1/models"},
+		{"non-default port with leading zeroes is canonicalized", "https://gw.example:08443/v1", "https://gw.example:8443/v1/models"},
+		{"plain HTTP is a valid base", "http://127.0.0.1:9999", "http://127.0.0.1:9999/v1/models"},
+		{"existing v1 under a path is not doubled", "https://gw.example/api/v1", "https://gw.example/api/v1/models"},
+	}
+	for _, tc := range accepts {
+		t.Run("accepts "+tc.name, func(t *testing.T) {
+			got, err := ModelDiscoveryTargetURL(tc.base)
+			if err != nil {
+				t.Fatalf("ModelDiscoveryTargetURL(%q) = %v, want nil", tc.base, err)
+			}
+			if got == nil {
+				t.Fatalf("ModelDiscoveryTargetURL(%q) = nil, want the target URL", tc.base)
+			}
+			if got.String() != tc.want {
+				t.Errorf("ModelDiscoveryTargetURL(%q) = %q, want %q", tc.base, got.String(), tc.want)
+			}
+		})
+	}
+
+	rejects := []string{
+		"",
+		"https://gw.example/v1/models",
+		"https://gw.example/models",
+		"https://gw.example/v1/models/",
+		"https://user:pass@gw.example/v1",
+		"https://gw.example/v1?a=b",
+		"https://gw.example/v1?",
+		"https://gw.example/v1#f",
+		"https://gw.example/v1#",
+		"https://gw.example:65536/v1",
+		"https://gw.example:99999/v1",
+		"https://gw.exämple/v1",
+		"https://gw.example/v 1",
+		"https://gw.example/véf1",
+		"https://gw.example/%761",
+		`https://gw.example/v1\models`,
+		"https://gw.example/./v1",
+		"https://gw.example/../v1",
+	}
+	for _, base := range rejects {
+		t.Run(fmt.Sprintf("rejects %q", base), func(t *testing.T) {
+			got, err := ModelDiscoveryTargetURL(base)
+			if err == nil {
+				t.Errorf("ModelDiscoveryTargetURL(%q) = %v, want an error", base, got)
+			}
+		})
+	}
+}
+
+func TestModelDiscoveryBaseURLCanonicalRoundTrip(t *testing.T) {
+	for _, raw := range []string{
+		"https://gw.example",
+		"HTTPS://GW.EXAMPLE:443/v1/",
+		"http://[::1]:8080/api/v1",
+		"https://gw.example:8443/a-b_c~d",
+	} {
+		t.Run(raw, func(t *testing.T) {
+			first, err := ModelDiscoveryBaseURL(raw)
+			if err != nil {
+				t.Fatalf("ModelDiscoveryBaseURL(%q) = %v, want nil", raw, err)
+			}
+			second, err := ModelDiscoveryBaseURL(first.String())
+			if err != nil {
+				t.Fatalf("canonical URL %q cannot be normalized again: %v", first.String(), err)
+			}
+			if second.String() != first.String() {
+				t.Fatalf("canonical URL changed on round trip: %q -> %q", first.String(), second.String())
+			}
+		})
 	}
 }

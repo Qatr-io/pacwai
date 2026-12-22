@@ -8,6 +8,7 @@ import { api, type Project } from '../api'
 import { useMe } from '../lib/hooks'
 import { ErrorBanner, Field, RoleChip, Spinner } from '../components/ui'
 import { ProvidersSection } from '../components/Providers'
+import { ProjectRepoLinks } from '../components/GitRepositories'
 
 const STATUS_STYLE: Record<string, string> = {
   staged: 'bg-zinc-200/70 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400',
@@ -78,9 +79,6 @@ export default function ProjectPage() {
   const [seedErr, setSeedErr] = useState('')
 
   const [repoOpen, setRepoOpen] = useState(false)
-  const [rProv, setRProv] = useState('')
-  const [rURL, setRURL] = useState('')
-  const [repoErr, setRepoErr] = useState('')
   const [createProvOpen, setCreateProvOpen] = useState(false)
   // never keep a modal open across a project switch (browser back/forward)
   useEffect(() => { setRepoOpen(false); setCreateProvOpen(false) }, [id])
@@ -145,19 +143,6 @@ export default function ProjectPage() {
     },
     onError: (e) => setSeedErr(e instanceof Error ? e.message : 'Request failed'),
   })
-  const patchRepo = useMutation({
-    mutationFn: () =>
-      api.projects.patch(id!, {
-        repo_url: rURL.trim(),
-        repo_provider: rProv,
-      }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['project', id] })
-      setRepoOpen(false)
-      setRepoErr('')
-    },
-    onError: (e) => setRepoErr(e instanceof Error ? e.message : 'Request failed'),
-  })
 
   if (isPending) return <Spinner />
   if (error) return <ErrorBanner message={error.message} />
@@ -165,13 +150,6 @@ export default function ProjectPage() {
   const project: Project = projData!.project
   const members = membersData?.members ?? []
   const seeds = seedsData?.seeds ?? []
-
-  const openRepo = () => {
-    setRProv(project.repo_provider ?? '')
-    setRURL(project.repo_url ?? '')
-    setRepoErr('')
-    setRepoOpen(true)
-  }
 
   return (
     <div className="mx-auto max-w-4xl">
@@ -215,8 +193,8 @@ export default function ProjectPage() {
           <GitBranch size={15} /> Repository
         </span>
         {isMaintainer && (
-          <Button size="sm" variant="secondary" onPress={openRepo}>
-            <GitBranch size={14} /> {project.repo_url ? 'Edit' : 'Link repository'}
+          <Button size="sm" variant="secondary" onPress={() => setRepoOpen(true)}>
+            <GitBranch size={14} /> Manage repositories
           </Button>
         )}
       </h2>
@@ -234,12 +212,15 @@ export default function ProjectPage() {
               ) : (
                 <p className="truncate text-[13.5px] font-medium" title="Non-HTTP(S) URL — shown as text, not clickable">{project.repo_url}</p>
               )}
-              <p className="text-[11px] uppercase tracking-wide text-zinc-400">{project.repo_provider ?? 'git'}</p>
+              <p className="text-[11px] uppercase tracking-wide text-zinc-400">
+                {project.repo_provider ?? 'git'} · legacy reference
+              </p>
             </div>
           </div>
         ) : (
           <p className="px-5 py-6 text-center text-sm text-zinc-500">
-            No repository linked. Link a Gitea or GitHub repository — the runner (M2) will deliver branches and PRs there.
+            No legacy repository reference. This project links to the workspace's registered Git
+            repositories — open the Repository manager to link one.
           </p>
         )}
       </Card>
@@ -409,29 +390,26 @@ export default function ProjectPage() {
       </Modal>
 
       <Modal isOpen={repoOpen} onClose={() => setRepoOpen(false)} title="Repository">
-        <ErrorBanner message={repoErr} />
-        <div className="mt-4 space-y-4">
-          <Field label="Provider">
-            <select className="pw-input" value={rProv} onChange={(e) => setRProv(e.target.value)}>
-              <option value="">— none —</option>
-              <option value="gitea">Gitea</option>
-              <option value="github">GitHub</option>
-            </select>
-          </Field>
-          <Field label="Repository URL">
-            <input className="pw-input" value={rURL} onChange={(e) => setRURL(e.target.value)} placeholder="https://gitea.corp/acme/web-app" />
-          </Field>
-          <p className="text-[12px] text-zinc-400">
-            Reference only in M1 — access tokens are managed at the workspace level in M2.
-            Clearing the URL unlinks the repository.
+        <div>
+          <p className="mb-1.5 text-[12px] font-semibold uppercase tracking-wider text-zinc-400">
+            Legacy reference (read-only)
           </p>
-          <div className="flex justify-end gap-2 pt-1">
-            <Button variant="secondary" size="sm" onPress={() => setRepoOpen(false)}>Cancel</Button>
-            <Button size="sm" isPending={patchRepo.isPending} onPress={() => patchRepo.mutate()}>
-              {rURL.trim() ? 'Save' : 'Unlink'}
-            </Button>
-          </div>
+          {project.repo_url ? (
+            <p className="break-all font-mono text-[12.5px] text-zinc-600 dark:text-zinc-300">
+              {project.repo_url}
+              <span className="ml-2 text-[11px] uppercase tracking-wide text-zinc-400">
+                {project.repo_provider ?? 'git'}
+              </span>
+            </p>
+          ) : (
+            <p className="text-[12.5px] text-zinc-500">No legacy repository reference.</p>
+          )}
+          <p className="mt-1 text-[12px] text-zinc-400">
+            Historic display field — the executable links are the workspace repositories below.
+            Legacy fields are no longer edited here.
+          </p>
         </div>
+        <ProjectRepoLinks projectId={id!} canManage={isMaintainer} />
       </Modal>
     </div>
   )
