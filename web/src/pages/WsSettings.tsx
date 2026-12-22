@@ -252,7 +252,7 @@ export default function WsSettingsPage() {
       <p className="mt-2 text-[12px] text-zinc-400">
         Definitions owned by this workspace, plus everything it inherits from the instance.
         Inherited definitions are read-only here — edit them at the scope that owns them; key
-        overrides are separate. Keys are stored encrypted, never listed, and shown once when set.
+        overrides are separate. Keys are stored encrypted and never returned or displayed.
       </p>
     </div>
   )

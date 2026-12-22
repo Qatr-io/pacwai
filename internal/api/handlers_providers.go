@@ -1,6 +1,8 @@
 package api
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -12,15 +14,19 @@ import (
 )
 
 // providerView adds api_key_set to the local provider serialization. The
-// encrypted blob itself is json:"-" on the model, so plaintext keys never
-// travel in lists; a newly set key is returned once as a separate field.
+// encrypted blob itself is json:"-" on the model, and plaintext keys are
+// accepted only in write requests: they are never serialized in responses.
 type providerView struct {
 	models.ModelProvider
 	APIKeySet bool `json:"api_key_set"`
 }
 
 func newProviderView(p *models.ModelProvider) providerView {
-	return providerView{ModelProvider: *p, APIKeySet: len(p.APIKeyEncrypted) > 0}
+	modelProvider := *p
+	if modelProvider.Models == nil {
+		modelProvider.Models = []models.ProviderModel{}
+	}
+	return providerView{ModelProvider: modelProvider, APIKeySet: len(p.APIKeyEncrypted) > 0}
 }
 
 func writeProviderList(w http.ResponseWriter, providers []models.ModelProvider) {
@@ -32,7 +38,15 @@ func writeProviderList(w http.ResponseWriter, providers []models.ModelProvider) 
 }
 
 func writeEffectiveProviderList(w http.ResponseWriter, providers []models.EffectiveModelProvider) {
-	writeJSON(w, http.StatusOK, map[string]any{"model_providers": providers})
+	views := make([]models.EffectiveModelProvider, 0, len(providers))
+	for i := range providers {
+		provider := providers[i]
+		if provider.Models == nil {
+			provider.Models = []models.ProviderModel{}
+		}
+		views = append(views, provider)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"model_providers": views})
 }
 
 // providerRouteContext resolves a route's local scope and the context used for
@@ -299,11 +313,7 @@ func (h *Handler) createModelProvider(w http.ResponseWriter, r *http.Request, sc
 		writeErr(w, err)
 		return
 	}
-	resp := map[string]any{"model_provider": newProviderView(p)}
-	if req.APIKey != "" {
-		resp["api_key"] = req.APIKey
-	}
-	writeJSON(w, http.StatusCreated, resp)
+	writeJSON(w, http.StatusCreated, map[string]any{"model_provider": newProviderView(p)})
 }
 
 func (h *Handler) CreateWSModelProvider(w http.ResponseWriter, r *http.Request) {
@@ -399,11 +409,73 @@ func (h *Handler) PatchModelProvider(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	resp := map[string]any{"model_provider": newProviderView(updated)}
-	if req.APIKey != nil && *req.APIKey != "" {
-		resp["api_key"] = *req.APIKey
+	writeJSON(w, http.StatusOK, map[string]any{"model_provider": newProviderView(updated)})
+}
+
+// providerModelWire keeps presence information until after decoding. A bool
+// or string decoded into a plain value cannot distinguish an omitted required
+// field from its zero value; unknown fields are rejected by decodeJSON.
+type providerModelWire struct {
+	ID        *string `json:"id"`
+	Enabled   *bool   `json:"enabled"`
+	IsDefault *bool   `json:"is_default"`
+}
+
+type putProviderModelsReq struct {
+	Models json.RawMessage `json:"models"`
+}
+
+func decodeProviderModelsRequest(req putProviderModelsReq) ([]models.ProviderModel, error) {
+	if len(req.Models) == 0 || bytes.Equal(bytes.TrimSpace(req.Models), []byte("null")) {
+		return nil, org.ErrInvalidf("models must be a JSON array")
 	}
-	writeJSON(w, http.StatusOK, resp)
+	var wire []providerModelWire
+	if err := decodeJSONBytes(req.Models, &wire); err != nil {
+		return nil, err
+	}
+	entries := make([]models.ProviderModel, 0, len(wire))
+	for i, entry := range wire {
+		if entry.ID == nil || entry.Enabled == nil || entry.IsDefault == nil {
+			return nil, org.ErrInvalidf("model entry %d requires id, enabled and is_default", i)
+		}
+		entries = append(entries, models.ProviderModel{ID: *entry.ID, Enabled: *entry.Enabled, IsDefault: *entry.IsDefault})
+	}
+	return entries, nil
+}
+
+// PutModelProviderModels replaces the manual catalog of one local provider
+// definition. providerAccess deliberately makes inherited definitions
+// read-only; the response contains metadata and model IDs, never key material.
+func (h *Handler) PutModelProviderModels(w http.ResponseWriter, r *http.Request) {
+	p, can, err := h.providerAccess(r, chi.URLParam(r, "id"))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	if !can {
+		writeErr(w, org.ErrForbiddenf("model provider admin required"))
+		return
+	}
+	var req putProviderModelsReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeErr(w, err)
+		return
+	}
+	entries, err := decodeProviderModelsRequest(req)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	updated, err := h.dom.SetModelProviderModels(r.Context(), p.ID, entries)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"model_provider": newProviderView(updated),
+		"models":         updated.Models,
+		"default_model":  updated.DefaultModel(),
+	})
 }
 
 func (h *Handler) DeleteModelProvider(w http.ResponseWriter, r *http.Request) {
@@ -478,11 +550,10 @@ func (h *Handler) putKeyOverride(w http.ResponseWriter, r *http.Request, scopeNa
 		writeErr(w, err)
 		return
 	}
-	resp := map[string]any{"model_provider": newProviderView(p), "override": newKeyOverrideView(o)}
-	if req.APIKey != nil && *req.APIKey != "" {
-		resp["api_key"] = *req.APIKey
-	}
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"model_provider": newProviderView(p),
+		"override":       newKeyOverrideView(o),
+	})
 }
 
 func (h *Handler) deleteKeyOverride(w http.ResponseWriter, r *http.Request, scopeName string) {

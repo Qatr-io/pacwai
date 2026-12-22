@@ -2,35 +2,19 @@ import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button, Card } from '@heroui/react'
 import { Modal } from './Modal'
-import { Check, Copy, Cpu, KeyRound, Trash2 } from 'lucide-react'
+import { Boxes, Cpu, KeyRound, Plus, Trash2 } from 'lucide-react'
 import {
   api,
   type EffectiveModelProvider,
   type ModelProvider,
   type ProviderInput,
   type ProviderKeyOverrideInput,
+  type ProviderModel,
   type ProviderOverrideOptions,
   type ProviderScope,
   type ProviderType,
 } from '../api'
 import { ErrorBanner, Field } from './ui'
-
-function CopyButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false)
-  return (
-    <button
-      aria-label="Copy"
-      className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/60"
-      onClick={() => {
-        navigator.clipboard.writeText(text)
-        setCopied(true)
-        setTimeout(() => setCopied(false), 1500)
-      }}
-    >
-      {copied ? <Check size={14} className="text-teal-600" /> : <Copy size={14} />}
-    </button>
-  )
-}
 
 /**
  * One rendered row: either a scope-local definition (the instance page, where
@@ -51,6 +35,39 @@ const slugify = (value: string) =>
 /** Effective rows carry the sanitized origin metadata; local rows do not. */
 function effectiveMeta(row: ProviderRow): EffectiveModelProvider | null {
   return 'origin_scope' in row ? row : null
+}
+
+/**
+ * The manual catalog is administered by ID only — there is no network model
+ * discovery. The server derives the default (the explicit enabled default, else
+ * the first enabled entry), so an empty or all-disabled catalog has none; this
+ * mirror renders the same value the API returns as `default_model`.
+ */
+function derivedDefaultModel(models: ProviderModel[]): string {
+  let firstEnabled = ''
+  for (const model of models) {
+    if (!model.enabled) continue
+    if (model.is_default) return model.id
+    if (firstEnabled === '') firstEnabled = model.id
+  }
+  return firstEnabled
+}
+
+/** Catalog entry ceiling enforced server-side. */
+const MODEL_CATALOG_LIMIT = 512
+
+/**
+ * Client-side mirror of the server's ID rules — trimmed, non-empty, no '#', no
+ * duplicate (case-sensitive; '/' stays valid inside an upstream model ID). The
+ * remaining server limits are left to the API, whose message is shown verbatim.
+ */
+function modelIdProblem(raw: string, models: ProviderModel[]): string {
+  const id = raw.trim()
+  if (!id) return 'Enter a model ID.'
+  if (id.includes('#')) return `Model ID "${id}" must not contain "#".`
+  if (models.some((m) => m.id === id)) return `Model ID "${id}" is already in this catalog.`
+  if (models.length >= MODEL_CATALOG_LIMIT) return `At most ${MODEL_CATALOG_LIMIT} model entries.`
+  return ''
 }
 
 const PROVIDER_SCOPE_RANK: Record<ProviderScope, number> = {
@@ -74,14 +91,16 @@ function MetaChip({
   tone = 'zinc',
 }: {
   children: React.ReactNode
-  tone?: 'zinc' | 'sky' | 'teal'
+  tone?: 'zinc' | 'sky' | 'teal' | 'amber'
 }) {
   const toneClass =
     tone === 'sky'
       ? 'bg-sky-500/10 text-sky-700 dark:text-sky-300'
       : tone === 'teal'
         ? 'bg-teal-500/10 text-teal-700 dark:text-teal-300'
-        : 'bg-zinc-200/70 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400'
+        : tone === 'amber'
+          ? 'bg-amber-500/10 text-amber-700 dark:text-amber-300'
+          : 'bg-zinc-200/70 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400'
   return (
     <span className={`rounded-md px-1.5 py-0.5 text-[11px] font-semibold ${toneClass}`}>
       {children}
@@ -108,7 +127,7 @@ export function ProvidersSection({
    * to allow every row (the instance page, where all rows are local).
    */
   manageableIds?: string[]
-  onCreate: (data: ProviderInput) => Promise<{ model_provider?: ModelProvider; api_key?: string }>
+  onCreate: (data: ProviderInput) => Promise<{ model_provider?: ModelProvider }>
   createOpen: boolean
   setCreateOpen: (open: boolean) => void
   /** Optional local-scope key override (instance/workspace/project). */
@@ -137,7 +156,6 @@ export function ProvidersSection({
   const [apiKey, setApiKey] = useState('')
   const [isDefault, setIsDefault] = useState(false)
   const [err, setErr] = useState('')
-  const [freshKey, setFreshKey] = useState<string | null>(null)
   const [editing, setEditing] = useState<ModelProvider | null>(null)
 
   // A known preset is canonical — the server re-derives these fields from the
@@ -195,7 +213,7 @@ export function ProvidersSection({
       if (isDefault) payload.is_default = true
       return onCreate(payload)
     },
-    onSuccess: (res) => {
+    onSuccess: () => {
       setCreateOpen(false)
       setPreset('')
       setName('')
@@ -205,7 +223,6 @@ export function ProvidersSection({
       setApiKey('')
       setIsDefault(false)
       setErr('')
-      setFreshKey(res.api_key ?? null)
       invalidate()
     },
     onError: (e) => setErr(e instanceof Error ? e.message : 'Request failed'),
@@ -252,12 +269,11 @@ export function ProvidersSection({
         : { api_key: overrideKey }
       return api.providers.override.put(overrideTarget.scope, overrideTarget.provider.id, payload, overrideTarget.options)
     },
-    onSuccess: (res) => {
+    onSuccess: () => {
       setOverrideTarget(null)
       setOverrideKey('')
       setOverrideCleared(false)
       setOverrideErr('')
-      if (res.api_key) setFreshKey(res.api_key)
       invalidate()
     },
     onError: (e) => setOverrideErr(e instanceof Error ? e.message : 'Request failed'),
@@ -285,15 +301,71 @@ export function ProvidersSection({
       else if (eClearKey && editing.api_key_set) payload.api_key = ''
       return api.providers.patch(editing.id, payload)
     },
-    onSuccess: (res) => {
+    onSuccess: () => {
       setEditing(null)
       setEKey('')
       setEClearKey(false)
       setEErr('')
-      if (res.api_key) setFreshKey(res.api_key)
       invalidate()
     },
     onError: (e) => setEErr(e instanceof Error ? e.message : 'Request failed'),
+  })
+
+  // Manual model catalog manager. The draft is a copy of the stored catalog:
+  // IDs, order and disabled entries survive every edit, and Save PUTs the whole
+  // array (the endpoint replaces the catalog, there is no per-entry route).
+  const [catalogTarget, setCatalogTarget] = useState<ProviderRow | null>(null)
+  const [catalog, setCatalog] = useState<ProviderModel[]>([])
+  const [newModelId, setNewModelId] = useState('')
+  const [catalogErr, setCatalogErr] = useState('')
+
+  const openCatalog = (provider: ProviderRow) => {
+    setCatalogTarget(provider)
+    // Copy the rows so a discarded draft can never mutate the query cache.
+    setCatalog((provider.models ?? []).map((m) => ({ ...m })))
+    setNewModelId('')
+    setCatalogErr('')
+  }
+
+  const addModel = () => {
+    const problem = modelIdProblem(newModelId, catalog)
+    if (problem) {
+      setCatalogErr(problem)
+      return
+    }
+    const id = newModelId.trim()
+    // New entries start enabled with no explicit default: the derived default
+    // picks the first enabled model unless one is chosen.
+    setCatalog((prev) => [...prev, { id, enabled: true, is_default: false }])
+    setNewModelId('')
+    setCatalogErr('')
+  }
+  const toggleModel = (id: string, enabled: boolean) =>
+    setCatalog((prev) =>
+      prev.map((m) =>
+        m.id === id
+          ? // Disabling drops the default flag, exactly as the server normalizes.
+            { ...m, enabled, is_default: enabled ? m.is_default : false }
+          : m,
+      ),
+    )
+  const chooseDefault = (id: string) =>
+    setCatalog((prev) => prev.map((m) => ({ ...m, is_default: m.id === id })))
+  const removeModel = (id: string) => setCatalog((prev) => prev.filter((m) => m.id !== id))
+
+  const derivedDefault = derivedDefaultModel(catalog)
+
+  const saveCatalog = useMutation({
+    mutationFn: () => {
+      if (!catalogTarget) throw new Error('no provider selected')
+      return api.providers.models.put(catalogTarget.id, catalog)
+    },
+    onSuccess: () => {
+      setCatalogTarget(null)
+      setCatalogErr('')
+      invalidate()
+    },
+    onError: (e) => setCatalogErr(e instanceof Error ? e.message : 'Request failed'),
   })
 
   return (
@@ -306,6 +378,12 @@ export function ProvidersSection({
           const editable =
             !meta?.inherited && (manageableIds === undefined || manageableIds.includes(p.id))
           const isDefault = meta ? meta.is_effective_default : p.is_default
+          // Manual catalog status: how many models exist, how many are usable,
+          // and which one sessions would be sent. An empty or all-disabled
+          // catalog has no default model at all.
+          const catalogModels = p.models ?? []
+          const enabledCount = catalogModels.filter((m) => m.enabled).length
+          const catalogDefault = derivedDefaultModel(catalogModels)
           return (
             <div key={p.id} className="flex items-center gap-3 px-5 py-3.5">
               <div className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-sky-500/10 text-sky-700 dark:text-sky-300">
@@ -319,6 +397,13 @@ export function ProvidersSection({
                 <p className="truncate font-mono text-[12px] text-zinc-500">{p.base_url}</p>
                 <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                   <MetaChip>{p.provider_type}</MetaChip>
+                  <MetaChip>{catalogModels.length} models</MetaChip>
+                  <MetaChip>{enabledCount} enabled</MetaChip>
+                  {catalogDefault ? (
+                    <MetaChip tone="teal">default: {catalogDefault}</MetaChip>
+                  ) : (
+                    <MetaChip tone="amber">no default model</MetaChip>
+                  )}
                   {meta && (
                     <>
                       <MetaChip>origin: {meta.origin_scope}</MetaChip>
@@ -331,6 +416,16 @@ export function ProvidersSection({
                     </>
                   )}
                 </div>
+                {(catalogModels.length === 0 || enabledCount === 0) && (
+                  <p className="mt-1.5 text-[11.5px] font-medium text-amber-600 dark:text-amber-400">
+                    {catalogModels.length === 0
+                      ? 'No models configured. '
+                      : `All ${catalogModels.length} models are disabled. `}
+                    {editable
+                      ? 'A session that resolves this provider as its default fails to start until one model is enabled — add IDs with “Models”.'
+                      : 'A session that resolves this provider as its default fails to start; the owning scope must enable a model.'}
+                  </p>
+                )}
               </div>
               {isDefault && (
                 <span className="rounded-md bg-teal-500/10 px-1.5 py-0.5 text-[11px] font-semibold text-teal-700 dark:text-teal-300">
@@ -358,6 +453,14 @@ export function ProvidersSection({
                   }}
                 >
                   Edit
+                </button>
+              )}
+              {editable && (
+                <button
+                  className="rounded-lg px-2 py-1.5 text-[12px] font-medium text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  onClick={() => openCatalog(p)}
+                >
+                  <Boxes size={12} className="mr-1 inline" /> Models
                 </button>
               )}
               {editable && (
@@ -475,7 +578,7 @@ export function ProvidersSection({
               type="password"
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
-              placeholder="optional — stored encrypted, shown once"
+              placeholder="optional — stored encrypted, never returned"
             />
           </Field>
           <label className="flex cursor-pointer items-center gap-2.5 text-[13px]">
@@ -513,7 +616,7 @@ export function ProvidersSection({
                 setOverrideKey(e.target.value)
                 setOverrideCleared(false)
               }}
-              placeholder="stored encrypted, shown once"
+              placeholder="stored encrypted, never returned"
               autoComplete="off"
             />
           </Field>
@@ -555,20 +658,6 @@ export function ProvidersSection({
         </div>
       </Modal>
 
-      <Modal isOpen={!!freshKey} onClose={() => setFreshKey(null)} title="API key — copy it now">
-        <p className="mt-3 text-[13px] text-zinc-500">
-          This is the only time the key is shown. It is stored encrypted and never returned again —
-          losing it means rotating the key via edit.
-        </p>
-        <div className="mt-3 flex items-center gap-2 rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2.5 dark:border-zinc-800 dark:bg-zinc-900/60">
-          <code className="min-w-0 flex-1 truncate font-mono text-[12.5px]">{freshKey}</code>
-          {freshKey && <CopyButton text={freshKey} />}
-        </div>
-        <div className="mt-4 flex justify-end">
-          <Button size="sm" onPress={() => setFreshKey(null)}>Done</Button>
-        </div>
-      </Modal>
-
       <Modal isOpen={!!editing} onClose={() => setEditing(null)} title={editing ? `Edit ${editing.name}` : ''}>
         <ErrorBanner message={eErr} />
         <div className="mt-4 space-y-4">
@@ -602,8 +691,7 @@ export function ProvidersSection({
             {editing?.api_key_set
               ? 'A key is stored for this provider. '
               : 'No key is stored for this provider. '}
-            Rotating the key shows the new value once — copy it before closing. The slug is
-            immutable.
+            Rotating the key stores it encrypted without returning it. The slug is immutable.
           </p>
           <div className="flex justify-end gap-2 pt-1">
             <Button variant="secondary" size="sm" onPress={() => setEditing(null)}>Cancel</Button>
@@ -614,6 +702,112 @@ export function ProvidersSection({
               onPress={() => save.mutate()}
             >
               Save
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal
+        isOpen={!!catalogTarget}
+        onClose={() => setCatalogTarget(null)}
+        title={catalogTarget ? `Models — ${catalogTarget.name}` : ''}
+        size="xl"
+      >
+        <ErrorBanner message={catalogErr} />
+        <div className="mt-4 space-y-4">
+          <p className="text-[12.5px] text-zinc-500">
+            Manual catalog for this provider definition: model IDs only, no network discovery.
+            Saving replaces the whole catalog — IDs, order, enabled state and one enabled default.
+          </p>
+
+          <Field label="Add model ID">
+            <div className="flex items-center gap-2">
+              <input
+                className="pw-input flex-1 font-mono"
+                value={newModelId}
+                onChange={(e) => {
+                  setNewModelId(e.target.value)
+                  setCatalogErr('')
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    addModel()
+                  }
+                }}
+                placeholder="claude-sonnet-4.5"
+                autoComplete="off"
+              />
+              <Button
+                variant="secondary"
+                size="sm"
+                isDisabled={!newModelId.trim()}
+                onPress={addModel}
+              >
+                <Plus size={14} /> Add
+              </Button>
+            </div>
+          </Field>
+
+          {catalog.length === 0 ? (
+            <p className="rounded-xl border border-dashed border-zinc-300 px-3 py-6 text-center text-[12.5px] text-zinc-500 dark:border-zinc-700">
+              No models yet — add a model ID to build the catalog.
+            </p>
+          ) : (
+            <div className="divide-y divide-zinc-100 rounded-xl border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
+              {catalog.map((m) => (
+                <div key={m.id} className="flex items-center gap-3 px-3 py-2.5">
+                  <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-[13px]">
+                    <input
+                      type="checkbox"
+                      className="h-4 w-4 accent-teal-600"
+                      checked={m.enabled}
+                      onChange={(e) => toggleModel(m.id, e.target.checked)}
+                    />
+                    <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]">{m.id}</span>
+                  </label>
+                  <label
+                    className={`flex shrink-0 items-center gap-1.5 text-[12px] ${
+                      m.enabled ? 'cursor-pointer text-zinc-500' : 'text-zinc-400'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="default-model"
+                      className="h-3.5 w-3.5 accent-teal-600"
+                      checked={derivedDefault === m.id}
+                      disabled={!m.enabled}
+                      onChange={() => chooseDefault(m.id)}
+                    />
+                    default
+                  </label>
+                  <button
+                    aria-label={`Remove ${m.id}`}
+                    className="rounded-lg p-1.5 text-zinc-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
+                    onClick={() => removeModel(m.id)}
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <p className="text-[12px] text-zinc-400">
+            {derivedDefault
+              ? `Default model: ${derivedDefault} — sessions using this provider are sent that model. Disabling it moves the default to the next enabled model.`
+              : 'No default model: an empty or all-disabled catalog leaves this provider without a model, and a session that resolves it as its default fails to start.'}
+          </p>
+          <p className="text-[12px] text-zinc-400">
+            The legacy personal key (<code className="font-mono">user_secret.provider</code>) is not
+            read while an effective default provider is resolved — only this provider and its
+            effective key are used, even when that key is absent.
+          </p>
+
+          <div className="flex justify-end gap-2 pt-1">
+            <Button variant="secondary" size="sm" onPress={() => setCatalogTarget(null)}>Cancel</Button>
+            <Button size="sm" isPending={saveCatalog.isPending} onPress={() => saveCatalog.mutate()}>
+              Save catalog
             </Button>
           </div>
         </div>

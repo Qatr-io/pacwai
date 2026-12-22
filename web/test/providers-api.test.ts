@@ -24,8 +24,8 @@
  *     is_effective_default — la clé ne voyage jamais dans une liste, un GET
  *     ou une vue effective (jamais dans l'URL non plus).
  *   internal/api/handlers_providers.go — enveloppes {model_providers} /
- *     {model_provider, api_key?} ; la clé en clair est retournée une seule
- *     fois (pattern PAT).
+ *     {model_provider} ; seules les métadonnées api_key_set sont renvoyées,
+ *     jamais la clé en clair.
  *   web/src/api.ts — types ModelProvider / ModelProviderPreset /
  *     EffectiveModelProvider (metadata only, api_key_set bool, jamais de
  *     champ api_key/token sur les lignes de liste).
@@ -198,9 +198,10 @@ test('providers.wsCreate POSTs /workspaces/{ref}/model-providers and passes the 
     },
   )
 
-  // Same endpoint, explicit provider_type + api_key in the body.
+  // Same endpoint, explicit provider_type + api_key in the body. The credential
+  // is accepted in the request but never echoed in the response.
   await withFetch(
-    () => json(201, { model_provider: providerRow(), api_key: 'sk-test-once' }),
+    () => json(201, { model_provider: providerRow() }),
     (calls) => {
       const explicit = {
         provider_type: 'openai',
@@ -209,14 +210,13 @@ test('providers.wsCreate POSTs /workspaces/{ref}/model-providers and passes the 
         base_url: 'https://api.openai.com',
         api_key: 'sk-test-once',
       }
-      return api.providers.wsCreate('acme', explicit).then((res: { model_provider: { id: string }; api_key: string }) => {
+      return api.providers.wsCreate('acme', explicit).then((res: { model_provider: { id: string } }) => {
         assert.equal(calls.length, 1)
         assert.equal(calls[0].method, 'POST')
         assert.equal(calls[0].url, '/api/v1/workspaces/acme/model-providers')
         assert.deepEqual(calls[0].body, explicit)
         assert.equal(res.model_provider.id, 'mp_1')
-        // The plaintext key is returned exactly once at creation (PAT pattern).
-        assert.equal(res.api_key, 'sk-test-once')
+        assert.ok(!('api_key' in res), 'provider responses must not echo plaintext keys')
       })
     },
   )
@@ -415,7 +415,7 @@ test('provider calls keep credentials in JSON bodies only, never in URLs', async
   await withFetch(
     (call) => {
       if (call.method === 'POST' && createPaths.has(call.url)) {
-        return json(201, { model_provider: providerRow(), api_key: secret })
+        return json(201, { model_provider: providerRow() })
       }
       if (call.method === 'PATCH' && call.url === '/api/v1/model-providers/mp_1') {
         return json(200, { model_provider: providerRow() })

@@ -173,6 +173,7 @@ func (h *Handler) Routes() http.Handler {
 			r.Route("/model-providers/{id}", func(r chi.Router) {
 				r.Get("/", h.GetModelProvider)
 				r.Patch("/", h.PatchModelProvider)
+				r.Put("/models", h.PutModelProviderModels)
 				r.Delete("/", h.DeleteModelProvider)
 			})
 

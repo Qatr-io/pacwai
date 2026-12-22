@@ -346,7 +346,7 @@ export default function ProfilePage() {
       <p className="mt-2 text-[12px] text-zinc-400">
         Providers you own, usable from any workspace you join, plus the instance providers
         inherited into your personal context. Inherited definitions are read-only; “My key”
-        sets a personal override. Keys are stored encrypted, never listed, and shown once.
+        sets a personal override. Keys are stored encrypted and never returned or displayed.
       </p>
 
       <Modal isOpen={createOpen} onClose={() => setCreateOpen(false)} title="New personal access token">

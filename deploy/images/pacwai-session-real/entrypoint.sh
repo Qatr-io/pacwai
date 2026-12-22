@@ -45,6 +45,20 @@ if [ ! -f /workspace/.config/opencode/cli.json ]; then
     > /workspace/.config/opencode/cli.json
 fi
 
+# The domain sends a complete, sanitized OpenCode configuration. Write it
+# atomically so a container restart can never expose a partially written file,
+# and export the same content inline: OpenCode 2.6.6 gives this source priority
+# over an opencode.json in the cloned repository. The JSON contains only an
+# {env:...} credential placeholder, never the plaintext provider token.
+if [ -n "${PACWAI_OPENCODE_CONFIG:-}" ]; then
+  pacwai_opencode_config=/workspace/.config/opencode/opencode.json
+  pacwai_opencode_tmp=$(mktemp /workspace/.config/opencode/.opencode.json.XXXXXX)
+  printf '%s' "$PACWAI_OPENCODE_CONFIG" > "$pacwai_opencode_tmp"
+  mv -f "$pacwai_opencode_tmp" "$pacwai_opencode_config"
+  unset pacwai_opencode_config pacwai_opencode_tmp
+  export OPENCODE_CONFIG_CONTENT="$PACWAI_OPENCODE_CONFIG"
+fi
+
 # The hardened pod runs as UID/GID 65534, while Kubernetes' emptyDir root is
 # root-owned. Git's safe.directory check would otherwise reject the repository
 # after init. Use Git's environment config (supported by the pinned Git) so

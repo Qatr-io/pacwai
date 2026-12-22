@@ -69,6 +69,19 @@ func TestDecodeJSON(t *testing.T) {
 			t.Fatalf("decodeJSON() error = %v, want 422 domain error", err)
 		}
 	})
+	t.Run("trailing content -> 422 domain error", func(t *testing.T) {
+		for _, body := range []string{`{"name":"x"} {"name":"y"}`, `{"name":"x"} garbage`} {
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+			var v struct {
+				Name string `json:"name"`
+			}
+			err := decodeJSON(req, &v)
+			var oe *org.Error
+			if !errors.As(err, &oe) || oe.Kind != org.ErrInvalid {
+				t.Fatalf("decodeJSON(%q) error = %v, want 422 domain error", body, err)
+			}
+		}
+	})
 	t.Run("oversized body -> MaxBytesError", func(t *testing.T) {
 		big := strings.Repeat("a", 1<<20+16)
 		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("\""+big+"\""))

@@ -51,17 +51,19 @@ pas une gateway : il stocke la config des gateways externes.
   comme M1), `base_url`, `api_key_encrypted bytea` (AES-256-GCM, clé =
   `PACWAI_SECRET_KEY` — même futur pattern que le token `repo`), `created_by`,
   `created_at`. UNIQUE (scope, slug).
-- Résolution : l'agent porte seulement `model` (nom passé tel quel au
-  gateway) ; le runner prend le provider `is_default` du scope de l'agent
-  (ws → instance). Pas de mapping modèle pour l'instant.
+- Résolution des runs de stage : l'agent porte seulement `model` (nom passé
+  tel quel au gateway) ; le runner prend le provider `is_default` du scope de
+  l'agent (ws → instance). Pas de mapping modèle pour ces runs pour l'instant ;
+  la résolution des sessions interactives est décrite ci-dessous.
 - API : instance admin `CRUD /instance/model-providers` ; ws admin
-  `CRUD /workspaces/{ref}/model-providers` (override) ; GET → jamais la clé
-  (uniquement `api_key_set bool`) ; la clé est retournée **une fois** à la
-  création (pattern PAT) ; PATCH `api_key` = rotation.
-- Web : Instance → **AI providers** (liste, create/edit, clé montrée une
-  fois) + sélecteur « provider par défaut » dans Settings du workspace.
+  `CRUD /workspaces/{ref}/model-providers` (override) ; les réponses ne
+  contiennent jamais la clé en clair (uniquement `api_key_set bool`) ;
+  PATCH `api_key` = rotation.
+- Web : Instance → **AI providers** (liste, create/edit, clés stockées
+  chiffrement sans affichage) + sélecteur « provider par défaut » dans
+  Settings du workspace.
 - Tests : isolation (provider ws invisible cross-ws, 404), clé jamais
-  renvoyée, default unique par scope, rotation.
+  renvoyée dans une réponse, default unique par scope, rotation.
 
 #### Extension multi-scopes et providers publics (migration 0013)
 
@@ -78,9 +80,9 @@ et les hôtes privés/loopback sont acceptés pour les gateways auto-hébergés 
 développement local ; le MVP stocke seulement l'URL et ne la fetch pas.
 
 Une clé est optionnelle à la création. Au PATCH, l'absence de `api_key` conserve
-la clé, `api_key: ""` l'efface et une valeur non vide la rotate. La réponse ne
-contient `api_key` que lorsqu'une nouvelle clé non vide a été enregistrée ;
-jamais dans une liste, un GET ou une vue effective.
+la clé, `api_key: ""` l'efface et une valeur non vide la rotate. Les réponses
+ne contiennent jamais `api_key`, y compris après création, rotation ou override ;
+seul le booléen `api_key_set` indique la présence d'une clé.
 
 Les overrides de clé sont dans `model_provider_key_override`, liés à un
 `provider_id` et à un scope, sans `name` ni `base_url`. Un override ne peut pas
@@ -102,12 +104,32 @@ effectif est le default du scope le plus proche. Une définition héritée est
 lecture seule : son nom et son URL ne peuvent pas être modifiés depuis un
 scope enfant.
 
-**Sécurité MVP :** aucune clé instance/workspace/projet n'est injectée dans le
-pod d'une session interactive. `StartAgentSession` continue d'utiliser
-uniquement `user_secret(provider)` pour `PACWAI_PROVIDER_TOKEN` ; l'intégration
-runtime des providers résolus et un éventuel proxy sont des travaux ultérieurs.
+La migration `0015_provider_models` ajoute le catalogue manuel `models` à chaque
+définition. Seule la définition locale administrable peut le remplacer via
+`PUT /model-providers/{id}/models`; les IDs sont gérés sans découverte réseau.
+La configuration OpenCode résultante est transportée par `PACWAI_OPENCODE_CONFIG`
+et le préfixe `pacwai-` isole le catalogue des providers intégrés. Le contrat
+complet, les validations et les vérifications OpenCode 2.6.6 sont détaillés dans
+`docs/provider-models-plan.md`.
+
+**Sécurité des providers dans les sessions :** lorsqu'un provider default
+effectif est résolu, `StartAgentSession` utilise sa clé effective (définition
+ou override le plus proche) pour `PACWAI_PROVIDER_TOKEN` et génère la
+configuration OpenCode correspondante. `user_secret(provider)` n'est lu qu'en
+l'absence de provider default, pour conserver le fallback legacy. Une clé
+absente ou un override `cleared` ne déclenche aucun repli sur l'ancienne clé.
 Les endpoints de vue effective exposent les métadonnées assainies, jamais le
 blob chiffré ni la clé en clair.
+
+**Conséquence de confidentialité :** une clé instance/workspace/projet devient
+lisible par l'utilisateur de session dans le pod (variable d'environnement et
+processus du même UID), et donc par un agent compromis ou un prompt injecté.
+L'override personnel reste la mitigation utilisateur ; `SessionEgressCIDRs`
+borne les destinations, mais ne protège pas le gateway lui-même. La
+configuration OpenCode ne contient que le placeholder `{env:PACWAI_PROVIDER_TOKEN}`.
+Un montage Secret read-only ou un proxy de credentials reste un durcissement
+ultérieur, pas une garantie du correctif actuel. Le gateway doit être joignable
+depuis le pod via la politique d'egress des sessions.
 
 ### S2 — Migration 0004 : exécution + repos
 

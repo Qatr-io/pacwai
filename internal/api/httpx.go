@@ -174,7 +174,20 @@ func decodeJSONBytes(data []byte, v any) error {
 		if errors.Is(err, io.EOF) {
 			return org.ErrInvalidf("invalid request body: empty")
 		}
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return org.ErrInvalidf("invalid request body: %s", err.Error())
+		}
 		return err
+	}
+	// A decoder accepts the first JSON value and silently ignores the rest.
+	// Request bodies are single documents: reject another value or trailing
+	// garbage instead of letting a proxy/API caller smuggle a second payload.
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return org.ErrInvalidf("invalid request body: multiple JSON values")
+		}
+		return org.ErrInvalidf("invalid request body: %s", err.Error())
 	}
 	return nil
 }

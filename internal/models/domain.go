@@ -180,27 +180,57 @@ func (s ProviderScope) Valid() bool {
 	return n <= 1
 }
 
+// ProviderModel is one manually administered model offered by a provider.
+// IsDefault identifies the explicitly selected enabled model; normalize and
+// persistence keep this flag consistent with Enabled.
+type ProviderModel struct {
+	ID        string `json:"id"`
+	Enabled   bool   `json:"enabled"`
+	IsDefault bool   `json:"is_default"`
+}
+
 // ModelProvider is a local AI gateway endpoint configuration (M2 S1 + 0013).
-// APIKeyEncrypted holds the optional AES-256-GCM blob; plaintext keys are
-// returned once at creation/rotation and never in list/get responses.
+// APIKeyEncrypted holds the optional AES-256-GCM blob. Plaintext keys are
+// accepted only in write requests and are never serialized in responses.
 type ModelProvider struct {
-	ID              string  `json:"id"`
-	WorkspaceID     *string `json:"workspace_id"`
-	ProjectID       *string `json:"project_id"`
-	OwnerUserID     *string `json:"owner_user_id"`
-	Name            string  `json:"name"`
-	Slug            string  `json:"slug"`
-	ProviderType    string  `json:"provider_type"`
-	IsDefault       bool    `json:"is_default"`
-	BaseURL         string  `json:"base_url"`
-	APIKeyEncrypted []byte  `json:"-"`
-	CreatedBy       *string `json:"created_by"`
-	CreatedAt       any     `json:"created_at"`
+	ID              string          `json:"id"`
+	WorkspaceID     *string         `json:"workspace_id"`
+	ProjectID       *string         `json:"project_id"`
+	OwnerUserID     *string         `json:"owner_user_id"`
+	Name            string          `json:"name"`
+	Slug            string          `json:"slug"`
+	ProviderType    string          `json:"provider_type"`
+	IsDefault       bool            `json:"is_default"`
+	BaseURL         string          `json:"base_url"`
+	Models          []ProviderModel `json:"models"`
+	APIKeyEncrypted []byte          `json:"-"`
+	CreatedBy       *string         `json:"created_by"`
+	CreatedAt       any             `json:"created_at"`
 }
 
 // Scope returns the provider's local scope.
 func (p ModelProvider) Scope() ProviderScope {
 	return ProviderScope{WorkspaceID: p.WorkspaceID, ProjectID: p.ProjectID, OwnerUserID: p.OwnerUserID}
+}
+
+// DefaultModel returns the enabled explicit default, falling back to the first
+// enabled model when no explicit default is present.
+func (p ModelProvider) DefaultModel() string {
+	firstEnabled := ""
+	haveFirstEnabled := false
+	for _, model := range p.Models {
+		if !model.Enabled {
+			continue
+		}
+		if model.IsDefault {
+			return model.ID
+		}
+		if !haveFirstEnabled {
+			firstEnabled = model.ID
+			haveFirstEnabled = true
+		}
+	}
+	return firstEnabled
 }
 
 // ModelProviderPreset is a public, keyless starting configuration. Presets are

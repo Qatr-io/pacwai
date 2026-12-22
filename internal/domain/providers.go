@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"sort"
@@ -113,16 +114,25 @@ func validateProviderInput(name, slug, baseURL string) error {
 	return nil
 }
 
-const modelProviderColumns = `id, workspace_id, project_id, owner_user_id, name, slug, provider_type, is_default, base_url, api_key_encrypted, created_by, created_at`
+const modelProviderColumns = `id, workspace_id, project_id, owner_user_id, name, slug, provider_type, is_default, base_url, models, api_key_encrypted, created_by, created_at`
 
 type providerScanner interface {
 	Scan(dest ...any) error
 }
 
 func scanModelProvider(row providerScanner) (*models.ModelProvider, error) {
-	var p models.ModelProvider
-	if err := row.Scan(&p.ID, &p.WorkspaceID, &p.ProjectID, &p.OwnerUserID, &p.Name, &p.Slug, &p.ProviderType, &p.IsDefault, &p.BaseURL, &p.APIKeyEncrypted, &p.CreatedBy, &p.CreatedAt); err != nil {
+	var (
+		p         models.ModelProvider
+		modelsRaw []byte
+	)
+	if err := row.Scan(&p.ID, &p.WorkspaceID, &p.ProjectID, &p.OwnerUserID, &p.Name, &p.Slug, &p.ProviderType, &p.IsDefault, &p.BaseURL, &modelsRaw, &p.APIKeyEncrypted, &p.CreatedBy, &p.CreatedAt); err != nil {
 		return nil, err
+	}
+	if err := json.Unmarshal(modelsRaw, &p.Models); err != nil {
+		return nil, fmt.Errorf("decode model provider models: %w", err)
+	}
+	if p.Models == nil {
+		p.Models = []models.ProviderModel{}
 	}
 	return &p, nil
 }
@@ -228,6 +238,7 @@ func (s *Service) CreateModelProviderInScope(ctx context.Context, scope models.P
 		ProviderType:    in.ProviderType,
 		IsDefault:       in.IsDefault,
 		BaseURL:         in.BaseURL,
+		Models:          []models.ProviderModel{},
 		APIKeyEncrypted: enc,
 		CreatedBy:       &creatorID,
 	}
@@ -589,58 +600,14 @@ func (s *Service) ListEffectiveModelProviders(ctx context.Context, context Provi
 	for _, p := range providers {
 		ids = append(ids, p.ID)
 	}
-	overrideRows, err := s.pool.Query(ctx, `
-		SELECT provider_id, workspace_id, project_id, owner_user_id, api_key_encrypted, cleared, created_at, updated_at
-		FROM model_provider_key_override WHERE provider_id = ANY($1)`, ids)
+	overrides, err := s.loadModelProviderOverrides(ctx, ids)
 	if err != nil {
 		return nil, err
 	}
-	defer overrideRows.Close()
-	overrides := make(map[string][]models.ModelProviderKeyOverride)
-	for overrideRows.Next() {
-		var o models.ModelProviderKeyOverride
-		if err := overrideRows.Scan(&o.ProviderID, &o.WorkspaceID, &o.ProjectID, &o.OwnerUserID, &o.APIKeyEncrypted, &o.Cleared, &o.CreatedAt, &o.UpdatedAt); err != nil {
-			return nil, err
-		}
-		overrides[o.ProviderID] = append(overrides[o.ProviderID], o)
-	}
-	if err := overrideRows.Err(); err != nil {
-		return nil, err
-	}
 
-	anchorRank := context.Scope().Rank()
 	out := make([]models.EffectiveModelProvider, 0, len(providers))
 	for _, p := range providers {
-		var winning *models.ModelProviderKeyOverride
-		for i := range overrides[p.ID] {
-			o := &overrides[p.ID][i]
-			if !overrideInContext(*o, context) || oScopeRank(o) < p.Scope().Rank() {
-				continue
-			}
-			if winning == nil || oScopeRank(o) > oScopeRank(winning) {
-				copy := *o
-				winning = &copy
-			}
-		}
-		effective := models.EffectiveModelProvider{ModelProvider: p, OriginScope: p.Scope().Name(), Inherited: p.Scope().Rank() < anchorRank}
-		effective.APIKeySet = len(p.APIKeyEncrypted) > 0
-		effective.KeySource = "none"
-		if len(p.APIKeyEncrypted) > 0 {
-			effective.KeySource = "own"
-			if effective.Inherited {
-				effective.KeySource = "inherited"
-			}
-		}
-		if winning != nil {
-			if winning.Cleared {
-				effective.APIKeySet = false
-				effective.KeySource = "none"
-			} else {
-				effective.APIKeySet = len(winning.APIKeyEncrypted) > 0
-				effective.KeySource = "override"
-			}
-		}
-		out = append(out, effective)
+		out = append(out, newEffectiveModelProvider(p, overrides[p.ID], context))
 	}
 	// The nearest default wins: user > project > workspace > instance.
 	sort.SliceStable(out, func(i, j int) bool {
@@ -683,16 +650,17 @@ func oScopeRank(o *models.ModelProviderKeyOverride) int {
 	return (models.ProviderScope{WorkspaceID: o.WorkspaceID, ProjectID: o.ProjectID, OwnerUserID: o.OwnerUserID}).Rank()
 }
 
-// ResolveModelProviderForContext selects the nearest effective default.
+// ResolveModelProviderForContext selects the nearest effective default using
+// the same targeted path as session startup. The nil result from the targeted
+// helper is an explicit conflict for API callers; session startup handles nil
+// itself to retain only the legacy fallback.
 func (s *Service) ResolveModelProviderForContext(ctx context.Context, context ProviderContext) (*models.EffectiveModelProvider, error) {
-	providers, err := s.ListEffectiveModelProviders(ctx, context)
+	effective, err := s.findDefaultModelProviderForContext(ctx, context)
 	if err != nil {
 		return nil, err
 	}
-	for i := range providers {
-		if providers[i].IsEffectiveDefault {
-			return &providers[i], nil
-		}
+	if effective == nil {
+		return nil, org.ErrConflictf("no default model provider in scope")
 	}
-	return nil, org.ErrConflictf("no default model provider in scope")
+	return effective, nil
 }

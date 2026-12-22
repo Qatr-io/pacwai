@@ -206,6 +206,12 @@ export interface BundleStage {
 export type ProviderType = 'anthropic' | 'openai' | 'openai_compatible' | 'other'
 export type ProviderScope = 'instance' | 'workspace' | 'project' | 'user'
 
+export interface ProviderModel {
+  id: string
+  enabled: boolean
+  is_default: boolean
+}
+
 export interface ModelProvider {
   id: string
   workspace_id: string | null
@@ -216,6 +222,7 @@ export interface ModelProvider {
   provider_type: ProviderType
   is_default: boolean
   base_url: string
+  models: ProviderModel[]
   api_key_set: boolean
   created_by: string | null
   created_at: string
@@ -234,6 +241,12 @@ export interface EffectiveModelProvider extends ModelProvider {
   inherited: boolean
   is_effective_default: boolean
   key_source: 'own' | 'override' | 'inherited' | 'none'
+}
+
+export interface ProviderModelsResponse {
+  model_provider: ModelProvider
+  models: ProviderModel[]
+  default_model: string
 }
 
 /**
@@ -576,7 +589,7 @@ export const api = {
     providers: {
       list: () => get<{ model_providers: ModelProvider[] }>('/instance/model-providers'),
       create: (data: ProviderInput) =>
-        post<{ model_provider: ModelProvider; api_key?: string }>('/instance/model-providers', data),
+        post<{ model_provider: ModelProvider }>('/instance/model-providers', data),
     },
   },
 
@@ -716,22 +729,26 @@ export const api = {
     wsList: (ref: string) => get<{ model_providers: ModelProvider[] }>(`/workspaces/${ref}/model-providers`),
     wsEffective: (ref: string) => get<{ model_providers: EffectiveModelProvider[] }>(`/workspaces/${ref}/model-providers/effective`),
     wsCreate: (ref: string, data: ProviderInput) =>
-      post<{ model_provider: ModelProvider; api_key?: string }>(`/workspaces/${ref}/model-providers`, data),
+      post<{ model_provider: ModelProvider }>(`/workspaces/${ref}/model-providers`, data),
     projectList: (id: string) => get<{ model_providers: ModelProvider[] }>(`/projects/${id}/model-providers`),
     projectEffective: (id: string) => get<{ model_providers: EffectiveModelProvider[] }>(`/projects/${id}/model-providers/effective`),
     projectCreate: (id: string, data: ProviderInput) =>
-      post<{ model_provider: ModelProvider; api_key?: string }>(`/projects/${id}/model-providers`, data),
+      post<{ model_provider: ModelProvider }>(`/projects/${id}/model-providers`, data),
     personalList: () => get<{ model_providers: ModelProvider[] }>('/me/model-providers'),
     personalEffective: () => get<{ model_providers: EffectiveModelProvider[] }>('/me/model-providers/effective'),
     personalCreate: (data: ProviderInput) =>
-      post<{ model_provider: ModelProvider; api_key?: string }>('/me/model-providers', data),
+      post<{ model_provider: ModelProvider }>('/me/model-providers', data),
     get: (id: string) => get<{ model_provider: ModelProvider }>(`/model-providers/${id}`),
     patch: (id: string, data: { name?: string; base_url?: string; provider_type?: ProviderType; api_key?: string; is_default?: boolean }) =>
-      patch<{ model_provider: ModelProvider; api_key?: string }>(`/model-providers/${id}`, data),
+      patch<{ model_provider: ModelProvider }>(`/model-providers/${id}`, data),
     delete: (id: string) => del<{ ok: boolean }>(`/model-providers/${id}`),
+    models: {
+      put: (id: string, entries: ProviderModel[]) =>
+        put<ProviderModelsResponse>(`/model-providers/${id}/models`, { models: entries }),
+    },
     override: {
       put: (scope: ProviderScope, id: string, data: ProviderKeyOverrideInput, options?: ProviderOverrideOptions) =>
-        put<{ model_provider: ModelProvider; override: ProviderKeyOverride; api_key?: string }>(
+        put<{ model_provider: ModelProvider; override: ProviderKeyOverride }>(
           providerOverridePath(scope, id, options),
           data,
         ),

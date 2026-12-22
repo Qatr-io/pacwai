@@ -501,28 +501,27 @@ func validateGitRef(ref string) error {
 	return nil
 }
 
-// getSessionWorkspaceSlug resolves the project's workspace slug — the input
-// the session runner namespaces on (same "<prefix>-<slug>" as stage runs, so
-// a session and a run of one workspace share a namespace).
-func (s *Service) getSessionWorkspaceSlug(ctx context.Context, projectID string) (string, error) {
-	var slug string
-	err := s.pool.QueryRow(ctx, `
-		SELECT w.slug FROM project p
+// getSessionWorkspace resolves the project's workspace ID and slug. The ID
+// anchors provider inheritance; the slug is the input the session runner
+// namespaces on (same "<prefix>-<slug>" as stage runs).
+func (s *Service) getSessionWorkspace(ctx context.Context, projectID string) (workspaceID, slug string, err error) {
+	err = s.pool.QueryRow(ctx, `
+		SELECT p.workspace_id, w.slug FROM project p
 		JOIN workspace w ON p.workspace_id = w.id
-		WHERE p.id=$1`, projectID).Scan(&slug)
+		WHERE p.id=$1`, projectID).Scan(&workspaceID, &slug)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return "", org.ErrNotFoundf("project not found")
+			return "", "", org.ErrNotFoundf("project not found")
 		}
-		return "", err
+		return "", "", err
 	}
-	return slug, nil
+	return workspaceID, slug, nil
 }
 
-// getDecryptedSecret returns the user's decrypted credential of one kind, or
-// "" when none is stored (a session simply launches without it — git/provider
-// credentials are optional). This is the ONLY place a user_secret plaintext
-// is reconstructed, and only to hand to the pod runner.
+// getDecryptedSecret returns the user's decrypted legacy credential of one
+// kind, or "" when none is stored (git/provider credentials are optional).
+// Effective model-provider keys are decrypted separately below, only after
+// the targeted provider and winning override have been resolved.
 func (s *Service) getDecryptedSecret(ctx context.Context, userID, kind string) (string, error) {
 	var enc []byte
 	err := s.pool.QueryRow(ctx, `
@@ -560,8 +559,9 @@ func (s *Service) countRunningSessions(ctx context.Context, userID string) (int,
 // StartAgentSession launches the session's workspace pod (owner+project
 // scoped). Allowed from created / stopped / error; a running session is a
 // 409, and so is exceeding the per-user running-session quota. The pod runs
-// with the user's OWN decrypted git/provider credentials (the interactive
-// session is the user's work — design m2-plan S10). On a launch failure the
+// with the user's decrypted git credential and the resolved effective provider
+// credential (or the legacy personal provider credential when no default
+// provider exists). On a launch failure the
 // row is marked 'error' (so the user sees it and can retry) and the error is
 // surfaced.
 func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sessionID string) (*models.AgentSession, error) {
@@ -591,7 +591,7 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 			return nil, err
 		}
 	}
-	slug, err := s.getSessionWorkspaceSlug(ctx, projectID)
+	workspaceID, slug, err := s.getSessionWorkspace(ctx, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -603,9 +603,36 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 	if err != nil {
 		return nil, err
 	}
-	providerToken, err := s.getDecryptedSecret(ctx, userID, models.SecretKindProvider)
+
+	// A resolved provider owns the credential path. Do not even read the
+	// legacy user_secret.provider in this branch: a keyless provider or a
+	// cleared override must not silently resurrect an older personal key.
+	providerContext := ProviderContext{UserID: userID, WorkspaceID: workspaceID, ProjectID: projectID}
+	effectiveProvider, err := s.findDefaultModelProviderForContext(ctx, providerContext)
 	if err != nil {
 		return nil, err
+	}
+	providerToken := ""
+	openCodeConfig := ""
+	if effectiveProvider == nil {
+		// No default provider: preserve the original personal-secret behavior
+		// and leave OpenCode configuration untouched.
+		providerToken, err = s.getDecryptedSecret(ctx, userID, models.SecretKindProvider)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		hasAPIKey := len(effectiveProvider.APIKeyEncrypted) > 0
+		openCodeConfig, err = buildOpenCodeConfig(&effectiveProvider.ModelProvider, hasAPIKey)
+		if err != nil {
+			return nil, fmt.Errorf("build OpenCode provider config: %w", err)
+		}
+		if hasAPIKey {
+			providerToken, err = crypto.Decrypt(s.encKey, effectiveProvider.APIKeyEncrypted)
+			if err != nil {
+				return nil, fmt.Errorf("decrypt effective model provider credential: %w", err)
+			}
+		}
 	}
 	ref := ""
 	if sess.Ref != nil {
@@ -618,6 +645,7 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 		ProviderToken:  providerToken,
 		PreferredAgent: preferredAgent,
 		Ref:            ref,
+		OpenCodeConfig: openCodeConfig,
 	})
 	if err != nil {
 		// Record the failure so the session is observably 'error'

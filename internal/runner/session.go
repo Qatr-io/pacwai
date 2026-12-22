@@ -2,17 +2,18 @@
 // session. Where the stage Runner is PULL-style (the engine hands it a runID
 // and it re-derives everything from the run row), the SessionRunner is
 // PUSH-style — the domain owns the session row, gathers and decrypts what
-// the pod needs (the user's git/provider PATs, the workspace slug, the ref)
-// and hands the runner a fully resolved SessionRequest. The runner creates
+// the pod needs (the user's git PAT, the resolved effective provider key, the
+// workspace slug, the ref and OpenCode config) and hands the runner a fully
+// resolved SessionRequest. The runner creates
 // the pod and returns its coordinates; the domain persists them.
 //
 // The pod is the user's long-lived workspace (openvscode-server in S10, the
 // OpenCode TUI over a PTY), NOT a short-lived stage run: RestartPolicy
 // Always (a crashed container restarts, unlike a run's Never), one writable
 // emptyDir at /workspace where the repo will be cloned (S7/S10a), and the
-// user's own credentials injected — the interactive session is the user's
-// work, so it runs AS the user's credentials (the mirror of the zero-
-// credential stage runs, design m2-plan S10).
+// the user's git credential and resolved provider credential injected — the
+// interactive session is the user's work, so it runs with the credentials
+// selected by the provider inheritance rules (design m2-plan S10).
 //
 // The real session image (deploy/images/pacwai-session-real) keeps all mutable
 // VS Code/OpenCode state under /workspace through its entrypoint; the stub
@@ -63,9 +64,11 @@ type SessionRequest struct {
 	// GitToken is the user's decrypted git PAT, injected so the session can
 	// clone/push as the user. Empty when the user stored no git credential.
 	GitToken string
-	// ProviderToken is the user's decrypted model-provider PAT, injected so
-	// the agent CLI inside the session can call its provider. Empty when the
-	// user stored none.
+	// ProviderToken is the decrypted effective model-provider key (or the
+	// legacy personal key when no default provider resolves), injected so the
+	// agent CLI inside the session can call its provider. Empty when no key is
+	// configured; OpenCodeConfig independently controls whether a placeholder
+	// is emitted.
 	ProviderToken string
 	// PreferredAgent is the account's allow-listed coding runtime. OpenCode
 	// is the only value currently accepted by the domain; the session image
@@ -75,6 +78,11 @@ type SessionRequest struct {
 	// domain validates it (git-ref, not shell) before the call; empty means
 	// the repo's default branch.
 	Ref string
+	// OpenCodeConfig is the domain-generated OpenCode JSON configuration. The
+	// runner transports it verbatim as PACWAI_OPENCODE_CONFIG; it never parses
+	// the JSON or resolves credential placeholders. Empty means no provider
+	// configuration and preserves the legacy session behavior.
+	OpenCodeConfig string
 }
 
 // SessionRunner launches and tears down interactive session pods (see the
@@ -334,6 +342,9 @@ func buildSessionPod(req SessionRequest, ns, podName string, cfg SessionConfig) 
 	}
 	if req.Ref != "" {
 		env = append(env, corev1.EnvVar{Name: "PACWAI_GIT_REF", Value: req.Ref})
+	}
+	if req.OpenCodeConfig != "" {
+		env = append(env, corev1.EnvVar{Name: "PACWAI_OPENCODE_CONFIG", Value: req.OpenCodeConfig})
 	}
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{

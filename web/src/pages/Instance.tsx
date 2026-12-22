@@ -201,9 +201,10 @@ export default function InstancePage() {
         personalOverride={{}}
       />
       <p className="mt-2 text-[12px] text-zinc-400">
-        Instance-level AI gateway endpoints. The runner resolves the workspace default
-        first, then falls back to the instance default. Scope and personal key overrides
-        are available here; API keys are stored encrypted and shown once.
+        Instance-level AI gateway endpoints. Stage runs use the workspace default before
+        the instance default; interactive sessions resolve the nearest effective default
+        across instance, workspace, project and user scopes. Scope and personal key
+        overrides are available here; API keys are stored encrypted and never displayed.
       </p>
 
       <Modal isOpen={createUserOpen} onClose={() => setCreateUserOpen(false)} title="Create user">
