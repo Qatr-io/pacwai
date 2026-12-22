@@ -208,7 +208,8 @@ func TestHierarchicalProvidersRunUpgradesDatabaseAt0012(t *testing.T) {
 	seedProviderMigrationTenant(t, pool)
 
 	// Seed the actual 0012 write shape, including an instance default that the
-	// 0013 index rebuild must preserve. Run() must discover and apply only 0013.
+	// 0013 index rebuild must preserve. Run() must discover and apply 0013 and
+	// every later migration, including 0014_audit.
 	if _, err := pool.Exec(context.Background(), `
 		INSERT INTO model_provider
 			(id,workspace_id,name,slug,is_default,base_url,api_key_encrypted,created_by)
