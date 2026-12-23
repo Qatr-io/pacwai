@@ -14,6 +14,7 @@ package domain
 import (
 	"bytes"
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 
@@ -227,6 +228,62 @@ func TestProviderDiscoveryPGCredentialDecryption(t *testing.T) {
 	}
 	if plain != "" {
 		t.Errorf("keyless credential = %q, want empty", plain)
+	}
+}
+
+// TestProviderDiscoveryPGEmptyWinningOverrideBlobIsUnavailable pins the
+// discovery decryption boundary for the one credential state the effective view
+// cannot express: a winning, non-cleared override whose stored blob is an empty
+// (non-NULL) bytea. Such a row is neither a keyless definition nor a cleared
+// override — both of which legitimately yield ("", nil) — so it must fail closed
+// with ErrCredentialUnavailable. Reporting ("", nil) would let an empty
+// credential reach the outbound provider request as if it were configured.
+func TestProviderDiscoveryPGEmptyWinningOverrideBlobIsUnavailable(t *testing.T) {
+	svc, pool := newProviderPGService(t)
+	const winningKey = "discovery-empty-blob-winning-key"
+	p := pgCreateProvider(t, svc, pgTestUserAlice, models.ProviderScope{}, CreateModelProviderInput{
+		Name: "Discovery Empty Blob", Slug: "discovery-empty-blob", BaseURL: "https://discovery-empty-blob.example.com/v1",
+		ProviderType: models.ProviderTypeOpenAICompatible, APIKey: winningKey,
+	})
+	userScope := models.ProviderScope{OwnerUserID: providerScopeString(pgTestUserAlice)}
+	userContext := ProviderContext{UserID: pgTestUserAlice}
+
+	// Baseline: this exact winning override decrypts while it carries a real
+	// ciphertext, so the failure below is caused by the staged empty blob and
+	// not by the fixture or the scope merge.
+	if _, err := svc.UpsertModelProviderKeyOverride(context.Background(), p.ID, userScope, pgKey(winningKey), false); err != nil {
+		t.Fatalf("upsert winning user override: %v", err)
+	}
+	effective := pdpGetEffective(t, svc, p.ID, userContext)
+	plain, err := svc.DecryptModelProviderCredential(effective)
+	if err != nil {
+		t.Fatalf("decrypt winning override baseline: %v", err)
+	}
+	if plain != winningKey {
+		t.Fatalf("baseline winning credential = %q, want %q", plain, winningKey)
+	}
+
+	// Same row, same scope, same context — only the at-rest blob is now empty.
+	psxStageEmptyOverrideBlobAtRest(t, pool, p.ID)
+	effective = pdpGetEffective(t, svc, p.ID, userContext)
+	if effective.KeySource != "override" {
+		t.Fatalf("empty-blob effective key source = %q, want %q (the staged override must win)",
+			effective.KeySource, "override")
+	}
+	if len(effective.APIKeyEncrypted) != 0 {
+		t.Fatalf("empty-blob effective blob = %d bytes, want 0", len(effective.APIKeyEncrypted))
+	}
+
+	plain, err = svc.DecryptModelProviderCredential(effective)
+	if err == nil {
+		t.Fatalf("DecryptModelProviderCredential returned (%q, nil) for an empty winning override blob, want an ErrCredentialUnavailable error", plain)
+	}
+	if !errors.Is(err, ErrCredentialUnavailable) {
+		t.Errorf("DecryptModelProviderCredential error = %v (%T), want it to match ErrCredentialUnavailable", err, err)
+	}
+	var domainErr *org.Error
+	if errors.As(err, &domainErr) {
+		t.Errorf("empty winning override blob must not be a client domain error: %v", err)
 	}
 }
 

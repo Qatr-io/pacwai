@@ -10,6 +10,21 @@ import (
 	"github.com/Qatr-io/pacwai/internal/org"
 )
 
+func TestCredentialUnavailableErrorCanWrapDomainCauseWithoutExposingMessage(t *testing.T) {
+	cause := org.ErrConflictf("sensitive reservation expired")
+	err := credentialUnavailable(cause)
+	if got, want := err.Error(), ErrCredentialUnavailable.Error(); got != want {
+		t.Fatalf("Error() = %q, want fixed sentinel message %q", got, want)
+	}
+	if !errors.Is(err, ErrCredentialUnavailable) {
+		t.Fatal("wrapped credential error does not match ErrCredentialUnavailable")
+	}
+	var domainErr *org.Error
+	if !errors.As(err, &domainErr) {
+		t.Fatal("wrapped credential error lost its diagnostic *org.Error cause")
+	}
+}
+
 func TestResolveCredentialStateUsesWinningRawOverride(t *testing.T) {
 	userID := "usr_alice"
 	workspaceID := "wsp_alpha"
@@ -118,6 +133,7 @@ func TestResolveCredentialForProxyDistinguishesDecryptionFailures(t *testing.T) 
 		wantKey         string
 		wantKeyless     bool
 		wantError       bool
+		wantUnavailable bool
 		wantDomainError bool
 	}{
 		{
@@ -138,20 +154,23 @@ func TestResolveCredentialForProxyDistinguishesDecryptionFailures(t *testing.T) 
 			wantDomainError: true,
 		},
 		{
-			name:       "corrupt blob is infrastructure failure",
-			definition: models.ModelProvider{ID: "mp_corrupt", APIKeyEncrypted: []byte("not-a-gcm-blob")},
-			wantError:  true,
+			name:            "corrupt blob is infrastructure failure",
+			definition:      models.ModelProvider{ID: "mp_corrupt", APIKeyEncrypted: []byte("not-a-gcm-blob")},
+			wantError:       true,
+			wantUnavailable: true,
 		},
 		{
-			name:       "empty winning override is infrastructure failure",
-			definition: models.ModelProvider{ID: "mp_empty_override", APIKeyEncrypted: encrypted},
-			overrides:  []models.ModelProviderKeyOverride{{ProviderID: "mp_empty_override"}},
-			wantError:  true,
+			name:            "empty winning override is infrastructure failure",
+			definition:      models.ModelProvider{ID: "mp_empty_override", APIKeyEncrypted: encrypted},
+			overrides:       []models.ModelProviderKeyOverride{{ProviderID: "mp_empty_override"}},
+			wantError:       true,
+			wantUnavailable: true,
 		},
 		{
-			name:       "decrypted empty plaintext is corrupt",
-			definition: models.ModelProvider{ID: "mp_empty", APIKeyEncrypted: emptyEncrypted},
-			wantError:  true,
+			name:            "decrypted empty plaintext is corrupt",
+			definition:      models.ModelProvider{ID: "mp_empty", APIKeyEncrypted: emptyEncrypted},
+			wantError:       true,
+			wantUnavailable: true,
 		},
 	}
 
@@ -163,6 +182,11 @@ func TestResolveCredentialForProxyDistinguishesDecryptionFailures(t *testing.T) 
 			}
 			if key != tc.wantKey || keyless != tc.wantKeyless {
 				t.Errorf("credential = (%q, %t), want (%q, %t)", key, keyless, tc.wantKey, tc.wantKeyless)
+			}
+			// The explicit revocation stays a client domain conflict; every
+			// unreadable credential state is infrastructure, never both.
+			if got := errors.Is(err, ErrCredentialUnavailable); got != tc.wantUnavailable {
+				t.Errorf("errors.Is(err, ErrCredentialUnavailable) = %t, want %t (error: %v)", got, tc.wantUnavailable, err)
 			}
 			var domainErr *org.Error
 			if gotDomainError := errors.As(err, &domainErr); gotDomainError != tc.wantDomainError {
@@ -180,9 +204,115 @@ func TestResolveCredentialForProxyMissingEncryptionKeyIsInfrastructure(t *testin
 	if err == nil {
 		t.Fatal("resolveCredentialForProxy succeeded without an encryption key")
 	}
+	if !errors.Is(err, ErrCredentialUnavailable) {
+		t.Errorf("errors.Is(err, ErrCredentialUnavailable) = false, want true (error: %v)", err)
+	}
 	var domainErr *org.Error
 	if errors.As(err, &domainErr) {
 		t.Fatalf("missing encryption key must not be a client domain error: %v", err)
+	}
+}
+
+// TestResolveCredentialForDirectFailsClosedOnUnreadableCredential pins the
+// direct-start credential boundary. It differs from the proxy resolver on one
+// state only: a winning cleared override is a valid keyless start in direct
+// mode. Every other unreadable state — a corrupt blob, an empty non-cleared
+// override, a blob decrypting to empty plaintext and a missing instance
+// encryption key — is an infrastructure failure classified with
+// ErrCredentialUnavailable and never an *org.Error, so no error-mapping layer
+// can disguise a control-plane credential failure as a client 4xx. A refused
+// start also reports no credential and is never keyless.
+func TestResolveCredentialForDirectFailsClosedOnUnreadableCredential(t *testing.T) {
+	const secret = "direct-provider-secret"
+	encKey := mustCredentialTestKey(t)
+	keyed := &Service{encKey: encKey}
+	encrypted, err := crypto.Encrypt(encKey, secret)
+	if err != nil {
+		t.Fatalf("encrypt credential: %v", err)
+	}
+	emptyEncrypted, err := crypto.Encrypt(encKey, "")
+	if err != nil {
+		t.Fatalf("encrypt empty credential: %v", err)
+	}
+
+	tests := []struct {
+		name            string
+		svc             *Service
+		definition      models.ModelProvider
+		overrides       []models.ModelProviderKeyOverride
+		wantKey         string
+		wantKeyless     bool
+		wantError       bool
+		wantUnavailable bool
+		wantDomainError bool
+	}{
+		{
+			name:        "keyless definition starts keyless",
+			svc:         keyed,
+			definition:  models.ModelProvider{ID: "mp_direct_keyless"},
+			wantKeyless: true,
+		},
+		{
+			name:       "usable definition key decrypts",
+			svc:        keyed,
+			definition: models.ModelProvider{ID: "mp_direct_usable", APIKeyEncrypted: encrypted},
+			wantKey:    secret,
+		},
+		{
+			name:        "cleared winning override starts keyless and is not an infrastructure failure",
+			svc:         keyed,
+			definition:  models.ModelProvider{ID: "mp_direct_cleared", APIKeyEncrypted: encrypted},
+			overrides:   []models.ModelProviderKeyOverride{{ProviderID: "mp_direct_cleared", Cleared: true}},
+			wantKeyless: true,
+		},
+		{
+			name:            "corrupt definition blob is an infrastructure failure",
+			svc:             keyed,
+			definition:      models.ModelProvider{ID: "mp_direct_corrupt", APIKeyEncrypted: []byte("not-a-gcm-blob")},
+			wantError:       true,
+			wantUnavailable: true,
+		},
+		{
+			name:            "empty non-cleared winning override is an infrastructure failure",
+			svc:             keyed,
+			definition:      models.ModelProvider{ID: "mp_direct_empty_override", APIKeyEncrypted: encrypted},
+			overrides:       []models.ModelProviderKeyOverride{{ProviderID: "mp_direct_empty_override"}},
+			wantError:       true,
+			wantUnavailable: true,
+		},
+		{
+			name:            "encrypted empty plaintext is an infrastructure failure",
+			svc:             keyed,
+			definition:      models.ModelProvider{ID: "mp_direct_empty", APIKeyEncrypted: emptyEncrypted},
+			wantError:       true,
+			wantUnavailable: true,
+		},
+		{
+			name:            "missing encryption key is an infrastructure failure",
+			svc:             &Service{},
+			definition:      models.ModelProvider{ID: "mp_direct_missing_key", APIKeyEncrypted: encrypted},
+			wantError:       true,
+			wantUnavailable: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			key, keyless, err := tc.svc.resolveCredentialForDirect(tc.definition, tc.overrides, ProviderContext{UserID: "usr_alice"})
+			if (err != nil) != tc.wantError {
+				t.Fatalf("error = %v, wantError %t", err, tc.wantError)
+			}
+			if key != tc.wantKey || keyless != tc.wantKeyless {
+				t.Errorf("credential = (%q, %t), want (%q, %t)", key, keyless, tc.wantKey, tc.wantKeyless)
+			}
+			if got := errors.Is(err, ErrCredentialUnavailable); got != tc.wantUnavailable {
+				t.Errorf("errors.Is(err, ErrCredentialUnavailable) = %t, want %t (error: %v)", got, tc.wantUnavailable, err)
+			}
+			var domainErr *org.Error
+			if gotDomainError := errors.As(err, &domainErr); gotDomainError != tc.wantDomainError {
+				t.Errorf("domain error = %t, want %t (error: %v)", gotDomainError, tc.wantDomainError, err)
+			}
+		})
 	}
 }
 

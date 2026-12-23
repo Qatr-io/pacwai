@@ -792,27 +792,32 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 		}
 		proxyDefinition = definition
 	} else {
-		effectiveProvider, resolveErr := s.findDefaultModelProviderForContext(ctx, providerContext)
+		definition, overrides, resolveErr := s.findDefaultModelProviderDefinitionForContext(ctx, providerContext)
 		if resolveErr != nil {
 			return nil, resolveErr
 		}
-		if effectiveProvider == nil {
+		if definition == nil {
 			// No default provider in scope: refuse explicitly BEFORE the lease,
 			// the reservation and the runner — the session keeps its current
 			// status. A keyless definition or a cleared override is a valid
 			// configuration and never a refusal.
 			return nil, org.ErrConflictf("no default model provider in scope")
 		}
-		hasAPIKey := len(effectiveProvider.APIKeyEncrypted) > 0
-		openCodeConfig, err = buildOpenCodeConfig(&effectiveProvider.ModelProvider, hasAPIKey)
+		// Resolve the credential from the raw definition + override rows, never
+		// from the collapsed effective view: an unreadable winning credential
+		// fails closed here — before the lease, the reservation and the runner —
+		// with ErrCredentialUnavailable, and the session keeps its current
+		// status. A keyless definition or a cleared override is a valid keyless
+		// start and yields keyless=true.
+		directToken, keyless, credErr := s.resolveCredentialForDirect(*definition, overrides, providerContext)
+		if credErr != nil {
+			return nil, credErr
+		}
+		providerToken = directToken
+		hasAPIKey := !keyless
+		openCodeConfig, err = buildOpenCodeConfig(definition, hasAPIKey)
 		if err != nil {
 			return nil, fmt.Errorf("build OpenCode provider config: %w", err)
-		}
-		if hasAPIKey {
-			providerToken, err = crypto.Decrypt(s.encKey, effectiveProvider.APIKeyEncrypted)
-			if err != nil {
-				return nil, fmt.Errorf("decrypt effective model provider credential: %w", err)
-			}
 		}
 	}
 

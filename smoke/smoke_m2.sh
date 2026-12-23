@@ -33,9 +33,9 @@ echo "== S1: model providers =="
 # --- bootstrap ---
 curl -s -c "$A" -H "$J" -d '{"email":"ada@example.com","password":"password123","display_name":"Ada"}' $B/auth/register | grep -q '"org_role":"admin"' && ck y y "ada = instance admin" || ck y n "ada register"
 
-# --- instance provider create (key shown once) ---
+# --- instance provider create (write-only key; response is metadata only) ---
 R=$(curl -s -b "$A" -H "$J" -d '{"name":"Main Gateway","slug":"main-gw","base_url":"https://gw.example.com/v1","api_key":"sk-instance-1","is_default":true}' $B/instance/model-providers)
-echo "$R" | grep -q '"api_key":"sk-instance-1"' && ck y y "create instance provider: key returned once" || ck y n "create: $R"
+echo "$R" | grep -q '"api_key_set":true' && ! echo "$R" | grep -q 'sk-instance-1' && ck y y "create instance provider: key stored without plaintext" || ck y n "create: $R"
 echo "$R" | grep -q '"api_key_set":true' && ck y y "create: api_key_set true" || ck y n "api_key_set missing"
 echo "$R" | grep -q 'encrypted' && ck n n "encrypted blob leaked" || ck y y "no encrypted blob leaked"
 PID1=$(echo "$R" | grep -o '"id":"mp_[^"]*"' | head -1 | cut -d'"' -f4)
@@ -73,9 +73,9 @@ R=$(curl -s -b "$A" $B/instance/model-providers)
 echo "$R" | grep -q '"slug":"no-key"' && echo "$R" | grep -q '"api_key_set":false' && ck y y "keyless provider has no key metadata" || ck y n "keyless provider: $R"
 ck 422 "$(code -b "$A" -H "$J" -d '{"name":"X","slug":"cred-url","base_url":"https://user:pass@gw.example.com","api_key":"k"}' $B/instance/model-providers)" "base_url with credentials rejected"
 
-# --- rotation returns new key once ---
+# --- rotation stores a new key without returning it ---
 R=$(curl -s -b "$A" -H "$J" -d '{"api_key":"sk-rotated-9"}' -X PATCH $B/model-providers/$PID1)
-echo "$R" | grep -q '"api_key":"sk-rotated-9"' && ck y y "rotation returns new key once" || ck y n "rotation: $R"
+echo "$R" | grep -q '"api_key_set":true' && ! echo "$R" | grep -q 'sk-rotated-9' && ck y y "rotation stores key without plaintext" || ck y n "rotation: $R"
 
 # --- workspaces + ws-scope provider + isolation ---
 curl -s -b "$A" -H "$J" -d '{"slug":"acme","name":"Acme"}' $B/instance/workspaces >/dev/null
@@ -146,8 +146,8 @@ ck 403 "$(code -b "$BO" $B/workspaces/acme/repos)" "non-admin repo list 403"
 ck 403 "$(code -b "$BO" -H "$J" -d '{"provider":"gitea","base_url":"https://git.example.com","owner":"o","name":"n","token":"t"}' $B/workspaces/acme/repos)" "non-admin repo create 403"
 ck 404 "$(code -b "$CA" $B/repos/$RID)" "cross-ws repo get 404 (other-ws member)"
 
-# anchored-route authz: members read, only ws admins mutate
-ck 200 "$(code -b "$BO" $B/repos/$RID)" "same-ws member repo get 200 (read)"
+# anchored-route authz: the workspace registry is admin-only, including GET
+ck 403 "$(code -b "$BO" $B/repos/$RID)" "same-ws member repo get 403 (registry admin-only)"
 ck 403 "$(code -b "$BO" -H "$J" -d '{"base_url":"https://evil.example.com"}' -X PATCH $B/repos/$RID)" "non-admin repo patch 403"
 ck 403 "$(code -b "$BO" -X DELETE $B/repos/$RID)" "non-admin repo delete 403"
 
@@ -231,7 +231,7 @@ echo "$ROW" | grep -q '"api_key_set":false' && echo "$ROW" | grep -q '"key_sourc
 
 # A personal override is nearer than the project cleared override for Bob.
 R=$(curl -s -b "$BO" -H "$J" -d '{"api_key":"sk-bob-project"}' -X PUT "$B/me/model-providers/$PID1/key-override?project_id=$PRJID")
-echo "$R" | grep -q '"api_key":"sk-bob-project"' && ck y y "personal project-context override returned once" || ck y n "personal override: $R"
+echo "$R" | grep -q '"api_key_set":true' && ! echo "$R" | grep -q 'sk-bob-project' && ck y y "personal project-context override stored without plaintext" || ck y n "personal override: $R"
 R=$(curl -s -b "$BO" $B/projects/$PRJID/model-providers/effective)
 ROW=$(echo "$R" | grep -o '"id":"'$PID1'"[^}]*}')
 echo "$ROW" | grep -q '"api_key_set":true' && echo "$ROW" | grep -q '"key_source":"override"' && ck y y "user override wins over project cleared" || ck y n "user priority: $ROW"
@@ -253,7 +253,7 @@ echo "$ROW" | grep -q '"api_key_set":true' && echo "$ROW" | grep -q '"key_source
 # The personal workspace context is equivalent to the project context for UI
 # overrides on workspace pages.
 R=$(curl -s -b "$BO" -H "$J" -d '{"api_key":"sk-bob-workspace"}' -X PUT "$B/me/model-providers/$PID1/key-override?workspace=acme")
-echo "$R" | grep -q '"api_key":"sk-bob-workspace"' && ck y y "personal workspace-context override" || ck y n "personal workspace override: $R"
+echo "$R" | grep -q '"api_key_set":true' && ! echo "$R" | grep -q 'sk-bob-workspace' && ck y y "personal workspace-context override stored without plaintext" || ck y n "personal workspace override: $R"
 R=$(curl -s -b "$BO" $B/workspaces/acme/model-providers/effective)
 ROW=$(echo "$R" | grep -o '"id":"'$PID1'"[^}]*}')
 echo "$ROW" | grep -q '"key_source":"override"' && ck y y "workspace personal override is effective" || ck y n "workspace personal resolution: $ROW"

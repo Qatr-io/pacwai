@@ -382,6 +382,12 @@ Follow-ups de revue S5-c1 (backlog, horodatés) :
   (overlap/timeout), provider mock (parité interface), AES-GCM
   roundtrip + clé jamais dans les réponses.
 - Playwright : timeline seed, file approvals, page repos, page providers.
+- **Validation 2026-12-23** : smoke complet exécuté : instance locale fraîche,
+  PostgreSQL jetable `pacwai_smoke`, runner mock et scheduler à 1 s —
+  **391 assertions, 0 échec**. Les assertions provider ont été alignées sur
+  le contrat « aucune clé provider en clair dans les réponses » et le registre
+  Git admin-only. Cela ne valide pas les matrices IDE/PTY/PVC réelles listées
+  ci-dessus ni le delivery Gitea réel.
 
 ### S10 — Web IDE & terminal (sessions, pattern GitSeed)
 

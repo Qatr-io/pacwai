@@ -145,8 +145,19 @@ func writeErr(w http.ResponseWriter, err error) {
 			status, code = http.StatusUnprocessableEntity, "invalid"
 		}
 	}
+	// Credential unavailability is infrastructure, not a client or database
+	// error. Its sentinel classification wins over every mapping above, and the
+	// response and the log carry only the fixed generic message — never the
+	// wrapped cause, which can carry credential material.
+	credentialUnavailable := errors.Is(err, domain.ErrCredentialUnavailable)
+	if credentialUnavailable {
+		code, status = "unavailable", http.StatusServiceUnavailable
+	}
 	message := err.Error()
 	switch {
+	case credentialUnavailable:
+		slog.Error("model provider credential unavailable")
+		message = domain.ErrCredentialUnavailable.Error()
 	case status == http.StatusInternalServerError:
 		// Unexpected error: log the details server-side and return a
 		// generic message (raw errors can carry SQL / constraint names).

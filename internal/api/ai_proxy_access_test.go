@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/Qatr-io/pacwai/internal/auth"
+	"github.com/Qatr-io/pacwai/internal/domain"
 	"github.com/Qatr-io/pacwai/internal/org"
 )
 
@@ -55,14 +57,15 @@ func TestRequireAIProxyResolvesStateBeforeHandler(t *testing.T) {
 	}
 }
 
-func TestRequireAIProxyLogsRefusalWithoutCredential(t *testing.T) {
+func assertAIProxyRefusal(t *testing.T, cause error, wantStatus int, wantLog string, forbidden ...string) {
+	t.Helper()
 	var logs bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	defer slog.SetDefault(previous)
 
 	h := &Handler{aiProxyResolver: func(_ *http.Request, _ string) (*aiProxyUpstreamState, error) {
-		return nil, org.ErrConflictf("reservation expired")
+		return nil, cause
 	}}
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/ai-proxy/messages?token=must-not-be-logged", nil)
 	req.Header.Set("Authorization", "Bearer "+aiProxyAccessTestToken)
@@ -71,15 +74,47 @@ func TestRequireAIProxyLogsRefusalWithoutCredential(t *testing.T) {
 		t.Fatal("handler must not be called after a refused resolution")
 	})).ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("status = %d, want 401", rec.Code)
+	if rec.Code != wantStatus {
+		t.Fatalf("status = %d, want %d", rec.Code, wantStatus)
 	}
-	if got := logs.String(); strings.Contains(got, aiProxyAccessTestToken) || strings.Contains(got, "must-not-be-logged") {
-		t.Fatalf("authorization log contains a credential or query: %q", got)
+	logged := logs.String()
+	if logged == "" {
+		t.Fatal("refused resolution was not logged")
 	}
-	if !strings.Contains(logs.String(), "reservation expired") {
-		t.Fatalf("authorization log does not contain the resolver error: %q", logs.String())
+	if wantLog != "" && !strings.Contains(logged, wantLog) {
+		t.Fatalf("authorization log does not contain the resolver error: %q", logged)
 	}
+	for _, marker := range append([]string{aiProxyAccessTestToken, "must-not-be-logged"}, forbidden...) {
+		if strings.Contains(logged, marker) {
+			t.Errorf("authorization log leaked credential material %q: %q", marker, logged)
+		}
+	}
+	if strings.Contains(rec.Body.String(), cause.Error()) {
+		t.Errorf("authorization response leaked resolver error: %q", rec.Body.String())
+	}
+}
+
+func TestRequireAIProxyLogsRefusalWithoutCredential(t *testing.T) {
+	assertAIProxyRefusal(t, org.ErrConflictf("reservation expired"), http.StatusUnauthorized, "reservation expired")
+
+	const plaintextMarker = "proxy-plaintext-provider-credential-marker"
+	credentialCause := fmt.Errorf(
+		"resolve credential: %w; plaintext=%s",
+		domain.ErrCredentialUnavailable,
+		plaintextMarker,
+	)
+	assertAIProxyRefusal(t, credentialCause, http.StatusServiceUnavailable, "", plaintextMarker, credentialCause.Error())
+
+	mixedCause := fmt.Errorf(
+		"resolve credential: %w; authorization: %w",
+		org.ErrConflictf("reservation expired"),
+		domain.ErrCredentialUnavailable,
+	)
+	var domainErr *org.Error
+	if !errors.As(mixedCause, &domainErr) {
+		t.Fatal("mixed credential fixture does not contain an *org.Error")
+	}
+	assertAIProxyRefusal(t, mixedCause, http.StatusServiceUnavailable, "", mixedCause.Error())
 }
 
 func TestRequireAIProxyFailsClosed(t *testing.T) {

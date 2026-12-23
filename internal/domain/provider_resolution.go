@@ -7,7 +7,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/Qatr-io/pacwai/internal/crypto"
 	"github.com/Qatr-io/pacwai/internal/models"
 	"github.com/Qatr-io/pacwai/internal/org"
 )
@@ -85,9 +84,8 @@ func (s *Service) loadModelProviderOverrides(ctx context.Context, ids []string) 
 }
 
 // loadEffectiveModelProvider merges one already-visible definition with only
-// its own overrides through newEffectiveModelProvider. Both targeted read
-// paths (the session default lookup and model discovery) share it, so a
-// targeted result can never drift from ListEffectiveModelProviders.
+// its own overrides through newEffectiveModelProvider. It backs targeted model
+// discovery reads, so their result cannot drift from ListEffectiveModelProviders.
 func (s *Service) loadEffectiveModelProvider(ctx context.Context, p *models.ModelProvider, context ProviderContext) (*models.EffectiveModelProvider, error) {
 	overrides, err := s.loadModelProviderOverrides(ctx, []string{p.ID})
 	if err != nil {
@@ -98,8 +96,9 @@ func (s *Service) loadEffectiveModelProvider(ctx context.Context, p *models.Mode
 }
 
 // findDefaultModelProviderDefinitionForContext performs the targeted default
-// lookup without collapsing raw key rows. Proxy startup needs the definition
-// and every override so it can distinguish keyless, cleared and corrupt state.
+// lookup without collapsing raw key rows. Both direct and proxy session startup
+// need the definition and every override to distinguish keyless, cleared and
+// corrupt state.
 func (s *Service) findDefaultModelProviderDefinitionForContext(ctx context.Context, context ProviderContext) (*models.ModelProvider, []models.ModelProviderKeyOverride, error) {
 	if err := s.validateProviderContext(ctx, context); err != nil {
 		return nil, nil, err
@@ -122,11 +121,11 @@ func (s *Service) findDefaultModelProviderDefinitionForContext(ctx context.Conte
 	return p, overrides[p.ID], nil
 }
 
-// findDefaultModelProviderForContext performs the targeted default lookup used
-// by direct session startup. It returns (nil, nil) when no default is visible,
-// which lets StartAgentSession refuse the start explicitly instead of falling
-// back to any other credential source. The raw helper is shared with proxy
-// mode so default selection cannot drift between the two paths.
+// findDefaultModelProviderForContext performs the targeted default lookup and
+// effective-view projection for callers that need provider metadata. It returns
+// (nil, nil) when no default is visible. Session startup uses the raw-definition
+// helper directly in both modes so it can distinguish keyless, cleared and
+// corrupt credentials without falling back to another credential source.
 func (s *Service) findDefaultModelProviderForContext(ctx context.Context, context ProviderContext) (*models.EffectiveModelProvider, error) {
 	p, overrides, err := s.findDefaultModelProviderDefinitionForContext(ctx, context)
 	if err != nil || p == nil {
@@ -138,9 +137,14 @@ func (s *Service) findDefaultModelProviderForContext(ctx context.Context, contex
 }
 
 // DecryptModelProviderCredential returns the plaintext credential of an
-// already resolved effective provider: "", nil when the effective view holds no
-// key (keyless definition or a cleared override, both valid configurations),
-// and the decryption of the winning encrypted blob otherwise.
+// already resolved effective provider. "", nil when the effective view holds no
+// key — a keyless definition or a cleared override, both KeySource "none" and
+// both valid configurations — and the decryption of the winning encrypted blob
+// otherwise. A winning, non-cleared override (KeySource "override") whose blob
+// is empty is corrupt, not keyless: it fails closed with ErrCredentialUnavailable
+// rather than reporting an empty credential that would reach the outbound
+// provider as if it were configured. An encrypted blob that decrypts to empty
+// plaintext is equally corrupt and fails closed in the shared helper.
 //
 // Backend-only. The result feeds the outbound provider request or the session
 // container and must never be written to a response, a log or a catalog;
@@ -152,11 +156,20 @@ func (s *Service) DecryptModelProviderCredential(effective *models.EffectiveMode
 		return "", org.ErrInvalidf("effective model provider is required")
 	}
 	if len(effective.APIKeyEncrypted) == 0 {
+		// A winning, non-cleared override with an empty blob is corrupt, not a
+		// keyless credential. Genuine keyless and cleared rows have KeySource
+		// "none" and stay ("", nil).
+		if effective.KeySource == "override" {
+			return "", credentialUnavailablef("the winning model-provider credential blob is empty")
+		}
 		return "", nil
 	}
-	plain, err := crypto.Decrypt(s.encKey, effective.APIKeyEncrypted)
+	plain, err := s.decryptModelProviderCredential(effective.APIKeyEncrypted)
 	if err != nil {
-		return "", fmt.Errorf("decrypt effective model provider credential: %w", err)
+		// Classify the failure with ErrCredentialUnavailable. The historical
+		// decrypt prefix wraps it from the OUTSIDE, because Error() returns the
+		// fixed sentinel message, not the cause.
+		return "", fmt.Errorf("decrypt effective model provider credential: %w", credentialUnavailable(err))
 	}
 	return plain, nil
 }

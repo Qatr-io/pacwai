@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/Qatr-io/pacwai/internal/domain"
 	"github.com/Qatr-io/pacwai/internal/org"
 )
 
@@ -63,9 +64,16 @@ func (h *Handler) requireAIProxy(next http.Handler) http.Handler {
 			if r.URL != nil {
 				path = r.URL.Path
 			}
-			slog.Warn("AI proxy authorization refused", "path", path, "err", err)
+			credentialUnavailable := errors.Is(err, domain.ErrCredentialUnavailable)
+			if credentialUnavailable {
+				// A credential error can wrap a sensitive decryption cause. Keep
+				// the refusal observable without serializing that cause.
+				slog.Warn("AI proxy authorization refused", "path", path)
+			} else {
+				slog.Warn("AI proxy authorization refused", "path", path, "err", err)
+			}
 			var domainErr *org.Error
-			if err != nil && errors.As(err, &domainErr) {
+			if !credentialUnavailable && errors.As(err, &domainErr) {
 				// Domain refusals are authorization outcomes; do not reveal
 				// whether a session, reservation, policy or credential exists.
 				writeAIProxyUnauthorized(w)
