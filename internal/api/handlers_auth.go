@@ -158,39 +158,19 @@ func (h *Handler) Me(w http.ResponseWriter, r *http.Request) {
 
 // ---------- PATs (personal domain) ----------
 
-type patReq struct {
-	Name          string `json:"name"`
-	ExpiresInDays int    `json:"expires_in_days"` // 0 = never
-}
+// patCreationDisabledMessage is the stable message of the PAT-creation stub
+// (contractually pinned by the API tests).
+const patCreationDisabledMessage = "PAT creation is disabled; existing tokens remain valid and provisioning is handled out of band"
 
-// CreatePat mints a personal access token (returned once).
-func (h *Handler) CreatePat(w http.ResponseWriter, r *http.Request) {
-	u, _ := actorUser(r)
-	var req patReq
-	if err := decodeJSON(r, &req); err != nil {
-		writeErr(w, err)
-		return
-	}
-	req.Name = strings.TrimSpace(req.Name)
-	if req.Name == "" || len(req.Name) > 80 {
-		writeErr(w, org.ErrInvalidf("name must be 1-80 characters"))
-		return
-	}
-	if req.ExpiresInDays < 0 || req.ExpiresInDays > 3650 {
-		writeErr(w, org.ErrInvalidf("expires_in_days must be 0-3650"))
-		return
-	}
-	var exp *time.Time
-	if req.ExpiresInDays > 0 {
-		t := time.Now().AddDate(0, 0, req.ExpiresInDays)
-		exp = &t
-	}
-	p, err := h.svc.CreatePAT(r.Context(), u.ID, req.Name, exp)
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	writeJSON(w, http.StatusCreated, p) // p.Token set once
+// CreatePat is a 409-only stub: PAT creation is disabled in the MVP. The
+// route is kept so the endpoint keeps answering, but the refusal happens
+// BEFORE any body decoding or validation — a valid, empty, malformed or
+// unknown-field body all get the same conflict, no pat row is inserted, and
+// no token is generated or returned. New PATs will be provisioned out of
+// band; existing tokens keep authenticating and remain listable (ListPats)
+// and revocable (DeletePat).
+func (h *Handler) CreatePat(w http.ResponseWriter, _ *http.Request) {
+	writeErr(w, org.ErrConflictf("%s", patCreationDisabledMessage))
 }
 
 // ListPats lists the actor's tokens.

@@ -96,7 +96,7 @@
         <tr><td class="mono">seed</td><td>The SDLC work unit: title, body, specification, acceptance criteria, a task list, a resolved policy definition and a state machine.</td></tr>
         <tr><td class="mono">task</td><td>A checklist item on a seed (<span class="mono">todo / doing / done</span>), optionally owned by an agent.</td></tr>
         <tr><td class="mono">routine</td><td>A scheduled (cron) or on-demand agent run; each run plants a seed. M1 stores them, the scheduler executes from M2.</td></tr>
-        <tr><td class="mono">PAT</td><td>A personal access token (<span class="mono">pac_…</span>): shown once, stored as a SHA-256 hash, optional expiry.</td></tr>
+        <tr><td class="mono">PAT</td><td>A personal access token (<span class="mono">pac_…</span>): write-only — stored as a SHA-256 hash, never returned by the API, optional expiry. New PAT creation through the API is disabled; existing tokens stay valid and revocable, and provisioning is handled out of band.</td></tr>
       </table>
       <h3>Seed states (M1)</h3>
       <p>
@@ -188,7 +188,11 @@ curl -s localhost:8080/api/v1/instance/workspaces -d '{"slug": "acme", "name": "
         <li><strong>Sessions:</strong> <span class="mono">POST /auth/login</span> sets a stateless JWT
         cookie (HS256, signed by <span class="mono">PACWAI_SECRET_KEY</span>).</li>
         <li><strong>PATs:</strong> <span class="mono">Authorization: Bearer pac_…</span>. Tokens are
-        returned once at creation and stored as a SHA-256 hash.</li>
+        write-only: stored as a SHA-256 hash and never returned by the API. Creating a new PAT
+        through the API is disabled (<span class="mono">POST /pats</span> answers
+        <span class="mono">409</span> with a stable message); existing tokens remain valid for
+        authentication and can be listed (metadata only) and revoked. Provisioning new tokens is
+        handled out of band.</li>
       </ul>
       <h3>Error semantics</h3>
       <table>
@@ -204,7 +208,7 @@ curl -s localhost:8080/api/v1/instance/workspaces -d '{"slug": "acme", "name": "
 GET    /api/v1/healthz                      # liveness/readiness (DB ping)
 POST   /api/v1/auth/register | login | logout
 GET    /api/v1/me                           # + /me/agents, /me/skills (personal)
-GET    /api/v1/pats · POST · DELETE
+GET    /api/v1/pats · DELETE            # POST disabled: 409 (provisioning out of band)
 GET    /api/v1/workspaces                   # my workspaces
 # instance admin
 GET/POST  /api/v1/instance/workspaces
@@ -278,9 +282,12 @@ helm install pacwai ./deploy/helm/pacwai -n pacwai --create-namespace \
         <li>Passwords: argon2id.</li>
         <li>Sessions: stateless JWT (HS256) signed by <span class="mono">PACWAI_SECRET_KEY</span> — no
         server-side session store; the key is the trust anchor.</li>
-        <li>PATs: 256-bit random, shown once, stored as SHA-256 hash, optional expiry.</li>
-        <li>From M2: AI provider keys and repo tokens encrypted at rest with AES-256-GCM, never logged,
-        never returned after creation.</li>
+        <li>PATs: 256-bit random, write-only — stored as a SHA-256 hash and never returned;
+        new PAT creation via the API is disabled, existing tokens stay valid and revocable,
+        provisioning is out of band.</li>
+        <li>From M2: AI provider keys, Git credentials and repo tokens are encrypted at rest with
+        AES-256-GCM, never logged and never returned — the write request carries the plaintext,
+        the response carries metadata only (no <span class="mono">token</span> key).</li>
       </ul>
       <h3>Agent sandboxing (M2)</h3>
       <ul>

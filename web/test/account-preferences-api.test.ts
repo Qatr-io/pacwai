@@ -14,11 +14,9 @@
  * @types/node. Only the network boundary is stubbed (globalThis.fetch);
  * everything else exercises the real `web/src/api.ts` module.
  *
- * CONTRACT SOURCE OF TRUTH (read from the Go handlers, not guessed)
- *   internal/api/router.go             PATCH /api/v1/me; /me/secrets GET|POST|DELETE /{kind}
- *   internal/api/handlers_sessions.go  PatchMyPreferences -> {user}; secrets -> {secrets} / {secret,token} / 204
- *   internal/domain/sessions.go        validatePreferredAgent: only "opencode" reaches the pod
- *   internal/models/models.go          User.PreferredAgent json "preferred_agent"; UserSecret metadata only
+ * CONTRACT SOURCE OF TRUTH
+ *   /tmp/opencode/pacwai-write-only-spec.md — personal Git credentials remain
+ *   write-only: token in the create request, metadata-only {secret} response.
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -67,6 +65,13 @@ const json = (status: number, payload: unknown) =>
     status,
     headers: { 'Content-Type': 'application/json' },
   })
+
+function assertExactKeys(value: unknown, expected: string[], label: string): void {
+  assert.equal(typeof value, 'object', `${label} must be an object`)
+  assert.ok(value !== null && !Array.isArray(value), `${label} must be a plain object`)
+  const record = value as Record<string, unknown>
+  assert.deepEqual(Object.keys(record).sort(), [...expected].sort(), `${label} has the wrong top-level keys`)
+}
 
 /** Mirrors internal/models.User on the wire (preferred_agent included). */
 function userRow(over: Record<string, unknown> = {}) {
@@ -167,19 +172,25 @@ test('secrets.list GETs /me/secrets and unwraps the Git-only list', async () => 
   )
 })
 
-test('secrets.create POSTs kind+token and unwraps {secret, token}', async () => {
+test('secrets.create keeps the token in the request and returns metadata-only {secret}', async () => {
+  const token = 'personal-git-credential-never-returned'
+  const secret = secretRow('git')
+
   await withFetch(
-    () => json(201, { secret: secretRow('git'), token: 'glpat-once' }),
+    () => json(201, { secret }),
     (calls) => {
       return api.secrets
-        .create({ kind: 'git', token: 'glpat-once' })
-        .then((res: { secret: { kind: SecretKind }; token: string }) => {
+        .create({ kind: 'git', token })
+        .then((res: { secret: { kind: SecretKind } }) => {
           assert.equal(calls.length, 1)
           assert.equal(calls[0].method, 'POST')
           assert.equal(calls[0].url, '/api/v1/me/secrets')
-          assert.deepEqual(calls[0].body, { kind: 'git', token: 'glpat-once' })
+          assert.deepEqual(calls[0].body, { kind: 'git', token })
+          assertExactKeys(res, ['secret'], 'secrets.create response')
+          assert.deepEqual(res, { secret })
           assert.equal(res.secret.kind, 'git')
-          assert.equal(res.token, 'glpat-once')
+          assert.ok(!('token' in res), 'secrets.create response must not contain token')
+          assert.ok(!JSON.stringify(res).includes(token), 'secrets.create response must not contain plaintext')
         })
     },
   )
@@ -221,7 +232,7 @@ test('secrets calls never put the token in the request url', async () => {
   await withFetch(
     (call) => {
       if (call.method === 'POST' && call.url === '/api/v1/me/secrets') {
-        return json(201, { secret: secretRow('git'), token })
+        return json(201, { secret: secretRow('git') })
       }
       if (call.method === 'DELETE' && call.url === '/api/v1/me/secrets/git') {
         return new Response(null, { status: 204 })

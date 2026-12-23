@@ -13,8 +13,10 @@ const (
 	patBytes  = 32
 )
 
-// GeneratePAT returns the plaintext token (returned once) and its sha256
-// hash (stored).
+// GeneratePAT returns a fresh plaintext token and its sha256 hash (the only
+// value ever stored in pat.token_hash). It is retained as a pure primitive
+// for future out-of-band PAT provisioning: no production handler currently
+// calls it (the API PAT-creation route is a 409 stub).
 func GeneratePAT() (plaintext, hash string, err error) {
 	b := make([]byte, patBytes)
 	if _, err := rand.Read(b); err != nil {

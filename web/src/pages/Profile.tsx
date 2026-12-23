@@ -2,29 +2,12 @@ import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button, Card } from '@heroui/react'
 import { Modal } from '../components/Modal'
-import { BookOpen, Bot, Check, Copy, Cpu, KeyRound, Plus, Save, Trash2 } from 'lucide-react'
-import { api, type Pat } from '../api'
+import { BookOpen, Bot, Cpu, KeyRound, Plus, Save, Trash2 } from 'lucide-react'
+import { api } from '../api'
 import { useMe } from '../lib/hooks'
 import { ErrorBanner, Field, Spinner } from '../components/ui'
 import { PersonalCredentials } from '../components/PersonalCredentials'
 import { ProvidersSection } from '../components/Providers'
-
-function CopyButton({ text }: { text: string }) {
-  const [copied, setCopied] = useState(false)
-  return (
-    <button
-      aria-label="Copy"
-      className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/60"
-      onClick={() => {
-        navigator.clipboard.writeText(text)
-        setCopied(true)
-        setTimeout(() => setCopied(false), 1500)
-      }}
-    >
-      {copied ? <Check size={14} className="text-teal-600" /> : <Copy size={14} />}
-    </button>
-  )
-}
 
 export default function ProfilePage() {
   const { user } = useMe()
@@ -34,24 +17,6 @@ export default function ProfilePage() {
     queryFn: api.pats.list,
   })
 
-  const [createOpen, setCreateOpen] = useState(false)
-  const [name, setName] = useState('')
-  const [days, setDays] = useState(90)
-  const [err, setErr] = useState('')
-  const [fresh, setFresh] = useState<Pat | null>(null)
-
-  const create = useMutation({
-    mutationFn: () => api.pats.create({ name, expires_in_days: days }),
-    onSuccess: (p) => {
-      qc.invalidateQueries({ queryKey: ['pats'] })
-      setCreateOpen(false)
-      setFresh(p)
-      setName('')
-      setDays(90)
-      setErr('')
-    },
-    onError: (e) => setErr(e instanceof Error ? e.message : 'Request failed'),
-  })
   const del = useMutation({
     mutationFn: (id: string) => api.pats.delete(id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['pats'] }),
@@ -209,13 +174,14 @@ export default function ProfilePage() {
 
       <PersonalCredentials />
 
-      <div className="mb-3 flex items-center justify-between">
+      <div className="mb-3">
         <h2 className="flex items-center gap-2 text-[15px] font-semibold">
           <KeyRound size={15} /> Personal access tokens
         </h2>
-        <Button size="sm" onPress={() => setCreateOpen(true)}>
-          <Plus size={14} /> New token
-        </Button>
+        <p className="mt-1 text-[12.5px] text-zinc-500">
+          New API/CLI PAT creation is disabled in the MVP. Existing PATs remain valid and can be
+          listed or revoked here; new PATs are provisioned out of band.
+        </p>
       </div>
 
       {isPending ? (
@@ -349,29 +315,6 @@ export default function ProfilePage() {
         sets a personal override. Keys are stored encrypted and never returned or displayed.
       </p>
 
-      <Modal isOpen={createOpen} onClose={() => setCreateOpen(false)} title="New personal access token">
-        <ErrorBanner message={err} />
-        <div className="mt-4 space-y-4">
-          <Field label="Name">
-            <input className="pw-input" value={name} onChange={(e) => setName(e.target.value)} placeholder="ci-runner" />
-          </Field>
-          <Field label="Expiration">
-            <select className="pw-input" value={days} onChange={(e) => setDays(Number(e.target.value))}>
-              <option value={0}>Never</option>
-              <option value={30}>30 days</option>
-              <option value={90}>90 days</option>
-              <option value={365}>1 year</option>
-            </select>
-          </Field>
-          <div className="flex justify-end gap-2 pt-1">
-            <Button variant="secondary" size="sm" onPress={() => setCreateOpen(false)}>Cancel</Button>
-            <Button size="sm" isPending={create.isPending} onPress={() => create.mutate()}>
-              Create
-            </Button>
-          </div>
-        </div>
-      </Modal>
-
       <Modal isOpen={agentOpen} onClose={() => setAgentOpen(false)} title="New personal agent">
         <ErrorBanner message={aErr} />
         <div className="mt-4 space-y-4">
@@ -420,20 +363,6 @@ export default function ProfilePage() {
         </div>
       </Modal>
 
-      <Modal isOpen={!!fresh} onClose={() => setFresh(null)} title="Token created">
-        <p className="text-sm text-zinc-600 dark:text-zinc-400">
-          Copy this token now — it will not be shown again.
-        </p>
-        <div className="mt-4 flex items-center gap-2">
-          <code className="flex-1 truncate rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2.5 font-mono text-[12.5px] dark:border-zinc-700 dark:bg-zinc-950">
-            {fresh?.token}
-          </code>
-          {fresh && <CopyButton text={fresh.token ?? ''} />}
-        </div>
-        <div className="mt-5 flex justify-end">
-          <Button size="sm" onPress={() => setFresh(null)}>Done</Button>
-        </div>
-      </Modal>
     </div>
   )
 }

@@ -20,6 +20,8 @@ jobs:
         run: npm ci --no-fund --no-audit
       - name: typecheck
         run: npx tsc --noEmit
+      - name: typecheck write-only client contracts
+        run: npm run typecheck:write-only
       - name: test API clients
         run: node --test test/*.test.ts
       # Outputs to ../internal/console/dist (embedded by the Go binary).

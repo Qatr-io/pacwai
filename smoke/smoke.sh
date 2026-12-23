@@ -6,6 +6,10 @@
 # The target instance must run with PACWAI_OPEN_REGISTER=true for the
 # self-registration steps (the compose dev stack does). Against a fresh
 # database the first registered user becomes the instance admin.
+#
+# PATs are write-only: POST /pats is a disabled-creation 409 stub here. The
+# Bearer/revocation lifecycle is skipped in this script (no DB fixture to
+# stage an existing PAT) — see the note at step 15.
 set -u
 B="${1:-http://127.0.0.1:8080}/api/v1"
 J='Content-Type: application/json'
@@ -65,18 +69,28 @@ echo "$(curl -s -b /tmp/jar2 $B/me)" | grep -q "backend" && ck y y "bob /me incl
 # 13. last workspace-admin demotion -> 422
 ck 422 "$(code -b /tmp/jar1 -X PATCH -H "$J" -d '{"role":"member"}' $B/workspaces/acme/members/$(curl -s -b /tmp/jar1 $B/workspaces/acme/members | grep -o '"user_id":"usr_[^"]*"' | head -1 | cut -d'"' -f4))" "last ws admin demotion -> 422"
 
-# 14. PAT: mint, use via Bearer, scope
+# 14. PAT creation is DISABLED (write-only slice): the authenticated POST
+# /pats is a 409-only stub — stable code + message, no token material, and
+# no pat row inserted. An unauthenticated call is 401, never the 409 stub.
+ck 409 "$(code -b /tmp/jar1 -H "$J" -d '{"name":"ci","expires_in_days":30}' $B/pats)" "PAT create disabled -> 409"
 R=$(curl -s -b /tmp/jar1 -H "$J" -d '{"name":"ci","expires_in_days":30}' $B/pats)
-TOK=$(echo "$R" | grep -o '"token":"pac_[^"]*"' | cut -d'"' -f4)
-[ -n "$TOK" ] && ck y y "PAT minted" || ck y n "PAT minted: $R"
-ck 200 "$(code -H "Authorization: Bearer $TOK" $B/me)" "PAT bearer /me"
-ck 200 "$(code -H "Authorization: Bearer $TOK" $B/workspaces/acme)" "PAT scoped route (path-anchored ws)"
-ck 200 "$(code -H "Authorization: Bearer $TOK" $B/workspaces/in-house)" "instance admin PAT sees all workspaces (200)"
+echo "$R" | grep -q '"code":"conflict"' \
+  && ck y y "PAT 409 carries code conflict" || ck y n "PAT 409 code: $R"
+echo "$R" | grep -q 'PAT creation is disabled; existing tokens remain valid and provisioning is handled out of band' \
+  && ck y y "PAT 409 carries the stable message" || ck y n "PAT 409 message: $R"
+echo "$R" | grep -q '"token"' && ck n n "PAT 409 returns a token key" || ck y y "PAT 409 returns no token key"
+echo "$R" | grep -q 'pac_' && ck n n "PAT 409 returns token material" || ck y y "PAT 409 returns no token material"
+ck 401 "$(code -H "$J" -d '{"name":"ci"}' $B/pats)" "unauthenticated PAT create -> 401 (not 409)"
 
-# 15. PAT revoke
-PATID=$(curl -s -b /tmp/jar1 $B/pats | grep -o '"id":"pat_[^"]*"' | head -1 | cut -d'"' -f4)
-ck 200 "$(code -b /tmp/jar1 -X DELETE $B/pats/$PATID)" "revoke PAT"
-ck 401 "$(code -H "Authorization: Bearer $TOK" $B/me)" "revoked PAT rejected"
+# 15. Bearer PAT + revocation lifecycle: SKIP — this script has no database
+# fixture, so it cannot stage an existing PAT (the API no longer mints one).
+# Coverage lives in the Go tests (LookupPAT / DeletePAT against a SQL
+# fixture) and in smoke/smoke_m2.sh, which inserts the sha256 hash of a
+# known plaintext directly via PACWAI_SMOKE_DB and then walks the
+# Bearer /me 200 -> revoke 200 -> Bearer 401 cycle. An empty or invalid
+# Bearer is deliberately NOT used as a substitute: it would prove nothing
+# about an existing token.
+echo "SKIP - Bearer PAT auth + revocation lifecycle (no DB fixture in this script; see smoke/smoke_m2.sh and the Go API tests)"
 
 # 16. unauthenticated
 ck 401 "$(code $B/me)" "no creds -> 401"

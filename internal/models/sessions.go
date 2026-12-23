@@ -61,9 +61,9 @@ type AgentSession struct {
 }
 
 // UserSecret is one of the user's stored credentials (the git PAT).
-// TokenEncrypted is AES-256-GCM and json:"-" — it is never
-// serialized; the plaintext is returned once at creation and decrypted
-// only for session-container injection (domain-internal).
+// TokenEncrypted is AES-256-GCM and json:"-" — it is never serialized.
+// The plaintext is write-only: API responses never return it, and it is
+// decrypted only for session-container injection (domain-internal).
 type UserSecret struct {
 	ID             string `json:"id"`
 	UserID         string `json:"user_id"`

@@ -12,9 +12,10 @@ import (
 	"github.com/Qatr-io/pacwai/internal/org"
 )
 
-// repoView adds token_set to the repo serialization. The encrypted blob
-// is json:"-" on the model; the plaintext token travels as a separate
-// top-level "token" field, only at creation and rotation (PAT pattern).
+// repoView adds token_set to the repo serialization. The encrypted blob is
+// json:"-" on the model and the plaintext never reaches a response: the
+// registry is write-only (the token travels only through create/rotate
+// requests) and reports its presence with the token_set flag.
 type repoView struct {
 	models.Repo
 	TokenSet bool `json:"token_set"`
@@ -77,7 +78,9 @@ type createRepoReq struct {
 
 // CreateWSRepo registers a workspace repo reference (ws admin). The declared
 // credential access is optional and defaults to "read" (the domain rejects
-// anything else); the token is shown exactly once, here (PAT pattern).
+// anything else). Write-only: the token travels only through this request
+// and is stored AES-256-GCM encrypted; the response carries the repo
+// metadata only (token_set), never the submitted plaintext.
 func (h *Handler) CreateWSRepo(w http.ResponseWriter, r *http.Request) {
 	scope, err := h.resolveScope(r, chi.URLParam(r, "ref"))
 	if err != nil {
@@ -104,10 +107,7 @@ func (h *Handler) CreateWSRepo(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"repo":  newRepoView(repo),
-		"token": req.Token,
-	})
+	writeJSON(w, http.StatusCreated, map[string]any{"repo": newRepoView(repo)})
 }
 
 // GetRepo returns a repo the actor may administer (never the token). The
@@ -160,9 +160,11 @@ func decodeStagePermissions(raw json.RawMessage) (*map[string]string, error) {
 }
 
 // PatchRepo updates base_url and/or rotates the token, the declared
-// token_access and the stage matrix (ws admin of the workspace); a rotated
-// token is shown once. stage_permissions follows the tri-state contract:
-// absent = unchanged, null = 422, present map = full replacement.
+// token_access and the stage matrix (ws admin of the workspace). Write-only:
+// a rotated token travels only through this request and is never echoed
+// back — the response carries the repo metadata only. stage_permissions
+// follows the tri-state contract: absent = unchanged, null = 422, present
+// map = full replacement.
 func (h *Handler) PatchRepo(w http.ResponseWriter, r *http.Request) {
 	repo, can, err := h.repoAccess(r, chi.URLParam(r, "id"))
 	if err != nil {
@@ -192,11 +194,7 @@ func (h *Handler) PatchRepo(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	resp := map[string]any{"repo": newRepoView(updated)}
-	if req.Token != nil {
-		resp["token"] = *req.Token
-	}
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, map[string]any{"repo": newRepoView(updated)})
 }
 
 // DeleteRepo removes a repo reference (ws admin of the workspace).

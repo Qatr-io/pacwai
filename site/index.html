@@ -196,7 +196,7 @@
       <div class="card">
         <span class="tag">SECRETS</span>
         <h3>Keys stay in the control plane</h3>
-        <p>AI provider keys and repo tokens are encrypted at rest (AES-256-GCM), never logged, returned once at creation. The agent pod never sees them.</p>
+        <p>AI provider keys and repo tokens are encrypted at rest (AES-256-GCM), never logged and never returned: the write request carries the credential, the response carries metadata only. The agent pod never sees them.</p>
       </div>
     </div>
   </div>

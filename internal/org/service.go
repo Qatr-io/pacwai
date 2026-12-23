@@ -14,7 +14,6 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/Qatr-io/pacwai/internal/auth"
 	"github.com/Qatr-io/pacwai/internal/models"
 )
 
@@ -178,27 +177,9 @@ func (s *Service) SetUserStatus(ctx context.Context, actorID, id, status string)
 
 // ---------- PATs (personal domain) ----------
 
-// CreatePAT mints a token; the plaintext is returned once.
-func (s *Service) CreatePAT(ctx context.Context, userID, name string, expiresAt *time.Time) (*models.PAT, error) {
-	plaintext, hash, err := auth.GeneratePAT()
-	if err != nil {
-		return nil, err
-	}
-	p := &models.PAT{
-		ID:        models.NewPATID(),
-		UserID:    userID,
-		Name:      name,
-		Token:     plaintext,
-		ExpiresAt: expiresAt,
-	}
-	_, err = s.pool.Exec(ctx, `
-		INSERT INTO pat (id, user_id, name, token_hash, expires_at)
-		VALUES ($1,$2,$3,$4,$5)`, p.ID, userID, name, hash, expiresAt)
-	if err != nil {
-		return nil, fmt.Errorf("create pat: %w", err)
-	}
-	return p, nil
-}
+// PAT creation is deliberately absent: new API/CLI tokens are provisioned
+// out of band (see the api CreatePat 409 stub). The service keeps only the
+// read and revoke paths for tokens that already exist.
 
 // ListPats returns the actor's tokens (no hashes, no plaintext).
 func (s *Service) ListPats(ctx context.Context, userID string) ([]models.PAT, error) {

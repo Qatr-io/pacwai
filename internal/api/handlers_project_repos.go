@@ -24,9 +24,10 @@ import (
 // Link rows are the canonical ProjectRepoLink JSON (id/workspace_id/
 // project_id/metadata/token_set/source/override_token_set/
 // override_token_access/created_by/created_at) — never a token or the
-// encrypted blob. Mutations show a written override token exactly once
-// (PAT pattern) and then re-read the affected link through
-// ListProjectRepoLinks, which re-checks workspace isolation.
+// encrypted blob. Mutations are write-only: an override token travels only
+// through its PUT request, is stored encrypted, and the response then
+// re-reads the affected link through ListProjectRepoLinks, which re-checks
+// workspace isolation.
 
 // projectRepoGate resolves the project scope for a project-anchored repo
 // mutation/options route and enforces the maintainer/ws-admin gate.
@@ -152,8 +153,10 @@ type setProjectRepoTokenReq struct {
 
 // SetProjectRepoToken creates or replaces the encrypted per-project token
 // override on an existing link (maintainer or ws admin). The override
-// declares its own token_access; the plaintext travels only through this
-// write request and is shown exactly once here (PAT pattern).
+// declares its own token_access. Write-only: the plaintext travels only
+// through this write request and is stored AES-256-GCM encrypted; the
+// response carries the link metadata only (override_token_set), never the
+// submitted plaintext.
 func (h *Handler) SetProjectRepoToken(w http.ResponseWriter, r *http.Request) {
 	project, err := h.projectRepoGate(r)
 	if err != nil {
@@ -175,7 +178,7 @@ func (h *Handler) SetProjectRepoToken(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"project_repo": link, "token": req.Token})
+	writeJSON(w, http.StatusOK, map[string]any{"project_repo": link})
 }
 
 // ClearProjectRepoToken removes the project token override, returning the

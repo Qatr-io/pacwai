@@ -11,12 +11,12 @@
  * web/src/api.ts request wrapper.
  *
  * CONTRACT SOURCE OF TRUTH
- *   /tmp/opencode/pacwai-git-credentials-plan.md — workspace registry,
- *   project links, optional project token overrides, and secret-free reads.
+ *   /tmp/opencode/pacwai-write-only-spec.md — workspace repository creation and
+ *   rotation, and optional project token overrides, remain write-only.
  *
- * Secret-bearing calls may put credentials in JSON bodies only. List and GET
- * rows expose metadata and presence flags, never plaintext tokens or encrypted
- * credential blobs.
+ * Secret-bearing calls put credentials in JSON bodies only. Every response —
+ * including create and rotation — exposes metadata and presence flags only,
+ * never a token field, plaintext token, or encrypted credential blob.
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -70,6 +70,13 @@ const json = (status: number, payload: unknown) =>
     headers: { 'Content-Type': 'application/json' },
   })
 
+function assertExactKeys(value: unknown, expected: string[], label: string): void {
+  assert.equal(typeof value, 'object', `${label} must be an object`)
+  assert.ok(value !== null && !Array.isArray(value), `${label} must be a plain object`)
+  const record = value as Record<string, unknown>
+  assert.deepEqual(Object.keys(record).sort(), [...expected].sort(), `${label} has the wrong top-level keys`)
+}
+
 /** Expected client surface; the runtime assertion below keeps RED failures explicit. */
 type ReposClient = {
   wsList(ref: string): Promise<{ repos: RepoRow[] }>
@@ -83,9 +90,9 @@ type ReposClient = {
       token: string
       token_access?: RepoAccess
     },
-  ): Promise<{ repo: RepoRow; token: string }>
+  ): Promise<{ repo: RepoRow }>
   get(id: string): Promise<{ repo: RepoRow }>
-  patch(id: string, data: RepoPatch): Promise<{ repo: RepoRow; token?: string }>
+  patch(id: string, data: RepoPatch): Promise<{ repo: RepoRow }>
   remove(id: string): Promise<{ ok: boolean }>
   projectList(projectId: string): Promise<{ repos: ProjectRepoRow[] }>
   projectOptions(projectId: string): Promise<{ repos: RepoRow[] }>
@@ -95,7 +102,7 @@ type ReposClient = {
     projectId: string,
     repoId: string,
     data: { token: string; token_access: RepoAccess },
-  ): Promise<{ project_repo: ProjectRepoRow; token: string }>
+  ): Promise<{ project_repo: ProjectRepoRow }>
   clearProjectToken(projectId: string, repoId: string): Promise<{ project_repo: ProjectRepoRow }>
 }
 
@@ -296,23 +303,28 @@ test('repos.wsList GETs /workspaces/{ref}/repos and returns sanitized {repos}', 
   })
 })
 
-test('repos.wsCreate POSTs the exact minimal create body and returns {repo, token}', async () => {
+test('repos.wsCreate POSTs the token in the body and returns metadata-only {repo}', async () => {
+  const token = 'ghp_write_only_create'
   const data = {
     provider: 'github',
     base_url: 'https://git.example.test/acme/app.git',
     owner: 'acme',
     name: 'app',
-    token: 'ghp_create_once',
+    token,
   }
   const repo = repoRow({ token_set: true })
 
-  await withFetch(() => json(201, { repo, token: data.token }), (calls) => {
+  await withFetch(() => json(201, { repo }), (calls) => {
     return reposClient().wsCreate('acme', data).then((res) => {
       assert.equal(calls.length, 1)
       assert.equal(calls[0].method, 'POST')
       assert.equal(calls[0].url, WS_REPOS)
       assert.deepEqual(calls[0].body, data)
-      assert.deepEqual(res, { repo, token: data.token })
+      assert.equal((calls[0].body as { token?: string }).token, token)
+      assertExactKeys(res, ['repo'], 'repos.wsCreate response')
+      assert.deepEqual(res, { repo })
+      assert.ok(!('token' in res), 'repos.wsCreate response must not contain token')
+      assert.ok(!JSON.stringify(res).includes(token), 'repos.wsCreate response must not contain plaintext')
       assertSafeRegistryRow(res.repo as unknown as Record<string, unknown>, 'created workspace repo')
     })
   })
@@ -329,12 +341,14 @@ test('repos.wsCreate preserves optional token_access and never accepts stage_per
   }
   const repo = repoRow({ token_access: 'read_write' })
 
-  await withFetch(() => json(201, { repo, token: data.token }), (calls) => {
-    return reposClient().wsCreate('acme', data).then(() => {
+  await withFetch(() => json(201, { repo }), (calls) => {
+    return reposClient().wsCreate('acme', data).then((res) => {
       assert.equal(calls.length, 1)
       assert.equal(calls[0].method, 'POST')
       assert.equal(calls[0].url, WS_REPOS)
       assert.deepEqual(calls[0].body, data)
+      assertExactKeys(res, ['repo'], 'repos.wsCreate policy response')
+      assert.deepEqual(res, { repo })
       assert.ok(
         !('stage_permissions' in (calls[0].body as object)),
         'stage permissions are set through PATCH, not workspace repo creation',
@@ -402,17 +416,22 @@ test('repos.patch accepts an empty stage matrix as an atomic replacement', async
   })
 })
 
-test('repos.patch returns the rotated token once when present', async () => {
-  const data: RepoPatch = { token: 'ghp_rotate_once' }
+test('repos.patch keeps a rotation token in the request and returns metadata-only {repo}', async () => {
+  const token = 'ghp_write_only_rotation'
+  const data: RepoPatch = { token }
   const repo = repoRow({ token_set: true })
 
-  await withFetch(() => json(200, { repo, token: data.token }), (calls) => {
+  await withFetch(() => json(200, { repo }), (calls) => {
     return reposClient().patch(REPO, data).then((res) => {
       assert.equal(calls.length, 1)
       assert.equal(calls[0].method, 'PATCH')
       assert.equal(calls[0].url, REPO_RESOURCE)
       assert.deepEqual(calls[0].body, data)
-      assert.deepEqual(res, { repo, token: data.token })
+      assert.equal((calls[0].body as { token?: string }).token, token)
+      assertExactKeys(res, ['repo'], 'repos.patch rotation response')
+      assert.deepEqual(res, { repo })
+      assert.ok(!('token' in res), 'repos.patch rotation response must not contain token')
+      assert.ok(!JSON.stringify(res).includes(token), 'repos.patch rotation response must not contain plaintext')
       assertSafeRegistryRow(res.repo as unknown as Record<string, unknown>, 'token-rotated workspace repo')
     })
   })
@@ -502,8 +521,9 @@ test('repos.projectUnlink DELETEs the exact nested repo path and returns {ok:tru
   })
 })
 
-test('repos.putProjectToken PUTs {token, token_access} to the nested token path', async () => {
-  const data = { token: 'ghp_project_once', token_access: 'read_write' as const }
+test('repos.putProjectToken keeps the override token in the body and returns metadata-only {project_repo}', async () => {
+  const token = 'ghp_write_only_project_override'
+  const data = { token, token_access: 'read_write' as const }
   const linked = projectRepoRow({
     source: 'project',
     override_token_set: true,
@@ -511,13 +531,17 @@ test('repos.putProjectToken PUTs {token, token_access} to the nested token path'
     token_access: 'read_write',
   })
 
-  await withFetch(() => json(200, { project_repo: linked, token: data.token }), (calls) => {
+  await withFetch(() => json(200, { project_repo: linked }), (calls) => {
     return reposClient().putProjectToken(PROJECT, REPO, data).then((res) => {
       assert.equal(calls.length, 1)
       assert.equal(calls[0].method, 'PUT')
       assert.equal(calls[0].url, `${PROJECT_REPO}/token`)
       assert.deepEqual(calls[0].body, data)
-      assert.deepEqual(res, { project_repo: linked, token: data.token })
+      assert.equal((calls[0].body as { token?: string }).token, token)
+      assertExactKeys(res, ['project_repo'], 'repos.putProjectToken response')
+      assert.deepEqual(res, { project_repo: linked })
+      assert.ok(!('token' in res), 'repos.putProjectToken response must not contain token')
+      assert.ok(!JSON.stringify(res).includes(token), 'repos.putProjectToken response must not contain plaintext')
       assertSafeProjectRow(res.project_repo as unknown as Record<string, unknown>, 'project token override row')
     })
   })
@@ -556,27 +580,33 @@ test('credential-bearing calls keep tokens in JSON bodies, never URLs or sanitiz
   await withFetch(
     (call) => {
       if (call.method === 'POST' && call.url === WS_REPOS) {
-        return json(201, { repo, token: workspaceToken })
+        return json(201, { repo })
       }
       if (call.method === 'PUT' && call.url === `${PROJECT_REPO}/token`) {
-        return json(200, { project_repo: linked, token: projectToken })
+        return json(200, { project_repo: linked })
       }
       throw new Error(`unexpected request: ${call.method} ${call.url}`)
     },
     async (calls) => {
-      await reposClient().wsCreate('acme', {
+      const created = await reposClient().wsCreate('acme', {
         provider: 'github',
         base_url: repo.base_url,
         owner: repo.owner,
         name: repo.name,
         token: workspaceToken,
       })
-      await reposClient().putProjectToken(PROJECT, REPO, {
+      const overridden = await reposClient().putProjectToken(PROJECT, REPO, {
         token: projectToken,
         token_access: 'read',
       })
 
       assert.equal(calls.length, 2)
+      assertExactKeys(created, ['repo'], 'repos.wsCreate hygiene response')
+      assertExactKeys(overridden, ['project_repo'], 'repos.putProjectToken hygiene response')
+      assert.ok(!('token' in created), 'workspace create response must not contain token')
+      assert.ok(!('token' in overridden), 'project override response must not contain token')
+      assert.ok(!JSON.stringify([created, overridden]).includes(workspaceToken), 'workspace plaintext leaked into response')
+      assert.ok(!JSON.stringify([created, overridden]).includes(projectToken), 'project plaintext leaked into response')
       for (const call of calls) {
         assert.ok(!call.url.includes(workspaceToken), 'workspace token leaked into URL')
         assert.ok(!call.url.includes(projectToken), 'project token leaked into URL')

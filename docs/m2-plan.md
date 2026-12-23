@@ -141,9 +141,10 @@ depuis le pod via la politique d'egress des sessions.
   justification/decision_note, timeout_at), `repo` (ws-scoped :
   provider `gitea|github`, base_url, owner, name, token chiffré, UNIQUE
   (workspace, provider, owner, name)).
-- API repos (ws admin) : `CRUD /workspaces/{ref}/repos` ; token jamais
-  renvoyé (retourné une fois à la création) ; link to project via
-  `PATCH /projects/{id}` (`repo_url`, `repo_provider` — champs M1).
+- API repos (ws admin) : `CRUD /workspaces/{ref}/repos` ; le token ne
+  circule que dans la requête et la réponse ne porte que les métadonnées
+  `repo` (write-only : aucune clé `token`, jamais le plaintext) ; link to
+  project via `PATCH /projects/{id}` (`repo_url`, `repo_provider` — champs M1).
 - Package `internal/provider` : interface `CreateRepo, CreateBranch, Push,
   CreatePR, ListPRs, SetStatus, Comment` ; impl **Gitea** + impl **mock**
   (`PACWAI_GIT_PROVIDER=mock`, in-memory) pour CI/dev/local.
@@ -398,13 +399,13 @@ Follow-ups de revue S5-c1 (backlog, horodatés) :
   l'utilisateur créateur** (owner), pas au projet seul — les autres
   membres du projet ne la voient pas (404), comme les agents personnels.
 - **Credentials de session** : la session interactive utilise le **PAT Git du user**
-  (stocké chiffré, retourné une fois à la création, révoqué au stop/delete) et la
-  configuration du provider default résolu pour le contexte du projet. Le secret
-  personnel `user_secret.provider` a été supprimé ; les clés provider proviennent
-  uniquement des définitions/overrides effectifs. Les commits et PR de la session
-  sortent au nom du user. Distinction clé du modèle : les **runs de stage** restent
-  zéro credential (agent non fiable, S5) ; la session interactive est le
-  travail du user, pas de l'agent.
+  (stocké chiffré, **write-only** — jamais renvoyé par l'API, révoqué au
+  stop/delete) et la configuration du provider default résolu pour le contexte
+  du projet. Le secret personnel `user_secret.provider` a été supprimé ; les
+  clés provider proviennent uniquement des définitions/overrides effectifs. Les
+  commits et PR de la session sortent au nom du user. Distinction clé du modèle :
+  les **runs de stage** restent zéro credential (agent non fiable, S5) ; la
+  session interactive est le travail du user, pas de l'agent.
 - **Profil VS Code préconfiguré** : extensions + `settings.json` par
   user (table dédiée), appliqués au lancement de openvscode-server
   (install des extensions via CLI au boot du container) ; image de base
@@ -471,8 +472,9 @@ Follow-ups de revue S5-c1 (backlog, horodatés) :
   agent), stop (tue le container), delete ; transcripts PTY conservés.
 - **Console** : page « Sessions » par projet — liste, chat, fichiers,
   terminal, « Open IDE » (S10), « Push to seed » ; page profil
-  « Mes credentials » (PAT Git uniquement, ajout/révocation, token retourné
-  une fois) + préférence de compte « agent préféré » (OpenCode pour le MVP,
+  « Mes credentials » (PAT Git uniquement, ajout/révocation, **write-only** :
+  l'état affiché est « enregistré » / « révoqué », jamais le token) +
+  préférence de compte « agent préféré » (OpenCode pour le MVP,
   propagée au pod) + « Mon VS Code » (extensions, settings).
 - **Tests** : isolation projet (session A invisible de B, 404), isolation
   owner (session d'un autre user → 404 même maintainer), viewers lecture
@@ -509,7 +511,25 @@ Follow-ups de revue S5-c1 (backlog, horodatés) :
   403 = autorisé à voir, pas à faire.
 - Services dans `internal/domain` ; runner dans `internal/runner`,
   providers dans `internal/provider` ; secrets chiffrés AES-256-GCM,
-  jamais logués, jamais en réponse API, retournés une fois à la création.
+  jamais logués, jamais en réponse API, **write-only** : le plaintext ne
+  circule que dans la requête, la réponse ne porte que les métadonnées
+  (`secret`, `repo`, `project_repo`) sans clé `token`.
+- **Credentials write-only (slice préalable)** : tous les credentials Git et
+  tous les PAT — y compris les PAT API/CLI `pac_…` — sont write-only. La
+  création de nouveaux PAT API est **désactivée** dans le MVP :
+  `POST /api/v1/pats` répond `409 conflict` avec le message stable
+  « PAT creation is disabled; existing tokens remain valid and provisioning is
+  handled out of band » (pour tout body, valide, vide, malformé ou à champ
+  inconnu), sans insérer de ligne ni générer de token ; un appel non
+  authentifié reste `401`. Les PAT **existants** demeurent valides pour
+  l'authentification, listables en métadonnées et révocables. Le
+  provisioning de nouveaux PAT se fera **hors bande** (follow-up, hors de ce
+  slice) ; `auth.GeneratePAT` reste la primitive de ce provisioning.
+- **Validation UI du slice (2026-12-23)** : smoke Playwright manuel contre
+  Vite (`npm run dev -- --host 127.0.0.1 --port 5173`) avec réponses API
+  mockées en métadonnées seules. `/profile` ne propose ni création de PAT ni
+  reveal/copie ; les modales de création/rotation Git utilisent des champs
+  `password` sans plaintext ni ciphertext affiché.
 - CI : pas de cluster K8s ni de Gitea → tout en mode mock ; les modes réels
   sont testés manuellement (kind + Gitea de démo).
 

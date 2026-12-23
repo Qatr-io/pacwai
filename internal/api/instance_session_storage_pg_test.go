@@ -746,8 +746,13 @@ func TestPersonalSecretsAreGitOnlyAfterLegacyProviderRemovalAPI(t *testing.T) {
 	if got := secret["kind"]; got != "git" {
 		t.Errorf("created secret kind = %v, want git", got)
 	}
-	if got := created["token"]; got != gitToken {
-		t.Errorf("create response token = %v, want the one-time supplied token", got)
+	// Write-only: the submitted token is stored encrypted and never echoed —
+	// no "token" key, not even the plaintext.
+	if _, echoed := created["token"]; echoed {
+		t.Errorf("create response leaked a token key (body: %s)", rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), gitToken) {
+		t.Errorf("create response leaked the submitted plaintext %q", gitToken)
 	}
 
 	rec = fx.do(t, http.MethodGet, path, issUserCarol, "")

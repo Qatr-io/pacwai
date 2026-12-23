@@ -38,9 +38,6 @@ func newID(prefix string) string {
 // NewUserID generates a user ID.
 func NewUserID() string { return newID("usr") }
 
-// NewPATID generates a PAT ID.
-func NewPATID() string { return newID("pat") }
-
 // NewWorkspaceID generates a workspace ID.
 func NewWorkspaceID() string { return newID("wsp") }
 
@@ -66,12 +63,13 @@ type User struct {
 	PasswordHash string `json:"-"`
 }
 
-// PAT is a personal access token (plaintext returned once at creation).
+// PAT is a personal access token metadata row. Write-only: the plaintext
+// exists only at out-of-band provisioning time and is never stored or
+// serialized here — only its sha256 hash lives in pat.token_hash.
 type PAT struct {
 	ID        string `json:"id"`
 	UserID    string `json:"user_id"`
 	Name      string `json:"name"`
-	Token     string `json:"token,omitempty"`
 	ExpiresAt any    `json:"expires_at"`
 	CreatedAt any    `json:"created_at"`
 }

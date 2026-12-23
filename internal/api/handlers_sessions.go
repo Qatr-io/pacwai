@@ -70,9 +70,10 @@ func (h *Handler) ListMySecrets(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"secrets": secrets})
 }
 
-// CreateMySecret stores one of the caller's credentials. The token is the
-// caller's own (echoed once here as a confirmation, the repo/provider
-// pattern); it is stored AES-256-GCM encrypted and never returned again.
+// CreateMySecret stores one of the caller's credentials. Write-only: the
+// token travels only through this request and is stored AES-256-GCM
+// encrypted; the response carries the stored secret metadata only — never
+// the submitted plaintext.
 func (h *Handler) CreateMySecret(w http.ResponseWriter, r *http.Request) {
 	var req createSecretRequest
 	if err := decodeJSON(r, &req); err != nil {
@@ -84,7 +85,7 @@ func (h *Handler) CreateMySecret(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"secret": sec, "token": req.Token})
+	writeJSON(w, http.StatusCreated, map[string]any{"secret": sec})
 }
 
 // DeleteMySecret revokes one credential (by kind).

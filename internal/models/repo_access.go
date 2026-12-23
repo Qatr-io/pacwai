@@ -34,10 +34,10 @@ const (
 
 // ProjectRepoLink is one project↔workspace-repo link (project_repo) with
 // the repository and credential METADATA the project views need. It
-// deliberately carries no token and no encrypted blob: listings expose
-// token_access / override_token_set metadata only (the override token is
-// shown once at write time, PAT pattern). OverrideTokenAccess nil = the
-// link inherits the workspace credential.
+// deliberately carries no token and no encrypted blob: listings and mutation
+// responses expose token_access / override_token_set metadata only. The
+// override token is write-only and is never returned. OverrideTokenAccess nil
+// = the link inherits the workspace credential.
 //
 // ID is the public repo identifier. RepoID is retained as an internal alias
 // for existing domain callers, but is never serialized as a second, divergent

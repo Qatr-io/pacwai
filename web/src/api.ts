@@ -96,7 +96,6 @@ export interface Pat {
   id: string
   user_id: string
   name: string
-  token?: string
   expires_at: string | null
   created_at: string
 }
@@ -541,10 +540,9 @@ export type StagePermissions = Partial<
 export type RepoCredentialSource = 'workspace' | 'project'
 
 /**
- * Sanitized workspace-registry row: metadata and presence flags only. List
- * and GET rows never carry a plaintext token or an encrypted credential
- * blob — the token is echoed once on the create/rotate response only.
- * Override state belongs exclusively to project links, never the registry.
+ * Sanitized workspace-registry row: metadata and presence flags only. Rows
+ * never carry a plaintext token or an encrypted credential blob. Override
+ * state belongs exclusively to project links, never the registry.
  */
 export interface Repo {
   id: string
@@ -575,10 +573,10 @@ export interface ProjectRepo extends Repo {
 }
 
 /**
- * POST /workspaces/{ref}/repos body. `token` travels in the JSON body only
- * and is shown once in the create response; later reads expose `token_set`.
- * Stage permissions are not settable at creation — they are replaced
- * atomically through PATCH /repos/{id}.
+ * POST /workspaces/{ref}/repos body. `token` travels in the JSON request body
+ * only; the encrypted credential is never returned. Later reads expose the
+ * `token_set` presence flag. Stage permissions are not settable at creation —
+ * they are replaced atomically through PATCH /repos/{id}.
  */
 export interface RepoInput {
   provider: string
@@ -592,8 +590,8 @@ export interface RepoInput {
 
 /**
  * PATCH /repos/{id} body. `stage_permissions` replaces the whole matrix
- * atomically (absent = unchanged); `token` rotates the workspace credential
- * and its value is returned once.
+ * atomically (absent = unchanged); `token` rotates the workspace credential,
+ * which is stored encrypted and never returned.
  */
 export interface RepoPatch {
   base_url?: string
@@ -658,14 +656,12 @@ export const api = {
   secrets: {
     list: () => get<{ secrets: UserSecret[] }>('/me/secrets'),
     create: (data: { kind: SecretKind; token: string }) =>
-      post<{ secret: UserSecret; token: string }>('/me/secrets', data),
+      post<{ secret: UserSecret }>('/me/secrets', data),
     delete: (kind: SecretKind) => del<void>(`/me/secrets/${kind}`),
   },
 
   pats: {
     list: () => get<{ pats: Pat[] }>('/pats'),
-    create: (data: { name: string; expires_in_days: number }) =>
-      post<Pat>('/pats', data),
     delete: (id: string) => del<{ ok: boolean }>(`/pats/${id}`),
   },
 
@@ -928,18 +924,18 @@ export const api = {
     },
   },
 
-  // Git repository registry: workspace-scoped repos (show-once tokens) and
-  // project links that inherit the workspace credential or override it.
-  // Credentials travel in JSON bodies on write calls only — never in URLs —
-  // and list/GET rows expose metadata plus token_set/override_token_set
-  // presence flags, never plaintext tokens or encrypted blobs.
+  // Git repository registry: workspace-scoped repos and project links that
+  // inherit the workspace credential or override it. Credentials travel in
+  // JSON request bodies only — never in URLs — and are stored encrypted.
+  // Responses are metadata-only, with token_set/override_token_set presence
+  // flags but never plaintext tokens or encrypted blobs.
   repos: {
     wsList: (ref: string) => get<{ repos: Repo[] }>(`/workspaces/${ref}/repos`),
     wsCreate: (ref: string, data: RepoInput) =>
-      post<{ repo: Repo; token: string }>(`/workspaces/${ref}/repos`, data),
+      post<{ repo: Repo }>(`/workspaces/${ref}/repos`, data),
     get: (id: string) => get<{ repo: Repo }>(`/repos/${id}`),
-    /** Token rotation: the rotated value is echoed once, alongside the row. */
-    patch: (id: string, data: RepoPatch) => patch<{ repo: Repo; token?: string }>(`/repos/${id}`, data),
+    /** Token rotation accepts a write-only value; the response is metadata-only. */
+    patch: (id: string, data: RepoPatch) => patch<{ repo: Repo }>(`/repos/${id}`, data),
     remove: (id: string) => del<{ ok: boolean }>(`/repos/${id}`),
     projectList: (projectId: string) =>
       get<{ repos: ProjectRepo[] }>(`/projects/${projectId}/repos`),
@@ -950,7 +946,7 @@ export const api = {
     projectUnlink: (projectId: string, repoId: string) =>
       del<{ ok: boolean }>(`/projects/${projectId}/repos/${repoId}`),
     putProjectToken: (projectId: string, repoId: string, data: ProjectRepoTokenInput) =>
-      put<{ project_repo: ProjectRepo; token: string }>(
+      put<{ project_repo: ProjectRepo }>(
         `/projects/${projectId}/repos/${repoId}/token`,
         data,
       ),

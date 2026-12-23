@@ -205,10 +205,10 @@ func scanRepo(row rowScanner, r *models.Repo) error {
 }
 
 // CreateRepo registers a workspace repo reference. The token is encrypted
-// at rest; the plaintext is returned to the caller once (API shows it
-// once). Compatibility wrapper: the inherited workspace credential
-// declares "read" access and the stage matrix starts empty (every stage
-// denied until an admin grants it).
+// at rest and write-only: the plaintext travels only in the request, and API
+// responses expose metadata, never the credential. Compatibility wrapper:
+// the inherited workspace credential declares "read" access and the stage
+// matrix starts empty (every stage denied until an admin grants it).
 func (s *Service) CreateRepo(ctx context.Context, wsID, provider, baseURL, owner, name, token, creatorID string) (*models.Repo, error) {
 	return s.CreateRepoWithAccess(ctx, wsID, provider, baseURL, owner, name, token, models.TokenAccessRead, creatorID)
 }
@@ -290,8 +290,8 @@ func (s *Service) GetRepo(ctx context.Context, id string) (*models.Repo, error) 
 	return &r, nil
 }
 
-// PatchRepo updates base_url and/or rotates the token (both returned as
-// given; the API shows a rotated token once). Compatibility wrapper for
+// PatchRepo updates base_url and/or rotates the token. Credential values are
+// write-only and the API exposes metadata only. Compatibility wrapper for
 // PatchRepoWithAccess without credential-policy fields.
 func (s *Service) PatchRepo(ctx context.Context, id string, baseURL, token *string) (*models.Repo, error) {
 	return s.PatchRepoWithAccess(ctx, id, baseURL, token, nil, nil)

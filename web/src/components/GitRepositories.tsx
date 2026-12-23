@@ -24,9 +24,9 @@ import { ErrorBanner, Field, Spinner } from './ui'
  *    modal — link/unlink workspace repos, set/rotate/clear the encrypted
  *    project token override. Stage policy is read-only here.
  *
- * Credential hygiene: list/GET rows are sanitized (presence flags only).
- * Show-once tokens are held in component state for a transient response panel
- * only — never in a URL, never persisted (no localStorage), never logged.
+ * Credential hygiene: write requests carry tokens in JSON bodies only. They
+ * are stored encrypted and never returned; list and mutation responses expose
+ * metadata and presence flags only.
  */
 
 // The five pipeline stages, in order, with their fixed capability caps:
@@ -129,41 +129,6 @@ function StageChips({ matrix }: { matrix: StagePermissions }) {
   )
 }
 
-/**
- * Transient show-once token panel. The value lives only in this component's
- * state until dismissed: no URL, no storage, no logging. Dismissing (or
- * unmounting) removes it from the DOM.
- */
-function TokenReveal({
-  label,
-  token,
-  onDismiss,
-}: {
-  label: string
-  token: string
-  onDismiss: () => void
-}) {
-  return (
-    <div className="rounded-xl border border-amber-300/70 bg-amber-50 px-3.5 py-3 dark:border-amber-900/50 dark:bg-amber-950/30">
-      <p className="text-[12.5px] font-semibold text-amber-700 dark:text-amber-300">
-        {label} — shown once only
-      </p>
-      <p className="mt-1 text-[12px] text-amber-700/90 dark:text-amber-300/90">
-        Copy it now. The token is stored encrypted server-side and never returned again; this
-        console never places it in a URL, browser storage, or a log.
-      </p>
-      <code className="mt-2 block break-all rounded-lg bg-white/70 px-2.5 py-2 font-mono text-[12.5px] text-zinc-800 dark:bg-zinc-900/60 dark:text-zinc-200">
-        {token}
-      </code>
-      <div className="mt-2 flex justify-end">
-        <Button size="sm" variant="secondary" onPress={onDismiss}>
-          Done — I stored it
-        </Button>
-      </div>
-    </div>
-  )
-}
-
 // ------------------------------------------------- workspace registry -------
 
 /**
@@ -182,7 +147,6 @@ export function GitRepoRegistry({ slug }: { slug: string }) {
   })
   const repos = data?.repos ?? []
 
-  const [revealed, setRevealed] = useState<{ label: string; token: string } | null>(null)
   const [actionErr, setActionErr] = useState('')
 
   // Create form. Stage permissions are not settable at creation — a new repo
@@ -212,8 +176,7 @@ export function GitRepoRegistry({ slug }: { slug: string }) {
         // declaration explicit and always sends it.
         token_access: cAccess,
       }),
-    onSuccess: (res) => {
-      setRevealed({ label: `Credential for ${cOwner.trim()}/${cName.trim()}`, token: res.token })
+    onSuccess: () => {
       setCreateOpen(false)
       setCProvider('gitea')
       setCBaseUrl('')
@@ -260,13 +223,7 @@ export function GitRepoRegistry({ slug }: { slug: string }) {
       if (eToken) payload.token = eToken
       return api.repos.patch(editing.id, payload)
     },
-    onSuccess: (res) => {
-      if (res.token && editing) {
-        setRevealed({
-          label: `Rotated credential for ${editing.owner}/${editing.name}`,
-          token: res.token,
-        })
-      }
+    onSuccess: () => {
       setEditing(null)
       setEToken('')
       setEditErr('')
@@ -308,15 +265,6 @@ export function GitRepoRegistry({ slug }: { slug: string }) {
         </Button>
       </h2>
 
-      {revealed && (
-        <div className="mb-3">
-          <TokenReveal
-            label={revealed.label}
-            token={revealed.token}
-            onDismiss={() => setRevealed(null)}
-          />
-        </div>
-      )}
       <ErrorBanner message={actionErr} />
 
       <Card className="divide-y divide-zinc-100 dark:divide-zinc-800">
@@ -380,8 +328,8 @@ export function GitRepoRegistry({ slug }: { slug: string }) {
         )}
       </Card>
       <p className="mt-2 text-[12px] text-zinc-400">
-        Credentials are stored encrypted and returned exactly once (create or rotation) — later
-        reads show presence only. A stage absent from the matrix is denied (fail-closed);
+        Credentials are stored encrypted and never returned or displayed; create and rotation
+        responses contain metadata only. A stage absent from the matrix is denied (fail-closed);
         ideate/plan/review are read-only by design. Deleting a repository that is still linked to
         a project is rejected — unlink it from the project first.
       </p>
@@ -449,15 +397,15 @@ export function GitRepoRegistry({ slug }: { slug: string }) {
               type="password"
               value={cToken}
               onChange={(e) => setCToken(e.target.value)}
-              placeholder="stored encrypted, shown once"
+              placeholder="stored encrypted; never returned"
               autoComplete="off"
             />
           </Field>
           <p className="text-[12px] text-zinc-400">
-            The token travels in the JSON body only and is echoed once in the response — copy it
-            from the confirmation panel. Stage permissions are granted after creation via Edit: a
-            new repository denies every stage until then. GitLab owners may be subgroups
-            (group/subgroup); the owner path is stored as written.
+            The token travels in the JSON request body only, is stored encrypted, and is never
+            returned or displayed; the response contains metadata only. Stage permissions are
+            granted after creation via Edit: a new repository denies every stage until then.
+            GitLab owners may be subgroups (group/subgroup); the owner path is stored as written.
           </p>
           <div className="flex justify-end gap-2 pt-1">
             <Button variant="secondary" size="sm" onPress={() => setCreateOpen(false)}>
@@ -554,8 +502,8 @@ export function GitRepoRegistry({ slug }: { slug: string }) {
             />
           </Field>
           <p className="text-[12px] text-zinc-400">
-            Rotating stores the new token encrypted and echoes it once in the response — copy it
-            from the confirmation panel.
+            Rotating stores the new token encrypted and never returns or displays it. The response
+            contains metadata only.
           </p>
           <div className="flex justify-end gap-2 pt-1">
             <Button variant="secondary" size="sm" onPress={() => setEditing(null)}>
@@ -610,7 +558,6 @@ export function ProjectRepoLinks({
   const linkedIds = new Set(links.map((l) => l.id))
   const available = options.filter((r) => !linkedIds.has(r.id))
 
-  const [revealed, setRevealed] = useState<{ label: string; token: string } | null>(null)
   const [actionErr, setActionErr] = useState('')
   const [pick, setPick] = useState('')
 
@@ -639,8 +586,8 @@ export function ProjectRepoLinks({
     onError: (e) => setActionErr(errMsg(e)),
   })
 
-  // Token override: PUT creates or replaces (the value is echoed once),
-  // DELETE clears back to the inherited workspace credential.
+  // Token override: PUT creates or replaces a write-only credential; DELETE
+  // clears back to the inherited workspace credential.
   const [overrideTarget, setOverrideTarget] = useState<ProjectRepo | null>(null)
   const [oToken, setOToken] = useState('')
   const [oAccess, setOAccess] = useState<RepoAccess>('read')
@@ -661,13 +608,7 @@ export function ProjectRepoLinks({
         token_access: oAccess,
       })
     },
-    onSuccess: (res) => {
-      if (overrideTarget) {
-        setRevealed({
-          label: `Project token override for ${overrideTarget.owner}/${overrideTarget.name}`,
-          token: res.token,
-        })
-      }
+    onSuccess: () => {
       setOverrideTarget(null)
       setOToken('')
       setOverrideErr('')
@@ -690,13 +631,6 @@ export function ProjectRepoLinks({
 
   return (
     <div className="space-y-4">
-      {revealed && (
-        <TokenReveal
-          label={revealed.label}
-          token={revealed.token}
-          onDismiss={() => setRevealed(null)}
-        />
-      )}
       <ErrorBanner message={actionErr} />
 
       {canManage && (
@@ -835,7 +769,8 @@ export function ProjectRepoLinks({
         <div className="mt-4 space-y-4">
           <p className="text-[12.5px] text-zinc-500">
             A project token override replaces the inherited workspace credential for this project
-            only. It is stored encrypted and echoed exactly once when saved.
+            only. It is stored encrypted and never returned or displayed; the response contains
+            metadata only.
           </p>
           <Field label="Token">
             <input
@@ -846,7 +781,7 @@ export function ProjectRepoLinks({
               placeholder={
                 overrideTarget?.override_token_set
                   ? 'new token replaces the override'
-                  : 'stored encrypted, shown once'
+                  : 'stored encrypted; never returned'
               }
               autoComplete="off"
             />

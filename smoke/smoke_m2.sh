@@ -6,11 +6,13 @@
 #
 # The target instance must run with PACWAI_OPEN_REGISTER=true and a FRESH
 # database (the first registered user becomes the instance admin).
-# The S3 (scheduler) and S4 (engine) sections additionally need:
+# The S3 (scheduler), S4 (engine) and S5c (write-only PATs) sections
+# additionally need:
 #   - PACWAI_SCHEDULER_INTERVAL=1s on the server (polls wait up to 12s),
 #   - PACWAI_SMOKE_DB=<dbname> for the SQL that forces due times and
 #     inspects run/approval state (defaults to "pacwai"; SQL runs via
-#     docker exec pacwai-smoke-db).
+#     docker exec pacwai-smoke-db). S5c uses it to stage an existing PAT
+#     row (the API can no longer mint one).
 # The S5 Q section (internal report endpoints) needs the server started
 # with a KNOWN PACWAI_SECRET_KEY (the smoke forges HS256 GSA tokens with
 # it) — export the same value in the environment before running.
@@ -116,9 +118,10 @@ echo "PASS=$pass FAIL=$fail"
 
 echo "== S2: repos =="
 
-# --- create (token shown once) ---
+# --- create (write-only: the response is repo metadata, never the token) ---
 R=$(curl -s -b "$A" -H "$J" -d '{"provider":"gitea","base_url":"https://git.example.com","owner":"acme","name":"api","token":"tok-secret-1"}' $B/workspaces/acme/repos)
-echo "$R" | grep -q '"token":"tok-secret-1"' && ck y y "create repo: token returned once" || ck y n "create repo: $R"
+echo "$R" | grep -q '"token"' && ck n n "create repo returns a token key" || ck y y "create repo: no token key in the response"
+echo "$R" | grep -q 'tok-secret-1' && ck n n "create repo echoes the submitted token" || ck y y "create repo: submitted token never echoed"
 echo "$R" | grep -q '"token_set":true' && ck y y "create repo: token_set true" || ck y n "repo token_set missing"
 echo "$R" | grep -q 'encrypted' && ck n n "repo blob leaked" || ck y y "no encrypted blob leaked"
 RID=$(echo "$R" | grep -o '"id":"rpo_[^"]*"' | head -1 | cut -d'"' -f4)
@@ -162,7 +165,9 @@ ck 409 "$(code -b "$A" -H "$J" -d '{"provider":"gitea","base_url":"https://git.e
 R=$(curl -s -b "$A" -H "$J" -d '{"base_url":"https://git2.example.com"}' -X PATCH $B/repos/$RID)
 echo "$R" | grep -q 'git2.example.com' && ck y y "patch repo base_url" || ck y n "patch base_url: $R"
 R=$(curl -s -b "$A" -H "$J" -d '{"token":"tok-rotated-2"}' -X PATCH $B/repos/$RID)
-echo "$R" | grep -q '"token":"tok-rotated-2"' && ck y y "repo token rotation returned once" || ck y n "rotation: $R"
+echo "$R" | grep -q '"token"' && ck n n "rotation returns a token key" || ck y y "rotation: no token key in the response"
+echo "$R" | grep -q 'tok-rotated-2' && ck n n "rotation echoes the submitted token" || ck y y "rotation: submitted token never echoed"
+echo "$R" | grep -q '"token_set":true' && ck y y "rotation: token_set true" || ck y n "rotation token_set missing: $R"
 
 # --- project link via M1 fields ---
 curl -s -b "$A" -H "$J" -d '{"slug":"acme-team","name":"Acme team"}' $B/workspaces/acme/teams >/dev/null
@@ -854,9 +859,9 @@ else
   TOK=$(gsa_jwt "$GHOST" "$SDQ" "$PRJID" merge "$FUT")
   ck 401 "$(code -X POST -H "$J" -d '{}' $B/internal/runs/$GHOST/events)" "no token -> 401"
   ck 401 "$(code -b "$A" -X POST -H "$J" -d '{}' $B/internal/runs/$GHOST/events)" "session cookie -> 401 (not an auth group)"
-  R=$(curl -s -b "$A" -H "$J" -d '{"name":"runner","expires_in_days":1}' $B/pats)
-  PT=$(echo "$R" | grep -o '"token":"pac_[^"]*"' | cut -d'"' -f4)
-  ck 401 "$(code -X POST -H "Authorization: Bearer $PT" -H "$J" -d '{}' $B/internal/runs/$GHOST/events)" "PAT bearer -> 401"
+  # The "PAT bearer -> 401" case moved to the dedicated write-only PAT
+  # section below: the API can no longer mint a PAT, so that check needs the
+  # SQL fixture there rather than an API-minted token.
   ck 401 "$(code -X POST -H "Authorization: Bearer gsa_garbage" -H "$J" -d '{}' $B/internal/runs/$GHOST/events)" "garbage gsa_ -> 401"
   ck 401 "$(code -X POST -H "Authorization: Bearer $(gsa_jwt "$GHOST" "$SDQ" "$PRJID" merge "$PAST")" -H "$J" -d '{}' $B/internal/runs/$GHOST/events)" "expired -> 401"
   ck 401 "$(code -X POST -H "Authorization: Bearer $(gsa_jwt "$GHOST" "$SDQ" "$PRJID" merge "$FUT" session)" -H "$J" -d '{}' $B/internal/runs/$GHOST/events)" "wrong typ -> 401"
@@ -886,6 +891,72 @@ else
   sql "DELETE FROM run_event WHERE run_id='$GHOST'; DELETE FROM run WHERE id='$GHOST'"
 fi
 
+# ================================================================ S5c: PATs (write-only)
+#
+# New API PAT creation is disabled: POST /pats is a 409-only stub (stable
+# code + message, no token material, no row inserted) — the same contract for
+# a valid, empty, malformed or unknown-field body. Existing tokens stay
+# valid, listable as metadata and revocable; provisioning a NEW token is an
+# out-of-band operation, so the fixture below stages the row directly in the
+# DB (sha256 of a known plaintext) instead of minting it through the API.
+#
+# Needs the same SQL access as S3/S4 (PACWAI_SMOKE_DB + docker exec
+# pacwai-smoke-db). Deliberately OUTSIDE the PACWAI_SECRET_KEY conditional
+# above: this section forges no JWT and must not be skipped with S5.
+
+echo "== S5c: PATs (write-only) =="
+
+PATFX_ID="pat_smoke_$(date +%s)"
+PATFX_NAME="smoke write-only fixture"
+PATFX_PLAIN="pac_smoke_$(date +%s)_fixture"
+PATFX_HASH=$(printf '%s' "$PATFX_PLAIN" | openssl dgst -sha256 | awk '{print $NF}')
+# The fixture belongs to a real user: resolve ada from the DB (the API cannot
+# create PATs, so the row has to be staged against an existing account).
+if [ -z "$PATFX_HASH" ]; then
+  ck y n "S5c prerequisites: cannot sha256 the fixture plaintext (openssl unavailable)"
+elif ! PATFX_UID=$(sqlq "SELECT id FROM users WHERE email='ada@example.com'"); then
+  ck y n "S5c prerequisites: SQL fixture access failed (docker exec pacwai-smoke-db psql -U pacwai -d '$DB')"
+elif [ -z "$PATFX_UID" ]; then
+  ck y n "S5c prerequisites: ada@example.com not found in PACWAI_SMOKE_DB='$DB' (the smoke user must exist)"
+else
+  # --- stage the existing PAT (the out-of-band provisioning shape) ---
+  sql "INSERT INTO pat (id, user_id, name, token_hash) VALUES ('$PATFX_ID', '$PATFX_UID', '$PATFX_NAME', '$PATFX_HASH')"
+  PATFX_BEFORE=$(sqlq "SELECT count(*) FROM pat WHERE user_id='$PATFX_UID'")
+  ck 1 "$(sqlq "SELECT count(*) FROM pat WHERE id='$PATFX_ID'")" "S5c: existing PAT fixture staged"
+
+  # --- creation is disabled: authenticated 409, stable message, no token ---
+  R=$(curl -s -b "$A" -H "$J" -d '{"name":"runner","expires_in_days":1}' $B/pats)
+  ck 409 "$(code -b "$A" -H "$J" -d '{"name":"runner","expires_in_days":1}' $B/pats)" "S5c: PAT create disabled -> 409"
+  echo "$R" | grep -q '"code":"conflict"' && ck y y "S5c: PAT 409 code conflict" || ck y n "S5c PAT code: $R"
+  echo "$R" | grep -q 'PAT creation is disabled; existing tokens remain valid and provisioning is handled out of band' \
+    && ck y y "S5c: PAT 409 stable message" || ck y n "S5c PAT message: $R"
+  echo "$R" | grep -q '"token"' && ck n n "S5c: PAT 409 returns a token key" || ck y y "S5c: PAT 409 returns no token key"
+  echo "$R" | grep -q 'pac_' && ck n n "S5c: PAT 409 returns token material" || ck y y "S5c: PAT 409 returns no token material"
+  ck "$PATFX_BEFORE" "$(sqlq "SELECT count(*) FROM pat WHERE user_id='$PATFX_UID'")" "S5c: the 409 inserts no pat row"
+  ck 401 "$(code -H "$J" -d '{"name":"runner"}' $B/pats)" "S5c: unauthenticated PAT create -> 401 (not 409)"
+
+  # --- the existing PAT is listable as metadata, never as a token ---
+  R=$(curl -s -b "$A" $B/pats)
+  echo "$R" | grep -q "\"id\":\"$PATFX_ID\"" && echo "$R" | grep -q "\"name\":\"$PATFX_NAME\"" \
+    && ck y y "S5c: existing PAT listed with metadata" || ck y n "S5c PAT list: $R"
+  echo "$R" | grep -q '"token"' && ck n n "S5c: PAT list returns a token key" || ck y y "S5c: PAT list returns no token key"
+  echo "$R" | grep -q "$PATFX_PLAIN" && ck n n "S5c: PAT list leaks the plaintext" || ck y y "S5c: PAT list never contains the plaintext"
+  echo "$R" | grep -q "$PATFX_HASH" && ck n n "S5c: PAT list leaks the hash" || ck y y "S5c: PAT list never contains the hash"
+
+  # --- the existing PAT still authenticates, then can be revoked ---
+  ck 200 "$(code -H "Authorization: Bearer $PATFX_PLAIN" $B/me)" "S5c: existing PAT bearer /me -> 200"
+  ck 401 "$(code -X POST -H "Authorization: Bearer $PATFX_PLAIN" -H "$J" -d '{}' $B/internal/runs/run_no_such_run/events)" "S5c: PAT bearer -> 401 on internal endpoints (GSA-only)"
+  ck 200 "$(code -b "$A" -X DELETE $B/pats/$PATFX_ID)" "S5c: revoke existing PAT -> 200"
+  ck 0 "$(sqlq "SELECT count(*) FROM pat WHERE id='$PATFX_ID'")" "S5c: revoked PAT row is gone"
+  ck 401 "$(code -H "Authorization: Bearer $PATFX_PLAIN" $B/me)" "S5c: revoked PAT bearer -> 401"
+
+  # --- cleanup: the fixture row is never left behind ---
+  sql "DELETE FROM pat WHERE id='$PATFX_ID'"
+fi
+
+echo "----"
+echo "PASS=$pass FAIL=$fail"
+
 # ================================================================ S11: agent sessions
 #
 # Interactive agent sessions (owner-only), the user's own credentials
@@ -898,9 +969,10 @@ echo "== S11: agent sessions =="
 C=$(code -b "$A" -H "$J" -d '{"email":"bob@example.com","role":"developer"}' $B/projects/$PRJID/members)
 { [ "$C" = 201 ] || [ "$C" = 409 ]; } && ck y y "bob in project (201/409)" || ck y n "bob project member: $C"
 
-# --- user secrets: token returned once, never in lists ---
+# --- user secrets: write-only — metadata only, never the submitted token ---
 R=$(curl -s -b "$A" -H "$J" -d '{"kind":"git","token":"ghp_aduTOKEN"}' $B/me/secrets)
-echo "$R" | grep -q '"token":"ghp_aduTOKEN"' && ck y y "secret create: token returned once" || ck y n "secret create: $R"
+echo "$R" | grep -q '"token"' && ck n n "secret create returns a token key" || ck y y "secret create: no token key in the response"
+echo "$R" | grep -q 'ghp_aduTOKEN' && ck n n "secret create echoes the submitted token" || ck y y "secret create: submitted token never echoed"
 echo "$R" | grep -q '"kind":"git"' && ck y y "secret create: kind git" || ck y n "secret kind git"
 R=$(curl -s -b "$A" $B/me/secrets)
 echo "$R" | grep -q 'ghp_aduTOKEN' && ck n n "secret list leaks token" || ck y y "secret list never contains token"

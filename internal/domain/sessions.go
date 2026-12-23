@@ -11,9 +11,9 @@
 // another project 404s too.
 //
 // Credentials (user_secret) are AES-256-GCM at rest — the model_provider
-// / repo convention — and the plaintext is returned once at creation,
-// never again. Decryption for session-container injection lands with the
-// pod lifecycle (S11a-ii).
+// / repo convention — and the plaintext is write-only: API responses never
+// return it. Decryption for session-container injection lands with the pod
+// lifecycle (S11a-ii).
 package domain
 
 import (
@@ -87,9 +87,9 @@ func (s *Service) getPreferredAgent(ctx context.Context, userID string) (string,
 }
 
 // CreateUserSecret stores one of the user's credentials, encrypted at
-// rest. The plaintext is the caller's own token (echoed once by the
-// handler); a second secret of the same kind conflicts — revoke (delete)
-// then re-create to rotate.
+// rest. The plaintext is the caller's own write-only token and is never
+// echoed by the handler; a second secret of the same kind conflicts —
+// revoke (delete) then re-create to rotate.
 func (s *Service) CreateUserSecret(ctx context.Context, userID, kind, token string) (*models.UserSecret, error) {
 	if !validSecretKind(kind) {
 		return nil, org.ErrInvalidf("kind must be %q", models.SecretKindGit)

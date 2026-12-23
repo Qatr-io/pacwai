@@ -29,7 +29,7 @@
 //     stage_permissions. stage_permissions absent = unchanged, null =
 //     invalid (422), present map = full replacement of the five-stage
 //     matrix; read_write on ideate/plan/review is rejected; a rotated token
-//     is shown exactly once.
+//     is stored encrypted and never echoed back (write-only).
 //   - Project links (GET/POST /projects/{id}/repos,
 //     GET /projects/{id}/repos/options, DELETE /projects/{id}/repos/{repoId},
 //     PUT/DELETE /projects/{id}/repos/{repoId}/token): reading links needs a
@@ -38,13 +38,15 @@
 //     or ws admin. Link entries expose source ("workspace"|"project"),
 //     token_set and override_token_set flags — never secrets.
 //   - Canonical mutation envelopes: POST link -> 201 {"project_repo": row};
-//     PUT override -> 200 {"project_repo": row, "token": plaintext shown
-//     once}; DELETE override -> 200 {"project_repo": row}; DELETE link ->
-//     200 {"ok": true}. Link rows key the repo by "id" and name the
-//     credential origin "source" (never credential_source/repo_id); listing
-//     and options both use the {"repos": [...]} envelope.
-//   - Override tokens (PUT .../token) are shown once, like the PAT pattern;
-//     DELETE .../token returns the link to workspace inheritance.
+//     PUT override -> 200 {"project_repo": row}; DELETE override -> 200
+//     {"project_repo": row}; DELETE link -> 200 {"ok": true}. Link rows key
+//     the repo by "id" and name the credential origin "source" (never
+//     credential_source/repo_id); listing and options both use the
+//     {"repos": [...]} envelope.
+//   - Credential writes are write-only (repo create/rotate, project override
+//     token): the token travels only through the request, is stored
+//     encrypted, and no response ever carries a "token" key or its
+//     plaintext; DELETE .../token returns the link to workspace inheritance.
 //   - Cross-workspace: a repo of another workspace can never be linked,
 //     listed or administered from this workspace; a foreign ws admin gets
 //     404 everywhere on this workspace's resources.
@@ -454,11 +456,12 @@ func gitReposAssertStagePerms(t *testing.T, entry map[string]any, want map[strin
 }
 
 // gitReposAssertKeysClean walks the response JSON and rejects credential
-// storage leaks: no key may be named "token" (unless allowToken — the
-// show-once create/rotate responses) nor carry "secret", "blob" or "encrypt"
-// in its name; metadata flags (token_set, token_access, override_token_set)
-// are allowed. Any plaintext listed must not appear anywhere in the raw body.
-func gitReposAssertKeysClean(t *testing.T, rec *httptest.ResponseRecorder, allowToken bool, plaintexts ...string) {
+// storage leaks: no key may be named "token" (every credential write is
+// write-only — the plaintext is never echoed) nor carry "secret", "blob" or
+// "encrypt" in its name; metadata flags (token_set, token_access,
+// override_token_set) are allowed. Any plaintext listed must not appear
+// anywhere in the raw body.
+func gitReposAssertKeysClean(t *testing.T, rec *httptest.ResponseRecorder, plaintexts ...string) {
 	t.Helper()
 	raw := rec.Body.String()
 	for _, p := range plaintexts {
@@ -476,7 +479,7 @@ func gitReposAssertKeysClean(t *testing.T, rec *httptest.ResponseRecorder, allow
 		case map[string]any:
 			for k, child := range tv {
 				lk := strings.ToLower(k)
-				if !allowToken && lk == "token" {
+				if lk == "token" {
 					t.Errorf("response key %q at %s must not carry token material", k, path)
 				}
 				if strings.Contains(lk, "secret") || strings.Contains(lk, "blob") || strings.Contains(lk, "encrypt") {
@@ -493,18 +496,12 @@ func gitReposAssertKeysClean(t *testing.T, rec *httptest.ResponseRecorder, allow
 	walk("$", doc)
 }
 
-// gitReposAssertNoSecrets is for read/list responses: no plaintext, no token
-// key, no blob/secret/encrypt key.
+// gitReposAssertNoSecrets is the single credential-leak assertion used for
+// EVERY response, reads and write-only credential writes alike: no
+// plaintext, no "token" key, no blob/secret/encrypt key.
 func gitReposAssertNoSecrets(t *testing.T, rec *httptest.ResponseRecorder, plaintexts ...string) {
 	t.Helper()
-	gitReposAssertKeysClean(t, rec, false, plaintexts...)
-}
-
-// gitReposAssertNoBlobKeys is for the show-once create/rotate responses: the
-// top-level token is expected, but no encrypted blob may be serialized.
-func gitReposAssertNoBlobKeys(t *testing.T, rec *httptest.ResponseRecorder, plaintexts ...string) {
-	t.Helper()
-	gitReposAssertKeysClean(t, rec, true, plaintexts...)
+	gitReposAssertKeysClean(t, rec, plaintexts...)
 }
 
 // ---------- workspace registry: authorization + metadata ----------
@@ -512,7 +509,7 @@ func gitReposAssertNoBlobKeys(t *testing.T, rec *httptest.ResponseRecorder, plai
 // TestGitRepoRegistryAuthorization pins the workspace-registry gate and the
 // credential-free metadata contract:
 //
-//   - ws admin: list, create (token shown once), get;
+//   - ws admin: list, create (write-only: metadata only), get;
 //   - ws member / project maintainer: 403 on every registry route — project
 //     maintainer rights never reach the workspace registry;
 //   - foreign ws admin: 404 everywhere (workspace existence not revealed);
@@ -552,16 +549,13 @@ func TestGitRepoRegistryAuthorization(t *testing.T) {
 		gitReposAssertStagePerms(t, e, map[string]string{})
 	})
 
-	t.Run("ws admin creates a repo and sees the token once", func(t *testing.T) {
+	t.Run("ws admin creates a repo and gets metadata only", func(t *testing.T) {
 		const token = "glpat-delta-create-once"
 		rec := fx.do(t, http.MethodPost, "/api/v1/workspaces/ws-alpha/repos", gitReposUserWSAdmin,
 			`{"provider":"gitea","base_url":"https://git.alpha.example.com","owner":"acme","name":"delta","token":"`+token+`"}`)
 		gitReposStatus(t, rec, http.StatusCreated)
-		gitReposAssertNoBlobKeys(t, rec)
-		doc := gitReposDoc(t, rec)
-		if got, _ := doc["token"].(string); got != token {
-			t.Errorf("create response token = %q, want the plaintext shown exactly once", got)
-		}
+		// Write-only: the submitted token is stored, never echoed back.
+		gitReposAssertNoSecrets(t, rec, token)
 		repo := gitReposRepoObj(t, rec)
 		if id, _ := repo["id"].(string); id == "" {
 			t.Error("created repo has no id")
@@ -673,15 +667,12 @@ func TestGitRepoRegistryPatchMetadata(t *testing.T) {
 		gitReposAssertStagePerms(t, repo, map[string]string{})
 	})
 
-	t.Run("rotates the token and shows it once", func(t *testing.T) {
+	t.Run("rotates the token write-only", func(t *testing.T) {
 		rec := patch(t, gitReposUserWSAdmin, `{"token":"glpat-rotated-0001"}`)
 		gitReposStatus(t, rec, http.StatusOK)
-		gitReposAssertNoBlobKeys(t, rec)
-		doc := gitReposDoc(t, rec)
-		if got, _ := doc["token"].(string); got != "glpat-rotated-0001" {
-			t.Errorf("rotate response token = %q, want the new plaintext shown once", got)
-		}
-		// Show-once: the next GET never carries the token or the blob again.
+		// The rotation is persisted but the response never echoes it.
+		gitReposAssertNoSecrets(t, rec, "glpat-rotated-0001")
+		// Write-only: no later GET carries the token or the blob either.
 		get := fx.do(t, http.MethodGet, repoPath, gitReposUserWSAdmin, "")
 		gitReposStatus(t, get, http.StatusOK)
 		gitReposAssertNoSecrets(t, get, "glpat-rotated-0001")
@@ -957,8 +948,8 @@ func TestGitRepoProjectLinksAuthorization(t *testing.T) {
 
 // TestGitRepoProjectLinksListingAndOverride pins the multi-link listing and
 // the override lifecycle: inheritance flags, per-link override independence,
-// show-once override tokens, validation, explicit clear-back-to-inheritance,
-// and unlink scoping.
+// write-only override tokens (the submitted token is never echoed),
+// validation, explicit clear-back-to-inheritance, and unlink scoping.
 func TestGitRepoProjectLinksListingAndOverride(t *testing.T) {
 	fx := newGitReposPGFixture(t)
 	link := func(t *testing.T, user, project, repoID string) {
@@ -1021,15 +1012,13 @@ func TestGitRepoProjectLinksListingAndOverride(t *testing.T) {
 		}
 	})
 
-	t.Run("override token is shown once and flips the source", func(t *testing.T) {
+	t.Run("override token is stored write-only and flips the source", func(t *testing.T) {
 		rec := fx.do(t, http.MethodPut, "/api/v1/projects/prj-one/repos/rpo-alpha-1/token", gitReposUserMaint,
 			`{"token":"glpat-override-0001","token_access":"read_write"}`)
 		gitReposStatus(t, rec, http.StatusOK)
-		gitReposAssertNoBlobKeys(t, rec)
-		doc := gitReposDoc(t, rec)
-		if got, _ := doc["token"].(string); got != "glpat-override-0001" {
-			t.Errorf("override response token = %q, want the plaintext shown once", got)
-		}
+		// Write-only: the response carries the link metadata, never the
+		// submitted override token.
+		gitReposAssertNoSecrets(t, rec, "glpat-override-0001")
 		pr := gitReposProjectRepoObj(t, rec)
 		if got := gitReposStr(t, pr, "id"); got != "rpo-alpha-1" {
 			t.Errorf("project_repo.id = %q, want %q", got, "rpo-alpha-1")
@@ -1073,15 +1062,11 @@ func TestGitRepoProjectLinksListingAndOverride(t *testing.T) {
 		}
 	})
 
-	t.Run("replacing the override shows the new token once", func(t *testing.T) {
+	t.Run("replacing the override stays write-only", func(t *testing.T) {
 		rec := fx.do(t, http.MethodPut, "/api/v1/projects/prj-one/repos/rpo-alpha-1/token", gitReposUserMaint,
 			`{"token":"glpat-override-0002","token_access":"read"}`)
 		gitReposStatus(t, rec, http.StatusOK)
-		gitReposAssertNoBlobKeys(t, rec)
-		doc := gitReposDoc(t, rec)
-		if got, _ := doc["token"].(string); got != "glpat-override-0002" {
-			t.Errorf("replace response token = %q, want the new plaintext", got)
-		}
+		gitReposAssertNoSecrets(t, rec, "glpat-override-0002")
 		pr := gitReposProjectRepoObj(t, rec)
 		if got := gitReposStr(t, pr, "id"); got != "rpo-alpha-1" {
 			t.Errorf("project_repo.id = %q, want %q", got, "rpo-alpha-1")
@@ -1247,10 +1232,10 @@ func TestGitRepoCrossWorkspaceIsolation(t *testing.T) {
 		rec := fx.do(t, http.MethodPost, "/api/v1/workspaces/ws-beta/repos", gitReposUserForeign,
 			`{"provider":"gitea","base_url":"https://git.beta.example.com","owner":"beta","name":"warm","token":"glpat-beta-warm"}`)
 		gitReposStatus(t, rec, http.StatusCreated)
-		gitReposAssertNoBlobKeys(t, rec)
-		doc := gitReposDoc(t, rec)
-		if got, _ := doc["token"].(string); got != "glpat-beta-warm" {
-			t.Errorf("beta create token = %q, want the shown-once plaintext", got)
+		// Write-only here too: the repo is registered, the token is not echoed.
+		gitReposAssertNoSecrets(t, rec, "glpat-beta-warm")
+		if id, _ := gitReposRepoObj(t, rec)["id"].(string); id == "" {
+			t.Error("created beta repo has no id")
 		}
 	})
 }

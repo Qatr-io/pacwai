@@ -92,10 +92,10 @@ type ApprovalDecision struct {
 }
 
 // Repo is a workspace-scoped external repository reference. The token is
-// stored AES-256-GCM encrypted (SecretsEncrypted json:"-") and returned
-// once at creation (PAT / model-provider pattern). Uniqueness is
-// case-insensitive on (workspace, provider, owner, name) — Gitea and
-// GitHub treat repository names case-insensitively. TokenAccess declares
+// stored AES-256-GCM encrypted (SecretsEncrypted json:"-") and is write-only:
+// API responses never return it; credential presence is exposed as metadata.
+// Uniqueness is case-insensitive on (workspace, provider, owner, name) — Gitea
+// and GitHub treat repository names case-insensitively. TokenAccess declares
 // the capability of the stored credential and StagePermissions the
 // workspace stage policy ({stage: "read"|"read_write"}; an absent stage
 // denies) — see migration 0016.

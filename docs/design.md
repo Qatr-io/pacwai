@@ -447,8 +447,12 @@ POST   /api/v1/auth/register            (bootstrap : 1er user = admin instance ;
                                           désactivable PACWAI_OPEN_REGISTER=false)
 POST   /api/v1/auth/login | /logout
 GET/PATCH /api/v1/me                   (profil + agent préféré du compte)
-GET/POST/DELETE /api/v1/pats            (domaine personnel)
-GET/POST/DELETE /api/v1/me/secrets      (credential Git personnel ; kind provider retiré)
+GET/POST/DELETE /api/v1/pats            (domaine personnel — POST désactivé :
+                                          409 « PAT creation is disabled », les
+                                          PAT existants restent valides/révocables,
+                                          provisioning hors bande en follow-up)
+GET/POST/DELETE /api/v1/me/secrets      (credential Git personnel ; kind provider retiré ;
+                                          write-only : réponse = métadonnées `secret`)
 
 # instance (admin)
 GET    /api/v1/instance/workspaces
@@ -499,6 +503,14 @@ design portés de GitSeed, Apache-2.0 → NOTICE).
 - Secrets (token repo, client_secret OIDC) : AES-256-GCM, clé =
   `PACWAI_SECRET_KEY` ; jamais logués, jamais dans les réponses API, jamais
   dans le container agent (phase 2).
+- **Credentials write-only** : tous les credentials Git et tous les PAT
+  (y compris les PAT API/CLI `pac_…`) sont write-only — le plaintext ne
+  circule que dans la requête, les réponses portent uniquement les
+  métadonnées (`secret`, `repo`, `project_repo`), sans clé `token`. La
+  création de nouveaux PAT API est désactivée dans le MVP (`POST /pats` →
+  409, message stable) ; les PAT existants restent valides pour
+  l'authentification, listables et révocables. Le provisioning de nouveaux
+  PAT se fait hors bande (follow-up).
 - Tokens éphémères `gsa_` scopés seed/stage, jamais de droits humains.
 - Audit hash-chained (M3) sur : auth, membership, policy, approvals, delivery.
 
