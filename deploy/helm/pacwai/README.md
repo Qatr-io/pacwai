@@ -39,6 +39,8 @@ even with open registration disabled.
 | `config.openRegister` | `false` | keep self-registration open after bootstrap |
 | `config.cookieSecure` | `false` | `Secure` session cookie (enable behind TLS) |
 | `config.sessionTTL` | `""` (30 d) | session lifetime, Go duration |
+| `config.migrationLockTimeout` | `"240s"` | maximum wait for another replica's migrations, Go duration |
+| `config.migrationStartupProbe.periodSeconds` / `failureThreshold` | `10` / `30` | startup probe budget (300 s by default) |
 | `secret.create` | `true` | generate the Secret |
 | `secret.existingSecret` | `""` | reuse an existing Secret (`create: false`) |
 | `secret.values.secretKey` | `""` (generated) | 32+ char signing/encryption key |
@@ -51,6 +53,16 @@ even with open registration disabled.
 Generated secrets (signing key, DB password) are created on install and
 preserved across upgrades via `lookup`; set explicit values in
 `secret.values` to pin them.
+
+## Migration startup budget
+
+The HTTP server starts only after migrations finish. The startup probe keeps
+liveness and readiness disabled during that work; its default budget is
+`10 × 30 = 300 s`. If the expected lock wait plus migration time exceeds that
+budget, increase `config.migrationStartupProbe.failureThreshold` and/or
+`periodSeconds`. Keep the probe budget above `config.migrationLockTimeout` and
+the longest expected migration run; the application rejects malformed or
+non-positive lock timeouts.
 
 ## Upgrade note: Deployment selector isolation
 

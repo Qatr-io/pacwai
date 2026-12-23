@@ -45,6 +45,13 @@ spec:
                 name: {{ include "pacwai.fullname" . }}-config
             - secretRef:
                 name: {{ include "pacwai.secretName" . }}
+          startupProbe:
+            httpGet:
+              path: /api/v1/healthz
+              port: http
+            periodSeconds: {{ .Values.config.migrationStartupProbe.periodSeconds }}
+            failureThreshold: {{ .Values.config.migrationStartupProbe.failureThreshold }}
+            timeoutSeconds: {{ .Values.config.migrationStartupProbe.timeoutSeconds }}
           livenessProbe:
             httpGet:
               path: /api/v1/healthz

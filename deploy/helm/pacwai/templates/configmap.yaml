@@ -7,6 +7,7 @@ metadata:
     {{- include "pacwai.labels" . | nindent 4 }}
 data:
   PACWAI_HTTP_ADDR: ":8080"
+  PACWAI_MIGRATION_LOCK_TIMEOUT: {{ .Values.config.migrationLockTimeout | quote }}
   PACWAI_OPEN_REGISTER: {{ .Values.config.openRegister | quote }}
   PACWAI_COOKIE_SECURE: {{ .Values.config.cookieSecure | quote }}
   PACWAI_MODEL_DISCOVERY_ENABLED: {{ .Values.config.modelDiscovery.enabled | quote }}

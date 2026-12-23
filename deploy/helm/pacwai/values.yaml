@@ -28,6 +28,16 @@ config:
   sessionTTL: ""
   # Scheduler tick period (Go duration, e.g. "15s"). Empty = 15s.
   schedulerInterval: ""
+  # Maximum time a replica waits for another replica to finish migrations.
+  # Must be a positive Go duration; empty uses the application default of 240s.
+  migrationLockTimeout: "240s"
+  # Startup probe budget for migrations before the HTTP server starts. The
+  # product of periodSeconds and failureThreshold must exceed the longest
+  # expected lock wait plus migration time.
+  migrationStartupProbe:
+    periodSeconds: 10
+    failureThreshold: 30
+    timeoutSeconds: 3
   # Optional backend discovery of upstream provider model IDs. It is disabled
   # by default; discovered IDs only pre-fill the UI draft and are never saved
   # automatically. Allowlist entries are exact normalized base URLs, not domain

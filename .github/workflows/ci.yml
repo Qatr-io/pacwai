@@ -72,6 +72,8 @@ jobs:
         run: helm template pacwai deploy/helm/pacwai > /tmp/pacwai-chart.yaml
       - name: Check Deployment selector isolation
         run: python3 deploy/helm/pacwai/tests/selector_isolation.py /tmp/pacwai-chart.yaml
+      - name: Check migration startup probe
+        run: python3 deploy/helm/pacwai/tests/migration_startup.py /tmp/pacwai-chart.yaml
       - name: Render external-db variant
         run: |
           helm template pacwai deploy/helm/pacwai --set postgres.enabled=false --set postgres.external.url=postgres://u:p@h:5432/d > /tmp/pacwai-chart-external.yaml
