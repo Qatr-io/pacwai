@@ -51,6 +51,10 @@ type Service struct {
 	// can shorten them without mutating process-global state.
 	sessionStorageLeaseTxTimeout time.Duration
 	sessionPodTeardownTimeout    time.Duration
+	// AI proxy runtime is opt-in. The zero value preserves the historical
+	// direct-provider session path; enabling it never falls back to that path.
+	aiProxyEnabled bool
+	aiProxyURL     string
 }
 
 // New builds the domain service. secretKey derives the AES key used to

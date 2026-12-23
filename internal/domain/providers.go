@@ -109,8 +109,8 @@ func validateProviderInput(name, slug, baseURL string) error {
 		return org.ErrInvalidf("base_url must not contain credentials")
 	}
 	// HTTP and private/loopback hosts are intentional: self-hosted gateways and
-	// local development use them. The MVP only stores the URL and never fetches
-	// it, so this is not an SSRF surface in the current runtime.
+	// local development use them. Fetches are constrained separately by session
+	// NetworkPolicy egress and by discovery allowlist/internal-CIDR controls.
 	return nil
 }
 
@@ -653,7 +653,7 @@ func oScopeRank(o *models.ModelProviderKeyOverride) int {
 // ResolveModelProviderForContext selects the nearest effective default using
 // the same targeted path as session startup. The nil result from the targeted
 // helper is an explicit conflict for API callers; session startup handles nil
-// itself to retain only the legacy fallback.
+// itself to refuse the start explicitly.
 func (s *Service) ResolveModelProviderForContext(ctx context.Context, context ProviderContext) (*models.EffectiveModelProvider, error) {
 	effective, err := s.findDefaultModelProviderForContext(ctx, context)
 	if err != nil {

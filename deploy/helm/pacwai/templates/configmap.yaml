@@ -12,6 +12,11 @@ data:
   PACWAI_MODEL_DISCOVERY_ENABLED: {{ .Values.config.modelDiscovery.enabled | quote }}
   PACWAI_MODEL_DISCOVERY_ALLOWLIST: {{ join "," .Values.config.modelDiscovery.allowlist | quote }}
   PACWAI_MODEL_DISCOVERY_ALLOW_INTERNAL_CIDRS: {{ join "," .Values.config.modelDiscovery.allowInternalCidrs | quote }}
+  PACWAI_AI_PROXY_ENABLED: {{ .Values.config.aiProxy.enabled | quote }}
+  {{- if .Values.config.aiProxy.enabled }}
+  PACWAI_AI_PROXY_URL: {{ .Values.config.aiProxy.url | quote }}
+  PACWAI_AI_PROXY_ALLOW_INTERNAL_CIDRS: {{ join "," .Values.config.aiProxy.allowInternalCidrs | quote }}
+  {{- end }}
   PACWAI_RUNNER_MODE: {{ .Values.runner.mode | quote }}
   {{- if eq .Values.runner.mode "k8s" }}
   PACWAI_K8S_NAMESPACE_PREFIX: {{ .Values.runner.k8s.namespacePrefix | quote }}

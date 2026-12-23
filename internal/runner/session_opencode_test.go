@@ -116,9 +116,9 @@ func TestBuildSessionPodInjectsOpenCodeConfig(t *testing.T) {
 // opencode.json when the variable is present, so an empty value would clobber
 // the image's own configuration with an empty document.
 func TestBuildSessionPodOmitsEmptyOpenCodeConfig(t *testing.T) {
-	// The legacy path: no default provider resolved, so the domain generates no
-	// configuration and the user's personal provider key stays the only
-	// credential the pod carries.
+	// The no-configuration path: the domain generated no configuration, so the
+	// pod carries only the credential channel — the request's provider token
+	// must still reach the pod unchanged.
 	req := SessionRequest{
 		SessionID:      "ses_ocfg_2",
 		WorkspaceSlug:  "acme",
@@ -167,11 +167,12 @@ func TestK8sSessionStartInjectsOpenCodeConfig(t *testing.T) {
 	}
 }
 
-// TestK8sSessionStartOmitsEmptyOpenCodeConfig pins the legacy path end to end:
-// with no configuration the created pod carries no PACWAI_OPENCODE_CONFIG, and
-// the pre-existing PACWAI_PROVIDER_TOKEN credential is still delivered unchanged
-// (an empty token stays an empty value — see TestBuildSessionPodOptionalFields).
-func TestK8sSessionStartOmitsEmptyOpenCodeConfigAndKeepsLegacyToken(t *testing.T) {
+// TestK8sSessionStartOmitsEmptyOpenCodeConfig pins the no-configuration path
+// end to end: with no configuration the created pod carries no
+// PACWAI_OPENCODE_CONFIG, and the pre-existing PACWAI_PROVIDER_TOKEN credential
+// is still delivered unchanged (an empty token stays an empty value — see
+// TestBuildSessionPodOptionalFields).
+func TestK8sSessionStartOmitsEmptyOpenCodeConfigAndKeepsToken(t *testing.T) {
 	ctx := context.Background()
 	client := fake.NewSimpleClientset()
 	s := NewK8sSession(client, sessionTestCfg())
@@ -195,7 +196,7 @@ func TestK8sSessionStartOmitsEmptyOpenCodeConfigAndKeepsLegacyToken(t *testing.T
 		t.Errorf("created pod sets %s although no configuration was resolved", openCodeEnvVar)
 	}
 	if got, ok := envValue(c, providerTokenEnvVar); !ok || got != req.ProviderToken {
-		t.Errorf("env %s = (%q, %v), want (%q, true) — the legacy credential must keep reaching the pod",
+		t.Errorf("env %s = (%q, %v), want (%q, true) — the resolved provider credential must keep reaching the pod",
 			providerTokenEnvVar, got, ok, req.ProviderToken)
 	}
 }

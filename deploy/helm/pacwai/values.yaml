@@ -36,6 +36,14 @@ config:
     enabled: false
     allowlist: []
     allowInternalCidrs: []
+  # Optional in-process AI reverse proxy for proxified interactive sessions.
+  # Disabled by default. The internal URL is the Pacwai ClusterIP base, never
+  # an upstream provider. Internal CIDRs are a separate control-plane egress
+  # opt-in and are never added to session or discovery egress lists.
+  aiProxy:
+    enabled: false
+    url: ""
+    allowInternalCidrs: []
 
 # --- Secrets (Kubernetes Secret) --------------------------------------------
 secret:

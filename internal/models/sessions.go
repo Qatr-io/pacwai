@@ -12,10 +12,11 @@ const (
 	SessionStopped = "stopped"
 	SessionError   = "error"
 
-	// user_secret kinds — the two credential classes a session is
-	// launched with (the user's git PAT and their model-provider PAT).
-	SecretKindGit      = "git"
-	SecretKindProvider = "provider"
+	// user_secret kind — the one credential class a session is launched with
+	// (the user's git PAT). The legacy provider class is retired: model-provider
+	// credentials live in the shared model_provider definitions, not in a
+	// personal secret.
+	SecretKindGit = "git"
 )
 
 func NewAgentSessionID() string { return newDomainID("ses") }
@@ -32,14 +33,14 @@ func NewUserSecretID() string   { return newDomainID("usec") }
 // sanitized/validated (git-ref, not shell) before the pod launch feeds it
 // to clone/checkout (see @check S11a review).
 type AgentSession struct {
-	ID           string  `json:"id"`
-	UserID       string  `json:"user_id"`
-	ProjectID    string  `json:"project_id"`
-	AgentID      *string `json:"agent_id"`
-	Title        string  `json:"title"`
-	Ref          *string `json:"ref"`
-	Status       string  `json:"status"`
-	Saved        bool    `json:"saved"`
+	ID        string  `json:"id"`
+	UserID    string  `json:"user_id"`
+	ProjectID string  `json:"project_id"`
+	AgentID   *string `json:"agent_id"`
+	Title     string  `json:"title"`
+	Ref       *string `json:"ref"`
+	Status    string  `json:"status"`
+	Saved     bool    `json:"saved"`
 	// PersistentStorage selects the persistent workspace: a deterministic
 	// ReadWriteOnce PVC per (user, project) pair instead of the historical
 	// emptyDir (plan §1). False is the zero value and keeps the emptyDir
@@ -52,15 +53,15 @@ type AgentSession struct {
 	// until a persistent start records one — serialized as null, never
 	// omitted. The session PATCH cannot change it (plan §1: a size change
 	// is an explicit growth at start, never a silent field edit).
-	StorageSize   *string `json:"storage_size"`
-	K8sNamespace  *string `json:"k8s_namespace,omitempty"`
-	K8sPod        *string `json:"k8s_pod,omitempty"`
-	CreatedAt     any     `json:"created_at"`
-	UpdatedAt     any     `json:"updated_at"`
+	StorageSize  *string `json:"storage_size"`
+	K8sNamespace *string `json:"k8s_namespace,omitempty"`
+	K8sPod       *string `json:"k8s_pod,omitempty"`
+	CreatedAt    any     `json:"created_at"`
+	UpdatedAt    any     `json:"updated_at"`
 }
 
-// UserSecret is one of the user's stored credentials (git PAT, provider
-// PAT). TokenEncrypted is AES-256-GCM and json:"-" — it is never
+// UserSecret is one of the user's stored credentials (the git PAT).
+// TokenEncrypted is AES-256-GCM and json:"-" — it is never
 // serialized; the plaintext is returned once at creation and decrypted
 // only for session-container injection (domain-internal).
 type UserSecret struct {

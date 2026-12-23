@@ -27,17 +27,7 @@ END DESC, model_provider.name, model_provider.id`
 // winning override blob (or cleared), so a caller cannot accidentally decrypt
 // the definition's own key after an override has won.
 func newEffectiveModelProvider(p models.ModelProvider, overrides []models.ModelProviderKeyOverride, context ProviderContext) models.EffectiveModelProvider {
-	var winning *models.ModelProviderKeyOverride
-	for i := range overrides {
-		o := &overrides[i]
-		if !overrideInContext(*o, context) || oScopeRank(o) < p.Scope().Rank() {
-			continue
-		}
-		if winning == nil || oScopeRank(o) > oScopeRank(winning) {
-			copy := *o
-			winning = &copy
-		}
-	}
+	winning := winningModelProviderKeyOverride(p, overrides, context)
 
 	effective := models.EffectiveModelProvider{
 		ModelProvider: p,
@@ -107,12 +97,12 @@ func (s *Service) loadEffectiveModelProvider(ctx context.Context, p *models.Mode
 	return &effective, nil
 }
 
-// findDefaultModelProviderForContext performs the targeted default lookup used
-// by session startup. It returns (nil, nil) when no default is visible, which
-// lets StartAgentSession distinguish the legacy fallback from a real provider.
-func (s *Service) findDefaultModelProviderForContext(ctx context.Context, context ProviderContext) (*models.EffectiveModelProvider, error) {
+// findDefaultModelProviderDefinitionForContext performs the targeted default
+// lookup without collapsing raw key rows. Proxy startup needs the definition
+// and every override so it can distinguish keyless, cleared and corrupt state.
+func (s *Service) findDefaultModelProviderDefinitionForContext(ctx context.Context, context ProviderContext) (*models.ModelProvider, []models.ModelProviderKeyOverride, error) {
 	if err := s.validateProviderContext(ctx, context); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	p, err := scanModelProvider(s.pool.QueryRow(ctx, `
 		SELECT `+modelProviderColumns+` FROM model_provider
@@ -120,17 +110,31 @@ func (s *Service) findDefaultModelProviderForContext(ctx context.Context, contex
 		ORDER BY `+providerDefaultOrder+` LIMIT 1`,
 		context.UserID, context.ProjectID, context.WorkspaceID))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	effective, err := s.loadEffectiveModelProvider(ctx, p, context)
+	overrides, err := s.loadModelProviderOverrides(ctx, []string{p.ID})
 	if err != nil {
+		return nil, nil, err
+	}
+	return p, overrides[p.ID], nil
+}
+
+// findDefaultModelProviderForContext performs the targeted default lookup used
+// by direct session startup. It returns (nil, nil) when no default is visible,
+// which lets StartAgentSession refuse the start explicitly instead of falling
+// back to any other credential source. The raw helper is shared with proxy
+// mode so default selection cannot drift between the two paths.
+func (s *Service) findDefaultModelProviderForContext(ctx context.Context, context ProviderContext) (*models.EffectiveModelProvider, error) {
+	p, overrides, err := s.findDefaultModelProviderDefinitionForContext(ctx, context)
+	if err != nil || p == nil {
 		return nil, err
 	}
+	effective := newEffectiveModelProvider(*p, overrides, context)
 	effective.IsEffectiveDefault = true
-	return effective, nil
+	return &effective, nil
 }
 
 // DecryptModelProviderCredential returns the plaintext credential of an

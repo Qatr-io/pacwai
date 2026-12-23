@@ -60,6 +60,11 @@ const (
 	// queued starts must not retain pgxpool connections for the runner's full
 	// backstop while a Terminating pod blocks the pair.
 	sessionStorageLeaseTxWindow = 35 * time.Second
+
+	// sessionStorageLeaseReleaseTimeout bounds best-effort lease cleanup after
+	// a start failure. The context is detached from the client so a disconnect
+	// cannot strand the pair's mutex until its TTL.
+	sessionStorageLeaseReleaseTimeout = 10 * time.Second
 )
 
 // sessionStorageLease is one session_storage_lease row: the pair's mutex
@@ -77,7 +82,10 @@ type sessionStorageLease struct {
 const sessionStorageLeaseColumns = `session_id, namespace, pod, expires_at`
 
 // acquireSessionStorageLease takes the pair's mutex for sessionID BEFORE
-// the runner is called (plan §2: atomic acquisition, 409 while held).
+// the runner is called (plan §2: atomic acquisition, 409 while held). It
+// returns the expiry written by this acquisition, which is the generation
+// marker used by guarded releases: a late release cannot delete a newer lease
+// for the same user/project/session pair.
 //
 //   - no lease row        → insert it (empty pod coordinates until the
 //     runner responds; the session row carries them from then on);
@@ -96,10 +104,10 @@ const sessionStorageLeaseColumns = `session_id, namespace, pod, expires_at`
 // The complete transaction is bounded by the Service's transaction timeout
 // (default sessionStorageLeaseTxWindow). The pair advisory lock is keyed by
 // (user, project), so concurrent starts serialize: exactly one wins, the
-// losers read the winner's active lease and get the 409. The timeout covers pool acquisition and every lock wait as
-// well as the bounded recovery stop, preventing queued starts from retaining
-// pgxpool connections indefinitely.
-func (s *Service) acquireSessionStorageLease(ctx context.Context, userID, projectID, sessionID string) (err error) {
+// losers read the winner's active lease and get the 409. The timeout covers
+// pool acquisition and every lock wait as well as the bounded recovery stop,
+// preventing queued starts from retaining pgxpool connections indefinitely.
+func (s *Service) acquireSessionStorageLease(ctx context.Context, userID, projectID, sessionID string) (expiry time.Time, err error) {
 	// Register this before Begin so pool-acquisition timeouts are covered too.
 	// Existing domain errors (notably an unconfirmed pod teardown) keep their
 	// more specific conflict and message.
@@ -127,7 +135,7 @@ func (s *Service) acquireSessionStorageLease(ctx context.Context, userID, projec
 	defer cancel()
 	tx, err := s.pool.Begin(txCtx)
 	if err != nil {
-		return fmt.Errorf("begin session storage lease tx: %w", err)
+		return expiry, fmt.Errorf("begin session storage lease tx: %w", err)
 	}
 	defer func() {
 		// The context may already be cancelled when this runs; the rollback
@@ -139,7 +147,7 @@ func (s *Service) acquireSessionStorageLease(ctx context.Context, userID, projec
 	// ride the key. A hashtext collision only serializes unrelated pairs.
 	if _, err := tx.Exec(txCtx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`,
 		userID, projectID); err != nil {
-		return fmt.Errorf("lock session storage lease pair: %w", err)
+		return expiry, fmt.Errorf("lock session storage lease pair: %w", err)
 	}
 	// Project row lock (FOR SHARE), taken AFTER the pair lock. It serializes
 	// this acquisition against delete's final project FOR UPDATE: a project
@@ -152,9 +160,9 @@ func (s *Service) acquireSessionStorageLease(ctx context.Context, userID, projec
 	var projectAlive int
 	if err := tx.QueryRow(txCtx, `SELECT 1 FROM project WHERE id=$1 FOR SHARE`, projectID).Scan(&projectAlive); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return org.ErrNotFoundf("project not found — it was deleted while the start waited for the storage pair")
+			return expiry, org.ErrNotFoundf("project not found — it was deleted while the start waited for the storage pair")
 		}
-		return fmt.Errorf("lock project row for lease acquisition: %w", err)
+		return expiry, fmt.Errorf("lock project row for lease acquisition: %w", err)
 	}
 	// Recheck that the session still exists UNDER the pair lock. A project
 	// deleted while this start waited on the mutex cascade-deletes the
@@ -171,12 +179,12 @@ func (s *Service) acquireSessionStorageLease(ctx context.Context, userID, projec
 	if err := tx.QueryRow(txCtx, `SELECT status FROM agent_session WHERE id=$1 AND user_id=$2 AND project_id=$3`,
 		sessionID, userID, projectID).Scan(&requestedStatus); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return org.ErrNotFoundf("session not found — it or its project was deleted while the start waited for the storage pair")
+			return expiry, org.ErrNotFoundf("session not found — it or its project was deleted while the start waited for the storage pair")
 		}
-		return fmt.Errorf("recheck session before lease acquisition: %w", err)
+		return expiry, fmt.Errorf("recheck session before lease acquisition: %w", err)
 	}
 	if requestedStatus == models.SessionRunning {
-		return org.ErrConflictf("session %s is already running", sessionID)
+		return expiry, org.ErrConflictf("session %s is already running", sessionID)
 	}
 	// The lease helper re-reads and locks the lease only after any obsolete
 	// owner row is fenced. A same-owner reattach locks that row in the helper;
@@ -184,7 +192,16 @@ func (s *Service) acquireSessionStorageLease(ctx context.Context, userID, projec
 	// pair -> project -> session being recovered -> lease, matching stop/delete's
 	// row -> lease order and avoiding a row/lease deadlock.
 	if err := s.acquireSessionStorageLeaseInTx(txCtx, tx, userID, projectID, sessionID); err != nil {
-		return err
+		return expiry, err
+	}
+	// Read the generation in the same transaction as the insert/takeover.
+	// recordSessionStorageLeasePod deliberately does not rewrite expires_at,
+	// so this value remains stable for the lifetime of this lease.
+	if err := tx.QueryRow(txCtx, `
+		SELECT expires_at FROM session_storage_lease
+		WHERE user_id=$1 AND project_id=$2 AND session_id=$3`,
+		userID, projectID, sessionID).Scan(&expiry); err != nil {
+		return expiry, fmt.Errorf("read acquired session storage lease generation: %w", err)
 	}
 	if err := tx.Commit(txCtx); err != nil {
 		// COMMIT has an ambiguous outcome: the server may have applied it even
@@ -192,21 +209,25 @@ func (s *Service) acquireSessionStorageLease(ctx context.Context, userID, projec
 		// the cause, and never claim that the lease was rolled back.
 		slog.Error("sessions: session storage lease commit outcome unknown",
 			"user_id", userID, "project_id", projectID, "session_id", sessionID, "err", err)
-		return org.ErrConflictf("the session storage lease commit outcome is unknown for session %s — no new pod was started by this attempt, but an obsolete pod may already have been stopped; the lease may have committed to this session with empty coordinates. Check the lease and confirm any pod is gone before stopping/deleting the session, or wait for the TTL; same-owner recovery then applies", sessionID)
+		return expiry, org.ErrConflictf("the session storage lease commit outcome is unknown for session %s — no new pod was started by this attempt, but an obsolete pod may already have been stopped; the lease may have committed to this session with empty coordinates. Check the lease and confirm any pod is gone before stopping/deleting the session, or wait for the TTL; same-owner recovery then applies", sessionID)
 	}
-	return nil
+	return expiry, nil
 }
 
 // releaseSessionStorageLease releases the pair's mutex — ONLY after the pod
 // teardown succeeded (plan §2: release is explicitly ordered after the
-// confirmed disappearance, never a cascade). The session_id guard makes the
-// release a no-op when a takeover already moved the row to another session:
-// a late release can never evict the new holder.
-func (s *Service) releaseSessionStorageLease(ctx context.Context, userID, projectID, sessionID string) error {
+// confirmed disappearance, never a cascade). expiresAt is the generation
+// captured by acquisition. Both session_id and expires_at must match: the
+// session_id guard fences cross-session takeover, while the expiry guard also
+// fences a stop+restart that installs a newer lease for the SAME session.
+func (s *Service) releaseSessionStorageLease(ctx context.Context, userID, projectID, sessionID string, expiresAt time.Time) error {
+	if expiresAt.IsZero() {
+		return fmt.Errorf("release session storage lease: acquisition generation is missing")
+	}
 	if _, err := s.pool.Exec(ctx, `
 		DELETE FROM session_storage_lease
-		WHERE user_id=$1 AND project_id=$2 AND session_id=$3`,
-		userID, projectID, sessionID); err != nil {
+		WHERE user_id=$1 AND project_id=$2 AND session_id=$3 AND expires_at=$4`,
+		userID, projectID, sessionID, expiresAt); err != nil {
 		return fmt.Errorf("release session storage lease: %w", err)
 	}
 	return nil
@@ -215,15 +236,20 @@ func (s *Service) releaseSessionStorageLease(ctx context.Context, userID, projec
 // recordSessionStorageLeasePod stamps the runner's pod coordinates onto the
 // lease (the crash-recovery record: a crash after the runner responds but
 // before the session row update stays recoverable from the lease alone).
-// Guarded by session_id like the release. The stamp is a SEPARATE committed
-// write from the session row's completion UPDATE on purpose: merging them
-// would lose the crash-recovery record if the process dies between them.
-func (s *Service) recordSessionStorageLeasePod(ctx context.Context, userID, projectID, sessionID, namespace, pod string) error {
+// Guarded by both session_id and the acquisition expiry, like the release. A
+// stale start therefore cannot stamp a newer same-session lease. The stamp is
+// a SEPARATE committed write from the session row's completion UPDATE on
+// purpose: merging them would lose the crash-recovery record if the process
+// dies between them.
+func (s *Service) recordSessionStorageLeasePod(ctx context.Context, userID, projectID, sessionID, namespace, pod string, expiresAt time.Time) error {
+	if expiresAt.IsZero() {
+		return fmt.Errorf("record session storage lease pod: acquisition generation is missing")
+	}
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE session_storage_lease
 		SET namespace=$4, pod=$5, updated_at=now()
-		WHERE user_id=$1 AND project_id=$2 AND session_id=$3`,
-		userID, projectID, sessionID, namespace, pod)
+		WHERE user_id=$1 AND project_id=$2 AND session_id=$3 AND expires_at=$6`,
+		userID, projectID, sessionID, namespace, pod, expiresAt)
 	if err != nil {
 		return fmt.Errorf("record pod coordinates on session storage lease: %w", err)
 	}
@@ -232,8 +258,8 @@ func (s *Service) recordSessionStorageLeasePod(ctx context.Context, userID, proj
 		// over between acquisition and the runner's response (or the pair was
 		// deleted). Without the stamp the pod below has no durable coordinate
 		// record, so the caller's orphan path must tear it down (its guarded
-		// release then cannot evict a new holder — the session_id guard makes
-		// it a no-op in that case).
+		// release then cannot evict a new holder — the session_id and expires_at
+		// guards make it a no-op in that case).
 		return org.ErrConflictf("session storage lease no longer names session %s — it was released or taken over while the pod launched; the start cannot proceed", sessionID)
 	}
 	return nil

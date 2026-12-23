@@ -24,6 +24,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { api, ApiError } from '../src/api.ts'
+import type { SecretKind } from '../src/api.ts'
 
 // ---------------------------------------------------------------- harness --
 
@@ -82,7 +83,7 @@ function userRow(over: Record<string, unknown> = {}) {
 }
 
 /** Mirrors internal/models.UserSecret on the wire (metadata only). */
-function secretRow(kind: string, over: Record<string, unknown> = {}) {
+function secretRow(kind: SecretKind, over: Record<string, unknown> = {}) {
   return {
     id: 'usec_1',
     user_id: 'usr_1',
@@ -149,17 +150,17 @@ test('account.patch surfaces the 400 for a non-allow-listed runtime', async () =
 
 // ------------------------------------------------------ personal secrets ---
 
-test('secrets.list GETs /me/secrets and unwraps {secrets}', async () => {
+test('secrets.list GETs /me/secrets and unwraps the Git-only list', async () => {
   await withFetch(
-    () => json(200, { secrets: [secretRow('git'), secretRow('provider')] }),
+    () => json(200, { secrets: [secretRow('git')] }),
     (calls) => {
-      return api.secrets.list().then((res: { secrets: Array<{ kind: string }> }) => {
+      return api.secrets.list().then((res: { secrets: Array<{ kind: SecretKind }> }) => {
         assert.equal(calls.length, 1)
         assert.equal(calls[0].method, 'GET')
         assert.equal(calls[0].url, '/api/v1/me/secrets')
         assert.deepEqual(
           res.secrets.map((s) => s.kind),
-          ['git', 'provider'],
+          ['git'],
         )
       })
     },
@@ -172,7 +173,7 @@ test('secrets.create POSTs kind+token and unwraps {secret, token}', async () => 
     (calls) => {
       return api.secrets
         .create({ kind: 'git', token: 'glpat-once' })
-        .then((res: { secret: { kind: string }; token: string }) => {
+        .then((res: { secret: { kind: SecretKind }; token: string }) => {
           assert.equal(calls.length, 1)
           assert.equal(calls[0].method, 'POST')
           assert.equal(calls[0].url, '/api/v1/me/secrets')
@@ -201,12 +202,12 @@ test('secrets.create surfaces the 409 when the kind is already stored', async ()
   )
 })
 
-test('secrets.delete DELETEs /me/secrets/{kind} and resolves on 204', async () => {
+test('secrets.delete DELETEs /me/secrets/git and resolves on 204', async () => {
   await withFetch(() => new Response(null, { status: 204 }), (calls) => {
-    return api.secrets.delete('provider').then((res: unknown) => {
+    return api.secrets.delete('git').then((res: unknown) => {
       assert.equal(calls.length, 1)
       assert.equal(calls[0].method, 'DELETE')
-      assert.equal(calls[0].url, '/api/v1/me/secrets/provider')
+      assert.equal(calls[0].url, '/api/v1/me/secrets/git')
       assert.equal(res, undefined)
     })
   })

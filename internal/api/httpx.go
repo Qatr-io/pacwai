@@ -46,7 +46,11 @@ type Handler struct {
 	// modelDiscovery is the only outbound client allowed to receive a decrypted
 	// provider credential for dynamic model catalog discovery.
 	modelDiscovery *modelDiscoveryClient
-	cfg            *config.Config
+	// AI proxy dependencies are injected at setup. A nil resolver or transport
+	// is fail-closed; neither is a fallback to the legacy direct provider path.
+	aiProxyResolver  func(*http.Request, string) (*aiProxyUpstreamState, error)
+	aiProxyTransport http.RoundTripper
+	cfg              *config.Config
 }
 
 // New builds the handler set.

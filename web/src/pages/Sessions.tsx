@@ -346,7 +346,7 @@ export default function SessionsPage() {
             </Field>
           )}
           <p className="text-[12px] text-zinc-400">
-            The session uses your stored Git and model-provider credentials.
+            The session uses your stored Git credential and the resolved default model provider.
           </p>
           <div className="flex justify-end gap-2 pt-1">
             <Button variant="secondary" size="sm" onPress={() => setCreateOpen(false)}>Cancel</Button>

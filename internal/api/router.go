@@ -17,6 +17,16 @@ func (h *Handler) Routes() http.Handler {
 		r.Post("/auth/register", h.Register)
 		r.Post("/auth/login", h.Login)
 
+		// OpenCode AI traffic uses its own opaque token and per-request provider
+		// resolution. Keep these exact routes outside both /internal and the
+		// login/session group below; there is deliberately no wildcard.
+		r.Route("/ai-proxy", func(r chi.Router) {
+			r.Use(h.requireAIProxy)
+			r.Post("/messages", h.AIProxy)
+			r.Post("/responses", h.AIProxy)
+			r.Post("/chat/completions", h.AIProxy)
+		})
+
 		// Internal runner endpoints (S5-b'): authenticated exclusively by the
 		// run-scoped GSA token — the sandbox holds no session and no PAT.
 		r.Route("/internal", func(r chi.Router) {
@@ -53,10 +63,11 @@ func (h *Handler) Routes() http.Handler {
 				r.Post("/users", h.InstanceCreateUser)
 				r.Patch("/users/{id}", h.InstancePatchUser)
 				// Dedicated instance-admin settings (plan §1): the
-				// persistent-session storage ceiling and the git-clone
-				// host allowlist. Two dedicated routes, no generic
-				// key/value settings API; the values persist in
-				// PostgreSQL (instance_setting, migration 0017).
+				// persistent-session storage ceiling, the git-clone
+				// host allowlist, and the AI endpoint allowlist. Three
+				// dedicated routes, no generic key/value settings API;
+				// the values persist in PostgreSQL (instance_setting,
+				// migration 0017).
 				r.Route("/settings", func(r chi.Router) {
 					r.Route("/session-storage", func(r chi.Router) {
 						r.Get("/", h.GetInstanceSessionStorageSettings)
@@ -65,6 +76,10 @@ func (h *Handler) Routes() http.Handler {
 					r.Route("/git-clone", func(r chi.Router) {
 						r.Get("/", h.GetInstanceGitCloneSettings)
 						r.Put("/", h.PutInstanceGitCloneSettings)
+					})
+					r.Route("/ai-endpoints", func(r chi.Router) {
+						r.Get("/", h.GetInstanceAIEndpoints)
+						r.Put("/", h.PutInstanceAIEndpoints)
 					})
 				})
 				r.Route("/policy-definitions", func(r chi.Router) {

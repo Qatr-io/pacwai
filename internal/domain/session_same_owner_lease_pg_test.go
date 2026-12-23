@@ -60,7 +60,7 @@ func TestSameOwnerExpiredLeaseReattachRecoversResidue(t *testing.T) {
 		t.Fatalf("insert same-owner expired lease: %v", err)
 	}
 
-	if err := svc.acquireSessionStorageLease(ctx, pgTestUserAlice, pgTestPrjOne, sessionID); err != nil {
+	if _, err := svc.acquireSessionStorageLease(ctx, pgTestUserAlice, pgTestPrjOne, sessionID); err != nil {
 		t.Fatalf("acquire same-owner expired lease: %v", err)
 	}
 	leases := ssLeaseRows(t, pool, pgTestUserAlice, pgTestPrjOne)
@@ -157,7 +157,7 @@ func TestSameOwnerExpiredLeaseRejectsHalfStampedCoordinates(t *testing.T) {
 		t.Fatalf("insert half-stamped lease: %v", err)
 	}
 
-	err := svc.acquireSessionStorageLease(ctx, pgTestUserAlice, pgTestPrjOne, sessionID)
+	_, err := svc.acquireSessionStorageLease(ctx, pgTestUserAlice, pgTestPrjOne, sessionID)
 	pgRequireErrKind(t, err, org.ErrConflict, "half-stamped lease refusal")
 	if !strings.Contains(err.Error(), "out-of-band") || !strings.Contains(err.Error(), "without confirming pod absence") {
 		t.Errorf("half-stamped refusal = %q, want out-of-band confirmation and no implicit release", err)

@@ -266,11 +266,18 @@ func modelDiscoveryRequestError(ctx context.Context, err error) error {
 // hostname remains in the HTTP request, so Host and TLS ServerName are not
 // replaced by the numeric address.
 func dialModelDiscoveryVerified(ctx context.Context, dialer *net.Dialer, lookupIP func(context.Context, string) ([]net.IPAddr, error), network, address, scheme string, internal []netip.Prefix) (net.Conn, error) {
+	return dialResolvedIPVerified(ctx, dialer, lookupIP, network, address, scheme, internal, modelDiscoveryDialTimeout)
+}
+
+// dialResolvedIPVerified is the shared resolved-IP dial gate. lookupTimeout is
+// deliberately separate from the dialer timeout: discovery keeps its existing
+// bounds while credentialed AI streams use their own configured bounds.
+func dialResolvedIPVerified(ctx context.Context, dialer *net.Dialer, lookupIP func(context.Context, string) ([]net.IPAddr, error), network, address, scheme string, internal []netip.Prefix, lookupTimeout time.Duration) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, fmt.Errorf("invalid upstream dial address: %w", err)
 	}
-	lookupCtx, cancelLookup := context.WithTimeout(ctx, modelDiscoveryDialTimeout)
+	lookupCtx, cancelLookup := context.WithTimeout(ctx, lookupTimeout)
 	defer cancelLookup()
 	ips, err := lookupIP(lookupCtx, host)
 	if err != nil {

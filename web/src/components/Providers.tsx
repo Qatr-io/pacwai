@@ -881,9 +881,9 @@ export function ProvidersSection({
               : 'No default model: an empty or all-disabled catalog leaves this provider without a model, and a session that resolves it as its default fails to start.'}
           </p>
           <p className="text-[12px] text-zinc-400">
-            The legacy personal key (<code className="font-mono">user_secret.provider</code>) is not
-            read while an effective default provider is resolved — only this provider and its
-            effective key are used, even when that key is absent.
+            Sessions require a resolved default provider with an enabled default model. Only that
+            provider's effective key is used — own, inherited, override, or an explicit no-key
+            configuration. Personal provider secrets are not a session credential source.
           </p>
 
           <div className="flex justify-end gap-2 pt-1">

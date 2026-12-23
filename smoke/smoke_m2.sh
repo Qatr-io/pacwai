@@ -45,7 +45,8 @@ R=$(curl -s -b "$A" $B/instance/model-providers)
 echo "$R" | grep -q 'sk-instance-1' && ck n n "list leaks key" || ck y y "list never contains key"
 
 # --- second default demotes first (same scope) ---
-curl -s -b "$A" -H "$J" -d '{"name":"Backup","slug":"backup-gw","base_url":"https://gw2.example.com","api_key":"sk-2","is_default":true}' $B/instance/model-providers >/dev/null
+R=$(curl -s -b "$A" -H "$J" -d '{"name":"Backup","slug":"backup-gw","base_url":"https://gw2.example.com","api_key":"sk-2","is_default":true}' $B/instance/model-providers)
+PID_BACKUP=$(echo "$R" | grep -o '"id":"mp_[^"]*"' | head -1 | cut -d'"' -f4)
 R=$(curl -s -b "$A" $B/instance/model-providers)
 N=$(echo "$R" | grep -o '"is_default":true' | wc -l)
 ck 1 "$N" "one default per scope after promoting second"
@@ -53,6 +54,10 @@ ROW=$(echo "$R" | grep -o '"slug":"backup-gw"[^}]*}')
 echo "$ROW" | grep -q '"is_default":true' && ck y y "second provider is default" || ck y n "second not default"
 ROW=$(echo "$R" | grep -o '"slug":"main-gw"[^}]*}')
 echo "$ROW" | grep -q '"is_default":false' && ck y y "first provider demoted" || ck y n "first not demoted"
+
+# Session lifecycle starts use the nearest instance default after the scoped
+# defaults are removed below. Give that provider an enabled model up front.
+ck 200 "$(code -b "$A" -X PUT -H "$J" -d '{"models":[{"id":"claude-sonnet-4-5","enabled":true,"is_default":true}]}' "$B/model-providers/$PID_BACKUP/models")" "seed nearest default provider model catalog"
 
 # --- get: api_key_set only ---
 R=$(curl -s -b "$A" $B/model-providers/$PID1)
@@ -905,9 +910,8 @@ ck 0 "$(curl -s -b "$BO" $B/me/secrets | grep -o '"kind"' | wc -l)" "bob sees no
 ck 409 "$(code -b "$A" -H "$J" -d '{"kind":"git","token":"other"}' $B/me/secrets)" "duplicate secret kind 409"
 ck 422 "$(code -b "$A" -H "$J" -d '{"kind":"svn","token":"x"}' $B/me/secrets)" "invalid secret kind 422"
 ck 422 "$(code -b "$A" -H "$J" -d '{"kind":"git","token":""}' $B/me/secrets)" "empty secret token 422"
-ck 201 "$(code -b "$A" -H "$J" -d '{"kind":"provider","token":"prov-tok"}' $B/me/secrets)" "provider secret created"
-ck 204 "$(code -b "$A" -X DELETE $B/me/secrets/provider)" "provider secret revoked"
-ck 404 "$(code -b "$A" -X DELETE $B/me/secrets/provider)" "revoke missing secret 404"
+ck 422 "$(code -b "$A" -H "$J" -d '{"kind":"provider","token":"prov-tok"}' $B/me/secrets)" "legacy provider secret create rejected 422"
+ck 404 "$(code -b "$A" -X DELETE $B/me/secrets/provider)" "legacy provider secret delete 404 after migration"
 # at-rest encryption: the stored blob is not the plaintext token
 ck 1 "$(sqlq "SELECT count(*) FROM user_secret us JOIN users u ON u.id=us.user_id WHERE u.email='ada@example.com' AND us.kind='git' AND encode(us.token_encrypted,'escape') NOT LIKE '%ghp_aduTOKEN%'")" "git token stored encrypted (not plaintext)"
 

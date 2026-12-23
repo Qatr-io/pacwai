@@ -105,6 +105,20 @@ func ssService(t *testing.T) (*Service, *pgxpool.Pool) {
 	return newProviderPGService(t)
 }
 
+// ssSeedDefaultProvider seeds the local default-provider fixture required by a
+// successful StartAgentSession. It is deliberately per-test: the shared
+// newProviderPGService/ssService fixtures stay provider-neutral so negative
+// default-provider tests remain meaningful.
+func ssSeedDefaultProvider(t *testing.T, svc *Service) *models.ModelProvider {
+	t.Helper()
+	p := pgCreateProvider(t, svc, pgTestUserAlice, models.ProviderScope{}, CreateModelProviderInput{
+		Name: "Session Storage Default", Slug: "session-storage-default", BaseURL: "https://session-storage-default.example.com/v1",
+		ProviderType: models.ProviderTypeOpenAICompatible, APIKey: "session-storage-default-key", IsDefault: true,
+	})
+	psxSetCatalog(t, svc, p.ID, "session-storage-default-model")
+	return p
+}
+
 // ssRecorder is a recording fake session runner: it captures every
 // SessionRequest and StopSession call so tests can pin the domain→runner
 // wire contract without a cluster. If the SessionRunner interface grows a
@@ -463,6 +477,7 @@ func TestSessionRequestStorageAndReposFieldsContract(t *testing.T) {
 // session row.
 func TestStartPersistentSessionCarriesStorageContract(t *testing.T) {
 	svc, pool := ssService(t)
+	ssSeedDefaultProvider(t, svc)
 	rec := ssWire(t, svc)
 	ctx := context.Background()
 
@@ -524,6 +539,7 @@ func TestStartPersistentSessionCarriesStorageContract(t *testing.T) {
 // (the plan requires atomic acquisition, not a count-then-start race).
 func TestPersistentLeaseSequentialAndConcurrent(t *testing.T) {
 	svc, pool := ssService(t)
+	ssSeedDefaultProvider(t, svc)
 	ssWire(t, svc)
 	ctx := context.Background()
 
@@ -587,11 +603,42 @@ func TestPersistentLeaseSequentialAndConcurrent(t *testing.T) {
 	}
 }
 
+func TestPersistentStartReleaseSurvivesClientCancellation(t *testing.T) {
+	svc, pool := ssService(t)
+	ssSeedDefaultProvider(t, svc)
+	ssEnablePersistence(t, pool, "1Gi", "50Gi")
+	const sessionID = "ses-canceled-release"
+	ssSeedSession(t, pool, sessionID, pgTestUserAlice, pgTestPrjOne, true, ssSize("5Gi"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	rec := &ssHookRecorder{}
+	rec.onStart = func(runner.SessionRequest) {
+		cancel()
+		rec.startErr = errors.New("injected runner failure after client cancellation")
+	}
+	svc.SetSessionRunner(rec)
+
+	session, err := svc.StartAgentSession(ctx, pgTestUserAlice, pgTestPrjOne, sessionID)
+	if session != nil {
+		t.Errorf("StartAgentSession returned session %+v, want nil", session)
+	}
+	if err == nil {
+		t.Fatal("StartAgentSession succeeded, want injected runner failure")
+	}
+	if n := rec.startCount(); n != 1 {
+		t.Fatalf("runner StartSession calls = %d, want 1; the cancellation path was not exercised", n)
+	}
+	if n := sptLeaseCount(t, pool, pgTestUserAlice, pgTestPrjOne); n != 0 {
+		t.Errorf("lease rows after canceled start = %d, want 0 (release must use a detached context)", n)
+	}
+}
+
 // TestStopPersistentSessionReleasesLease pins the release rule: stop deletes
 // the pod, confirms it gone, moves the row to stopped and releases the
 // lease.
 func TestStopPersistentSessionReleasesLease(t *testing.T) {
 	svc, pool := ssService(t)
+	ssSeedDefaultProvider(t, svc)
 	rec := ssWire(t, svc)
 	ctx := context.Background()
 
@@ -624,6 +671,7 @@ func TestStopPersistentSessionReleasesLease(t *testing.T) {
 // can finish the job and no other session may take the pair.
 func TestStopFailureRetainsLease(t *testing.T) {
 	svc, pool := ssService(t)
+	ssSeedDefaultProvider(t, svc)
 	rec := ssWire(t, svc)
 	ctx := context.Background()
 
@@ -674,6 +722,7 @@ func TestStopFailureRetainsLease(t *testing.T) {
 // belongs in the runner-level suite.
 func TestExpiredLeaseTakeoverMarksOldSessionError(t *testing.T) {
 	svc, pool := ssService(t)
+	ssSeedDefaultProvider(t, svc)
 	rec := ssWire(t, svc)
 	ctx := context.Background()
 
@@ -721,6 +770,7 @@ func TestExpiredLeaseTakeoverMarksOldSessionError(t *testing.T) {
 // session to leave the running state (a proper stop releases the lease).
 func TestExpiredLeaseOnRunningSessionRefusesTakeover(t *testing.T) {
 	svc, pool := ssService(t)
+	ssSeedDefaultProvider(t, svc)
 	rec := ssWire(t, svc)
 	ctx := context.Background()
 
@@ -859,6 +909,7 @@ func TestDeleteUsesLeaseCoordinatesWhenSessionRowHasNone(t *testing.T) {
 // shape after a deactivation.
 func TestPersistentStartRefusedWhenPersistenceDisabled(t *testing.T) {
 	svc, pool := ssService(t)
+	ssSeedDefaultProvider(t, svc)
 	rec := ssWire(t, svc)
 	ctx := context.Background()
 
@@ -905,6 +956,7 @@ func TestPersistentStartRefusedWhenPersistenceDisabled(t *testing.T) {
 // effective size on the session row.
 func TestPersistentStartOmittedSizeUsesAdminMinimum(t *testing.T) {
 	svc, pool := ssService(t)
+	ssSeedDefaultProvider(t, svc)
 	rec := ssWire(t, svc)
 	ctx := context.Background()
 
@@ -935,6 +987,7 @@ func TestPersistentStartOmittedSizeUsesAdminMinimum(t *testing.T) {
 // admin interval is the only limit.
 func TestPersistentStartEnforcesAdminSizeRange(t *testing.T) {
 	svc, pool := ssService(t)
+	ssSeedDefaultProvider(t, svc)
 	rec := ssWire(t, svc)
 	ctx := context.Background()
 
@@ -1014,6 +1067,7 @@ func TestPersistentStartEnforcesAdminSizeRange(t *testing.T) {
 // a 409 domain conflict.
 func TestPersistentReattachNeverShrinks(t *testing.T) {
 	svc, pool := ssService(t)
+	ssSeedDefaultProvider(t, svc)
 	rec := ssWire(t, svc)
 	ctx := context.Background()
 
@@ -1073,6 +1127,7 @@ func TestPersistentReattachNeverShrinks(t *testing.T) {
 // personal PAT.
 func TestStartWithRepoLinksFailsClosedWithoutAllowlist(t *testing.T) {
 	svc, pool := ssService(t)
+	ssSeedDefaultProvider(t, svc)
 	rec := ssWire(t, svc)
 	ctx := context.Background()
 

@@ -24,6 +24,9 @@ func setK8sTestEnv(t *testing.T) {
 	t.Setenv("PACWAI_K8S_SESSION_PEER_NAMESPACE", "")
 	t.Setenv("PACWAI_K8S_SESSION_PEER_NAME", "")
 	t.Setenv("PACWAI_K8S_SESSION_PEER_INSTANCE", "")
+	t.Setenv("PACWAI_AI_PROXY_ENABLED", "")
+	t.Setenv("PACWAI_AI_PROXY_URL", "")
+	t.Setenv("PACWAI_AI_PROXY_ALLOW_INTERNAL_CIDRS", "")
 }
 
 func TestLoadSessionEgressCIDRs(t *testing.T) {
@@ -269,6 +272,9 @@ func setDiscoveryTestEnv(t *testing.T) {
 	t.Setenv("PACWAI_MODEL_DISCOVERY_ENABLED", "")
 	t.Setenv("PACWAI_MODEL_DISCOVERY_ALLOWLIST", "")
 	t.Setenv("PACWAI_MODEL_DISCOVERY_ALLOW_INTERNAL_CIDRS", "")
+	t.Setenv("PACWAI_AI_PROXY_ENABLED", "")
+	t.Setenv("PACWAI_AI_PROXY_URL", "")
+	t.Setenv("PACWAI_AI_PROXY_ALLOW_INTERNAL_CIDRS", "")
 }
 
 // TestLoadModelDiscoveryDisabledByDefault pins the security default:

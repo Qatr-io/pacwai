@@ -24,9 +24,9 @@
 //     this failure is unambiguously the missing PAT — the empty-allowlist
 //     fail-closed gate has its own dedicated coverage.
 //
-// The provider credential path is preserved untouched (legacy
-// user_secret.provider while no default provider exists), keeping the
-// provider and Git sentinels distinct.
+// The model-provider credential path is preserved: successful starts use a
+// resolved default provider with an enabled catalog, keeping the provider and
+// Git sentinels distinct.
 package domain
 
 import (
@@ -79,10 +79,13 @@ func TestRepoSessionKeepsPersonalGitTokenWithProjectRepoOverride(t *testing.T) {
 		t.Fatalf("PutInstanceGitCloneSettings: %v", err)
 	}
 
-	// No default provider is created, so StartAgentSession uses the legacy
-	// personal-provider path. The secret makes that path explicit and keeps
-	// provider and Git sentinels distinct.
-	psxStoreLegacyProviderSecret(t, svc, pgTestUserAlice, providerToken)
+	// A resolved default provider with an enabled catalog is required for a
+	// successful start. Its key remains distinct from the personal Git PAT.
+	provider := pgCreateProvider(t, svc, pgTestUserAlice, models.ProviderScope{}, CreateModelProviderInput{
+		Name: "Repo Session Default", Slug: "repo-session-default", BaseURL: "https://repo-session-default.example.com/v1",
+		ProviderType: models.ProviderTypeOpenAICompatible, APIKey: providerToken, IsDefault: true,
+	})
+	psxSetCatalog(t, svc, provider.ID, "repo-session-default-model")
 
 	// ---------- Phase 1: with the personal PAT, the manifest rides the request ----------
 
@@ -97,7 +100,7 @@ func TestRepoSessionKeepsPersonalGitTokenWithProjectRepoOverride(t *testing.T) {
 		t.Errorf("SessionRequest.GitToken = %q, want personal Git token %q", req.GitToken, personalGitToken)
 	}
 	if req.ProviderToken != providerToken {
-		t.Errorf("SessionRequest.ProviderToken = %q, want personal provider sentinel %q", req.ProviderToken, providerToken)
+		t.Errorf("SessionRequest.ProviderToken = %q, want the resolved default provider key %q", req.ProviderToken, providerToken)
 	}
 
 	// The full sanitized manifest: every link, in the stable provider/owner/

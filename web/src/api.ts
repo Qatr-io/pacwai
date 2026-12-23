@@ -101,7 +101,7 @@ export interface Pat {
   created_at: string
 }
 
-export type SecretKind = 'git' | 'provider'
+export type SecretKind = 'git'
 
 export interface UserSecret {
   id: string

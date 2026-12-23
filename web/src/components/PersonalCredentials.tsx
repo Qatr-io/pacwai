@@ -6,14 +6,12 @@ import { api, type SecretKind } from '../api'
 import { Modal } from './Modal'
 import { ErrorBanner, Field, Spinner } from './ui'
 
-const kinds: SecretKind[] = ['git', 'provider']
+const kinds: SecretKind[] = ['git']
 const labels: Record<SecretKind, string> = {
   git: 'Git credential',
-  provider: 'AI provider credential',
 }
 const descriptions: Record<SecretKind, string> = {
   git: 'Used by interactive sessions for Git operations.',
-  provider: 'Personal provider PAT injected into interactive sessions.',
 }
 
 /** Owner-only credentials used by interactive agent sessions. */
@@ -58,7 +56,7 @@ export function PersonalCredentials() {
   })
 
   const secrets = data?.secrets ?? []
-  const modalKind = openKind ?? 'provider'
+  const modalKind = openKind ?? 'git'
 
   return (
     <>

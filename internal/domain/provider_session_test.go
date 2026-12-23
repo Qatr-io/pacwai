@@ -5,18 +5,19 @@
 // StartAgentSession must:
 //   - resolve the nearest effective default model provider in the session
 //     context {user, project, workspace} with a targeted lookup,
+//   - refuse explicitly — before the runner, lease and reservation — when no
+//     default provider is visible, even if a non-default provider or an older
+//     personal credential row exists,
 //   - use only that provider's effective key (own / inherited / nearest
-//     override / cleared) — never the legacy user_secret.provider once a
-//     default is resolved, even when the effective key is absent,
-//   - keep the legacy user_secret.provider fallback (and no OpenCode
-//     configuration) when no default provider exists,
-//   - fail explicitly, BEFORE the session runner and without any fallback,
-//     when the resolved default has an empty or all-disabled catalog or an
-//     unreadable key blob,
+//     override / cleared); keyless and cleared results remain valid and never
+//     resurrect another credential,
+//   - fail explicitly, BEFORE the session runner, when the resolved default
+//     has an empty or all-disabled catalog or an unreadable key blob,
 //   - generate an OpenCode configuration that never contains the plaintext
 //     or encrypted key (the key travels only as the runner's token channel),
 //   - elect exactly the same default as ListEffectiveModelProviders'
-//     IsEffectiveDefault across mixed scopes.
+//     IsEffectiveDefault across mixed scopes, ending in an explicit refusal
+//     when the last default is demoted.
 //
 // The file also hosts direct targeted-resolution tests: the internal
 // findDefaultModelProviderForContext seam that StartAgentSession relies on must
@@ -49,6 +50,7 @@ import (
 
 	"github.com/Qatr-io/pacwai/internal/crypto"
 	"github.com/Qatr-io/pacwai/internal/models"
+	"github.com/Qatr-io/pacwai/internal/org"
 	"github.com/Qatr-io/pacwai/internal/runner"
 )
 
@@ -121,10 +123,36 @@ func psxStartOnce(t *testing.T, svc *Service, rec *psxSessionRecorder, userID, p
 	return req
 }
 
-func psxStoreLegacyProviderSecret(t *testing.T, svc *Service, userID, token string) {
+// psxStartConflict creates a session and pins the retired-fallback contract:
+// the start must fail as a domain conflict, return no session, and must not
+// reach the runner, acquire a storage lease or reserve an AI-proxy generation.
+func psxStartConflict(t *testing.T, svc *Service, rec *psxSessionRecorder, pool *pgxpool.Pool, userID, projectID, label string) {
 	t.Helper()
-	if _, err := svc.CreateUserSecret(context.Background(), userID, models.SecretKindProvider, token); err != nil {
-		t.Fatalf("CreateUserSecret(%s, provider): %v", userID, err)
+	sess := psxCreateSession(t, svc, userID, projectID)
+	before := rec.startCount()
+	got, err := svc.StartAgentSession(context.Background(), userID, projectID, sess.ID)
+	if err == nil {
+		t.Fatalf("%s: StartAgentSession succeeded with session %+v, want an explicit default-provider conflict", label, got)
+	}
+	pgRequireErrKind(t, err, org.ErrConflict, label)
+	if got != nil {
+		t.Errorf("%s: StartAgentSession returned a session with an error: %+v", label, got)
+	}
+	if n := rec.startCount(); n != before {
+		t.Errorf("%s: session runner received %d new StartSession call(s), want 0", label, n-before)
+	}
+	after, gerr := svc.GetAgentSession(context.Background(), userID, projectID, sess.ID)
+	if gerr != nil {
+		t.Fatalf("%s: reload session after refused start: %v", label, gerr)
+	}
+	if after.Status != models.SessionCreated {
+		t.Errorf("%s: session status = %q, want %q after a refused start", label, after.Status, models.SessionCreated)
+	}
+	if leases := ssLeaseRows(t, pool, userID, projectID); len(leases) != 0 {
+		t.Errorf("%s: lease rows after refused start = %d, want 0: %+v", label, len(leases), leases)
+	}
+	if n := aiplxNullReservationFieldCount(t, pool, sess.ID); n != 7 {
+		t.Errorf("%s: NULL AI-proxy reservation fields = %d, want 7 (a missing default must fail before reservation)", label, n)
 	}
 }
 
@@ -155,19 +183,6 @@ func psxCorruptOverrideKeyAtRest(t *testing.T, pool *pgxpool.Pool, providerID st
 	}
 	if tag.RowsAffected() != 1 {
 		t.Fatalf("corrupt override key blob: %d rows affected, want 1", tag.RowsAffected())
-	}
-}
-
-func psxCorruptLegacySecretAtRest(t *testing.T, pool *pgxpool.Pool, userID string) {
-	t.Helper()
-	tag, err := pool.Exec(context.Background(),
-		`UPDATE user_secret SET token_encrypted=$2 WHERE user_id=$1 AND kind=$3`,
-		userID, psxCorruptBlob, models.SecretKindProvider)
-	if err != nil {
-		t.Fatalf("corrupt legacy secret blob: %v", err)
-	}
-	if tag.RowsAffected() != 1 {
-		t.Fatalf("corrupt legacy secret blob: %d rows affected, want 1", tag.RowsAffected())
 	}
 }
 
@@ -341,24 +356,20 @@ func psxAssertOpenCodeConfig(t *testing.T, configStr string, want psxConfigWant)
 // TestProviderSessionPGEffectiveKeyResolution walks one session context
 // (alice @ prj-one) through the whole effective-key chain: own key, inherited
 // key, nearest override winning over workspace/project/user scopes, cleared
-// overrides stopping inheritance, and a keyless definition — while a legacy
-// user_secret.provider exists and must never be read or injected.
+// overrides stopping inheritance, and a keyless definition.
 func TestProviderSessionPGEffectiveKeyResolution(t *testing.T) {
 	svc, _ := newProviderPGService(t)
 	rec := psxWireSessionRunner(t, svc)
 	ctx := context.Background()
 
 	const (
-		legacyToken = "psx-phase-legacy-key-1e90"
-		ownKey      = "psx-phase-own-key-9f3e"
-		instKey     = "psx-phase-inst-key-7a21"
-		wsKey       = "psx-phase-ws-key-4c88"
-		prjKey      = "psx-phase-prj-key-2d55"
-		userKey     = "psx-phase-user-key-6b17"
+		ownKey  = "psx-phase-own-key-9f3e"
+		instKey = "psx-phase-inst-key-7a21"
+		wsKey   = "psx-phase-ws-key-4c88"
+		prjKey  = "psx-phase-prj-key-2d55"
+		userKey = "psx-phase-user-key-6b17"
 	)
-	forbidden := []string{legacyToken, ownKey, instKey, wsKey, prjKey, userKey}
-
-	psxStoreLegacyProviderSecret(t, svc, pgTestUserAlice, legacyToken)
+	forbidden := []string{ownKey, instKey, wsKey, prjKey, userKey}
 
 	ownScope := models.ProviderScope{OwnerUserID: providerScopeString(pgTestUserAlice)}
 	wsScope := models.ProviderScope{WorkspaceID: providerScopeString(pgTestWsAlpha)}
@@ -424,8 +435,8 @@ func TestProviderSessionPGEffectiveKeyResolution(t *testing.T) {
 		Slug: "psx-phase-inh", BaseURL: inst.BaseURL, DefaultModel: "psx-phase-inh-model", WantKey: true,
 	})
 
-	// A cleared user override stops inheritance: no key at all, and the legacy
-	// secret is NOT resurrected even though it is still stored.
+	// A cleared user override stops inheritance: the effective result is
+	// keyless. It must never be replaced by another credential source.
 	if _, err := svc.UpsertModelProviderKeyOverride(ctx, inst.ID, ownScope, nil, true); err != nil {
 		t.Fatalf("clear user override: %v", err)
 	}
@@ -471,110 +482,57 @@ func TestProviderSessionPGEffectiveKeyResolution(t *testing.T) {
 	})
 }
 
-// TestProviderSessionPGLegacyFallbackWithoutDefault pins the legacy behavior
-// that must survive: with NO default provider, the user's stored
-// user_secret.provider is injected as before and NO OpenCode configuration is
-// generated. A non-default provider does not block the fallback.
-func TestProviderSessionPGLegacyFallbackWithoutDefault(t *testing.T) {
-	svc, _ := newProviderPGService(t)
-	rec := psxWireSessionRunner(t, svc)
-
-	const legacyToken = "psx-legacy-fallback-token-0123456789"
-
-	t.Run("no providers: legacy secret injected, no config", func(t *testing.T) {
-		psxStoreLegacyProviderSecret(t, svc, pgTestUserAlice, legacyToken)
-		req := psxStartOnce(t, svc, rec, pgTestUserAlice, pgTestPrjOne)
-		if req.ProviderToken != legacyToken {
-			t.Errorf("ProviderToken = %q, want the legacy secret %q", req.ProviderToken, legacyToken)
-		}
-		if req.OpenCodeConfig != "" {
-			t.Errorf("OpenCodeConfig = %q, want empty without a default provider", req.OpenCodeConfig)
-		}
-		if req.WorkspaceSlug != "ws-alpha" {
-			t.Errorf("WorkspaceSlug = %q, want %q", req.WorkspaceSlug, "ws-alpha")
-		}
+// TestProviderSessionPGMissingDefaultFailsBeforeSideEffects pins the retired
+// fallback contract in both startup modes: a missing default is an explicit
+// org.ErrConflict (409), returns no session, leaves the session created, and
+// cannot reach the runner, acquire a storage lease or reserve an AI-proxy
+// generation. A non-default provider — even with an enabled catalog — is not
+// an effective default and must not satisfy the gate.
+func TestProviderSessionPGMissingDefaultFailsBeforeSideEffects(t *testing.T) {
+	t.Run("direct mode without default", func(t *testing.T) {
+		svc, pool := newProviderPGService(t)
+		rec := psxWireSessionRunner(t, svc)
+		psxStartConflict(t, svc, rec, pool, pgTestUserAlice, pgTestPrjOne, "direct start without default")
 	})
 
-	t.Run("no providers and no secret: empty token, no config", func(t *testing.T) {
-		req := psxStartOnce(t, svc, rec, pgTestUserCarol, pgTestPrjOne)
-		if req.ProviderToken != "" {
-			t.Errorf("ProviderToken = %q, want empty (carol stored no secret)", req.ProviderToken)
-		}
-		if req.OpenCodeConfig != "" {
-			t.Errorf("OpenCodeConfig = %q, want empty", req.OpenCodeConfig)
-		}
-	})
-
-	t.Run("a non-default provider does not block the fallback", func(t *testing.T) {
-		pgCreateProvider(t, svc, pgTestUserAlice, models.ProviderScope{}, CreateModelProviderInput{
+	t.Run("direct mode with only a non-default provider", func(t *testing.T) {
+		svc, pool := newProviderPGService(t)
+		rec := psxWireSessionRunner(t, svc)
+		nonDefault := pgCreateProvider(t, svc, pgTestUserAlice, models.ProviderScope{}, CreateModelProviderInput{
 			Name: "Session Non Default", Slug: "psx-non-default", BaseURL: "https://psx-non-default.example.com/v1",
 			ProviderType: models.ProviderTypeOpenAICompatible, APIKey: "psx-non-default-key",
 		})
-		const bobLegacy = "psx-legacy-bob-fallback-0123456789"
-		psxStoreLegacyProviderSecret(t, svc, pgTestUserBob, bobLegacy)
-		req := psxStartOnce(t, svc, rec, pgTestUserBob, pgTestPrjOne)
-		if req.ProviderToken != bobLegacy {
-			t.Errorf("ProviderToken = %q, want the legacy secret %q", req.ProviderToken, bobLegacy)
+		psxSetCatalog(t, svc, nonDefault.ID, "psx-non-default-model")
+		psxStartConflict(t, svc, rec, pool, pgTestUserAlice, pgTestPrjOne, "direct start with only a non-default provider")
+	})
+
+	t.Run("AI proxy mode without default", func(t *testing.T) {
+		svc, pool := newProviderPGService(t)
+		rec := psxWireSessionRunner(t, svc)
+		if err := svc.SetAIProxyConfig(true, "http://pacwai.example/api/v1/ai-proxy"); err != nil {
+			t.Fatalf("SetAIProxyConfig: %v", err)
 		}
-		if req.OpenCodeConfig != "" {
-			t.Errorf("OpenCodeConfig = %q, want empty while no default provider exists", req.OpenCodeConfig)
-		}
+		psxStartConflict(t, svc, rec, pool, pgTestUserAlice, pgTestPrjOne, "AI proxy start without default")
 	})
 }
 
-// TestProviderSessionPGDefaultProviderSkipsLegacySecret proves the precedence
-// rule: once a default provider is resolved, the legacy user_secret.provider
-// is neither READ (an unreadable blob must not fail the start) nor injected
-// (a valid sentinel must never surface).
-func TestProviderSessionPGDefaultProviderSkipsLegacySecret(t *testing.T) {
-	svc, pool := newProviderPGService(t)
-	rec := psxWireSessionRunner(t, svc)
-
-	const instKey = "psx-skip-legacy-key-0123456789"
-	p := pgCreateProvider(t, svc, pgTestUserAlice, models.ProviderScope{}, CreateModelProviderInput{
-		Name: "Session Skip Legacy", Slug: "psx-skip-legacy", BaseURL: "https://psx-skip-legacy.example.com/v1",
-		ProviderType: models.ProviderTypeOpenAICompatible, APIKey: instKey, IsDefault: true,
-	})
-	psxSetCatalog(t, svc, p.ID, "psx-skip-legacy-model")
-
-	t.Run("an unreadable legacy blob is never decrypted", func(t *testing.T) {
-		const aliceLegacy = "psx-legacy-alice-sentinel-0123456789"
-		psxStoreLegacyProviderSecret(t, svc, pgTestUserAlice, aliceLegacy)
-		psxCorruptLegacySecretAtRest(t, pool, pgTestUserAlice)
-		// A correct implementation never reads user_secret.provider here, so
-		// the corrupted blob must not fail the start.
-		req := psxStartOnce(t, svc, rec, pgTestUserAlice, pgTestPrjOne)
-		if req.ProviderToken != instKey {
-			t.Errorf("ProviderToken = %q, want the provider key %q", req.ProviderToken, instKey)
-		}
-		if strings.Contains(req.OpenCodeConfig, aliceLegacy) {
-			t.Error("OpenCodeConfig contains the legacy sentinel")
-		}
-	})
-
-	t.Run("a valid legacy secret is never injected", func(t *testing.T) {
-		const bobLegacy = "psx-legacy-bob-sentinel-0123456789"
-		psxStoreLegacyProviderSecret(t, svc, pgTestUserBob, bobLegacy)
-		req := psxStartOnce(t, svc, rec, pgTestUserBob, pgTestPrjOne)
-		if req.ProviderToken != instKey {
-			t.Errorf("ProviderToken = %q, want the provider key %q (not the legacy %q)", req.ProviderToken, instKey, bobLegacy)
-		}
-		if strings.Contains(req.OpenCodeConfig, bobLegacy) {
-			t.Error("OpenCodeConfig contains the legacy sentinel")
-		}
-	})
+// TestProviderSessionPGProviderUserSecretKindRetired pins the domain-side
+// retirement of the provider personal-credential class without referring to
+// the removed constant: only the Git personal credential remains acceptable.
+func TestProviderSessionPGProviderUserSecretKindRetired(t *testing.T) {
+	svc, _ := newProviderPGService(t)
+	_, err := svc.CreateUserSecret(context.Background(), pgTestUserAlice, "provider", "psx-retired-provider-secret")
+	pgRequireErrKind(t, err, org.ErrInvalid, "create a retired provider user secret")
 }
 
 // TestProviderSessionPGDefaultWithoutEnabledModelsFails pins the hard-fail
 // rule: a resolved default with an empty (post-migration) or all-disabled
-// catalog fails StartAgentSession explicitly, BEFORE the runner, and never
-// falls back to the legacy secret.
+// catalog fails StartAgentSession explicitly, BEFORE the runner.
 func TestProviderSessionPGDefaultWithoutEnabledModelsFails(t *testing.T) {
 	svc, _ := newProviderPGService(t)
 	rec := psxWireSessionRunner(t, svc)
 	ctx := context.Background()
 
-	psxStoreLegacyProviderSecret(t, svc, pgTestUserAlice, "psx-legacy-no-fallback-0123456789")
 	p := pgCreateProvider(t, svc, pgTestUserAlice, models.ProviderScope{}, CreateModelProviderInput{
 		Name: "Session Empty Catalog", Slug: "psx-empty-catalog", BaseURL: "https://psx-empty-catalog.example.com/v1",
 		ProviderType: models.ProviderTypeOpenAICompatible, APIKey: "psx-empty-catalog-key", IsDefault: true,
@@ -597,7 +555,7 @@ func TestProviderSessionPGDefaultWithoutEnabledModelsFails(t *testing.T) {
 			t.Errorf("%s: StartAgentSession returned a session with an error: %+v", label, got)
 		}
 		if rec.startCount() != 0 {
-			t.Errorf("%s: session runner was called %d time(s); the catalog failure must happen before the runner and never fall back to the legacy secret",
+			t.Errorf("%s: session runner was called %d time(s); the catalog failure must happen before the runner",
 				label, rec.startCount())
 		}
 		after, gerr := svc.GetAgentSession(ctx, pgTestUserAlice, pgTestPrjOne, sess.ID)
@@ -690,18 +648,14 @@ func TestProviderSessionPGDecryptFailureFailsBeforeRunner(t *testing.T) {
 }
 
 // TestProviderSessionPGOpenCodeConfigNeverContainsSecrets pins the security
-// rule: the generated OpenCode configuration never contains the plaintext
-// key, the encrypted blob, or the legacy secret. The plaintext travels only
-// through the runner's token channel (SessionRequest.ProviderToken).
+// rule: the generated OpenCode configuration never contains the plaintext key
+// or the encrypted key blob. The plaintext travels only through the runner's
+// token channel (SessionRequest.ProviderToken).
 func TestProviderSessionPGOpenCodeConfigNeverContainsSecrets(t *testing.T) {
 	svc, pool := newProviderPGService(t)
 	rec := psxWireSessionRunner(t, svc)
 
-	const (
-		legacyToken = "psx-config-legacy-sentinel-0123456789"
-		plainKey    = "psx-config-plain-key-0123456789"
-	)
-	psxStoreLegacyProviderSecret(t, svc, pgTestUserAlice, legacyToken)
+	const plainKey = "psx-config-plain-key-0123456789"
 	p := pgCreateProvider(t, svc, pgTestUserAlice, models.ProviderScope{OwnerUserID: providerScopeString(pgTestUserAlice)}, CreateModelProviderInput{
 		Name: "Session Config Secrets", Slug: "psx-config", BaseURL: "https://psx-config.example.com/v1",
 		ProviderType: models.ProviderTypeAnthropic, APIKey: plainKey, IsDefault: true,
@@ -714,7 +668,7 @@ func TestProviderSessionPGOpenCodeConfigNeverContainsSecrets(t *testing.T) {
 	}
 	psxAssertOpenCodeConfig(t, req.OpenCodeConfig, psxConfigWant{
 		Slug: "psx-config", BaseURL: p.BaseURL, DefaultModel: "psx-config-model", WantKey: true,
-		Forbidden: []string{plainKey, legacyToken},
+		Forbidden: []string{plainKey},
 	})
 	blob := psxProviderKeyBlobAtRest(t, pool, p.ID)
 	if len(blob) == 0 {
@@ -730,23 +684,19 @@ func TestProviderSessionPGOpenCodeConfigNeverContainsSecrets(t *testing.T) {
 // elect exactly the provider that ListEffectiveModelProviders marks
 // IsEffectiveDefault, across mixed scopes (defaults at instance, workspace,
 // project and user; four session contexts) and through stepwise demotions,
-// ending in the no-default legacy fallback.
+// ending in an explicit refusal when the last default is demoted.
 func TestProviderSessionPGTargetedDefaultParity(t *testing.T) {
-	svc, _ := newProviderPGService(t)
+	svc, pool := newProviderPGService(t)
 	rec := psxWireSessionRunner(t, svc)
 	ctx := context.Background()
 
 	const (
-		instKey     = "psx-parity-inst-key-0123456789"
-		wsKey       = "psx-parity-ws-key-0123456789"
-		prjKey      = "psx-parity-prj-key-0123456789"
-		aliceKey    = "psx-parity-alice-key-0123456789"
-		bobKey      = "psx-parity-bob-key-0123456789"
-		aliceLegacy = "psx-parity-alice-legacy-0123456789"
-		bobLegacy   = "psx-parity-bob-legacy-0123456789"
+		instKey  = "psx-parity-inst-key-0123456789"
+		wsKey    = "psx-parity-ws-key-0123456789"
+		prjKey   = "psx-parity-prj-key-0123456789"
+		aliceKey = "psx-parity-alice-key-0123456789"
+		bobKey   = "psx-parity-bob-key-0123456789"
 	)
-	psxStoreLegacyProviderSecret(t, svc, pgTestUserAlice, aliceLegacy)
-	psxStoreLegacyProviderSecret(t, svc, pgTestUserBob, bobLegacy)
 
 	newParityProvider := func(name, slug, baseURL, key, modelID string, scope models.ProviderScope) *models.ModelProvider {
 		t.Helper()
@@ -771,8 +721,9 @@ func TestProviderSessionPGTargetedDefaultParity(t *testing.T) {
 
 	// assertParity derives the expected default from
 	// ListEffectiveModelProviders (IsEffectiveDefault) and compares it with
-	// what StartAgentSession injects for the matching session context.
-	assertParity := func(label, userID, projectID, workspaceID, legacyToken string) {
+	// what StartAgentSession injects for the matching session context. When no
+	// default remains, the public start must refuse before any side effect.
+	assertParity := func(label, userID, projectID, workspaceID string) {
 		t.Helper()
 		pc := ProviderContext{UserID: userID, WorkspaceID: workspaceID, ProjectID: projectID}
 		list, err := svc.ListEffectiveModelProviders(ctx, pc)
@@ -790,17 +741,12 @@ func TestProviderSessionPGTargetedDefaultParity(t *testing.T) {
 		if defaults > 1 {
 			t.Fatalf("%s: effective list elects %d defaults, want at most 1", label, defaults)
 		}
-		req := psxStartOnce(t, svc, rec, userID, projectID)
 		if want == nil {
-			if req.OpenCodeConfig != "" {
-				t.Errorf("%s: no effective default but OpenCodeConfig was generated: %q", label, req.OpenCodeConfig)
-			}
-			if req.ProviderToken != legacyToken {
-				t.Errorf("%s: ProviderToken = %q, want the legacy secret %q", label, req.ProviderToken, legacyToken)
-			}
+			psxStartConflict(t, svc, rec, pool, userID, projectID, label)
 			return
 		}
-		forbidden := []string{legacyToken}
+		req := psxStartOnce(t, svc, rec, userID, projectID)
+		forbidden := []string{}
 		if k := keys[want.ID]; k != "" {
 			forbidden = append(forbidden, k)
 		}
@@ -821,36 +767,36 @@ func TestProviderSessionPGTargetedDefaultParity(t *testing.T) {
 	}
 
 	// Defaults at all four scopes: the nearest wins per context.
-	assertParity("user default beats all for alice in prj-one", pgTestUserAlice, pgTestPrjOne, pgTestWsAlpha, aliceLegacy)
-	assertParity("bob elects his own personal default", pgTestUserBob, pgTestPrjOne, pgTestWsAlpha, bobLegacy)
+	assertParity("user default beats all for alice in prj-one", pgTestUserAlice, pgTestPrjOne, pgTestWsAlpha)
+	assertParity("bob elects his own personal default", pgTestUserBob, pgTestPrjOne, pgTestWsAlpha)
 
 	// Demote the personal default: the project default takes over for prj-one.
 	demote(usrAlice)
-	assertParity("project default after personal demotion", pgTestUserAlice, pgTestPrjOne, pgTestWsAlpha, aliceLegacy)
+	assertParity("project default after personal demotion", pgTestUserAlice, pgTestPrjOne, pgTestWsAlpha)
 
 	// A sibling project does NOT see the prj-one definition: the workspace
 	// default wins there instead.
-	assertParity("sibling project falls through to the workspace default", pgTestUserAlice, pgTestPrjTwo, pgTestWsAlpha, aliceLegacy)
+	assertParity("sibling project falls through to the workspace default", pgTestUserAlice, pgTestPrjTwo, pgTestWsAlpha)
 
 	// Demote the project default: the workspace default wins in prj-one.
 	demote(prj)
-	assertParity("workspace default after project demotion", pgTestUserAlice, pgTestPrjOne, pgTestWsAlpha, aliceLegacy)
+	assertParity("workspace default after project demotion", pgTestUserAlice, pgTestPrjOne, pgTestWsAlpha)
 
 	// Cross-workspace: alice in ws-beta sees only the instance default
 	// (ws-alpha definitions stay out), even before the workspace demotion.
-	assertParity("cross-workspace context elects the instance default", pgTestUserAlice, pgTestPrjBeta, pgTestWsBeta, aliceLegacy)
+	assertParity("cross-workspace context elects the instance default", pgTestUserAlice, pgTestPrjBeta, pgTestWsBeta)
 
 	// Demote the workspace default: the instance default wins.
 	demote(ws)
-	assertParity("instance default after workspace demotion", pgTestUserAlice, pgTestPrjOne, pgTestWsAlpha, aliceLegacy)
+	assertParity("instance default after workspace demotion", pgTestUserAlice, pgTestPrjOne, pgTestWsAlpha)
 
-	// Demote the last default: no default anywhere for alice -> legacy
-	// fallback parity (no config, legacy token).
+	// Demote the last default: alice's context must now refuse explicitly
+	// instead of falling back to a retired personal provider credential.
 	demote(inst)
-	assertParity("no default left: legacy fallback parity", pgTestUserAlice, pgTestPrjOne, pgTestWsAlpha, aliceLegacy)
+	assertParity("no default left: explicit refusal parity", pgTestUserAlice, pgTestPrjOne, pgTestWsAlpha)
 
 	// Bob is unaffected by alice's demotions.
-	assertParity("bob keeps his default after alice's demotions", pgTestUserBob, pgTestPrjOne, pgTestWsAlpha, bobLegacy)
+	assertParity("bob keeps his default after alice's demotions", pgTestUserBob, pgTestPrjOne, pgTestWsAlpha)
 }
 
 // TestProviderSessionPGTargetedDefaultParityWithEffectiveList pins the shared

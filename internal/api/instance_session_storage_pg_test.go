@@ -336,6 +336,17 @@ func seedIssPGFixtures(ctx context.Context, t *testing.T, pool *pgxpool.Pool) {
 		('prj-one', 'ws-alpha', 'team-alpha', 'One', 'prj-one', 'workspace', 'usr-alice');
 	INSERT INTO project_member (project_id, user_id, role) VALUES
 		('prj-one', 'usr-carol', 'maintainer');
+	-- Direct session startup requires a resolved default provider with an
+	-- enabled model. This keyless instance provider is visible to every user
+	-- and keeps the storage/API tests focused on their actual subject.
+	INSERT INTO model_provider
+		(id, workspace_id, name, slug, provider_type, is_default, base_url, models, created_by)
+	VALUES (
+		'mp-instance-default', NULL, 'Instance Default', 'instance-default', 'other', true,
+		'https://models.example.com/v1',
+		'[{"id":"instance-default-model","enabled":true,"is_default":true}]'::jsonb,
+		'usr-alice'
+	);
 	`
 	if _, err := pool.Exec(ctx, stmts); err != nil {
 		t.Fatalf("seed instance-settings test fixtures: %v", err)
@@ -682,6 +693,85 @@ func issStorePersonalGitPAT(t *testing.T, fx *issPGFixture, user, token string) 
 	t.Helper()
 	issStatus(t, fx.do(t, http.MethodPost, "/api/v1/me/secrets", user,
 		fmt.Sprintf(`{"kind":"git","token":%q}`, token)), http.StatusCreated)
+}
+
+// TestPersonalSecretsAreGitOnlyAfterLegacyProviderRemoval pins the public
+// generic-handler contract after migration 0019: provider is no longer a
+// creatable personal secret kind (422 through the existing domain-error
+// mapping), Git create/list/delete are unchanged, and deleting the removed
+// provider kind is a natural 404 because no row can exist.
+func TestPersonalSecretsAreGitOnlyAfterLegacyProviderRemovalAPI(t *testing.T) {
+	fx := newInstanceSettingsPGFixture(t)
+	const path = "/api/v1/me/secrets"
+
+	// The domain rejection must happen before any database write.
+	rec := fx.do(t, http.MethodPost, path, issUserCarol,
+		`{"kind":"provider","token":"legacy-provider-token"}`)
+	issStatus(t, rec, http.StatusUnprocessableEntity)
+	var errorBody struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errorBody); err != nil {
+		t.Fatalf("decode provider-secret rejection: %v (body: %s)", err, rec.Body.String())
+	}
+	if errorBody.Error.Code != "invalid" || errorBody.Error.Message == "" {
+		t.Errorf("provider-secret rejection error = %#v, want a non-empty invalid error", errorBody.Error)
+	}
+	var providerRows int
+	if err := fx.pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM user_secret WHERE user_id=$1 AND kind='provider'`, issUserCarol).Scan(&providerRows); err != nil {
+		t.Fatalf("count provider secrets after rejected create: %v", err)
+	}
+	if providerRows != 0 {
+		t.Errorf("provider secret rows after rejected create = %d, want 0", providerRows)
+	}
+
+	// Deleting a legacy kind is a 404 naturally: the migration removed all
+	// such rows and the generic handler needs no provider-specific validation.
+	issStatus(t, fx.do(t, http.MethodDelete, path+"/provider", issUserCarol, ""), http.StatusNotFound)
+
+	// Git remains the sole personal secret kind and its full CRUD path works.
+	const gitToken = "iss-personal-git-only-contract-token"
+	rec = fx.do(t, http.MethodPost, path, issUserCarol,
+		fmt.Sprintf(`{"kind":"git","token":%q}`, gitToken))
+	issStatus(t, rec, http.StatusCreated)
+	created := issDoc(t, rec)
+	secret, _ := created["secret"].(map[string]any)
+	if secret == nil {
+		t.Fatalf("create response has no secret object (body: %s)", rec.Body.String())
+	}
+	if got := secret["kind"]; got != "git" {
+		t.Errorf("created secret kind = %v, want git", got)
+	}
+	if got := created["token"]; got != gitToken {
+		t.Errorf("create response token = %v, want the one-time supplied token", got)
+	}
+
+	rec = fx.do(t, http.MethodGet, path, issUserCarol, "")
+	issStatus(t, rec, http.StatusOK)
+	list := issDoc(t, rec)
+	secrets, _ := list["secrets"].([]any)
+	if len(secrets) != 1 {
+		t.Fatalf("listed secrets = %v, want exactly one Git credential", list["secrets"])
+	}
+	row, _ := secrets[0].(map[string]any)
+	if row == nil || row["kind"] != "git" {
+		t.Errorf("listed secret = %v, want kind git", secrets[0])
+	}
+	if _, leaked := row["token_encrypted"]; leaked {
+		t.Error("list response leaked the encrypted secret field")
+	}
+
+	issStatus(t, fx.do(t, http.MethodDelete, path+"/git", issUserCarol, ""), http.StatusNoContent)
+	rec = fx.do(t, http.MethodGet, path, issUserCarol, "")
+	issStatus(t, rec, http.StatusOK)
+	list = issDoc(t, rec)
+	if secrets, _ = list["secrets"].([]any); len(secrets) != 0 {
+		t.Errorf("secrets after Git delete = %v, want empty", list["secrets"])
+	}
 }
 
 // ---------- instance settings: session-storage enabled/min/max ----------

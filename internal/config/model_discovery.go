@@ -45,13 +45,34 @@ func ModelDiscoveryTargetURL(raw string) (*url.URL, error) {
 	return &url.URL{Scheme: base.Scheme, Host: base.Host, Path: path}, nil
 }
 
-// normalizeModelDiscoveryBase parses raw and returns the canonicalized URL:
-// lowercase scheme and host, default port stripped, trailing slashes removed,
-// and every refused shape rejected. It is the single gate for both the
-// allowlist (at startup) and the discovery target (at call time), so the two
-// can never drift apart and an entry that cannot be canonicalized can never
-// be discovered.
+// normalizeModelDiscoveryBase parses raw under the model-discovery policy:
+// http and https are both accepted (self-hosted gateways may serve plain
+// HTTP) and a base ending in /models is refused.
 func normalizeModelDiscoveryBase(raw string) (*url.URL, error) {
+	return normalizeBaseURL(raw, baseURLPolicy{allowHTTP: true})
+}
+
+// baseURLPolicy parameterizes the shared base-URL canonicalization core.
+type baseURLPolicy struct {
+	// allowHTTP accepts the http scheme in addition to https. Model
+	// discovery allows it for self-hosted gateways; AI endpoints require
+	// HTTPS.
+	allowHTTP bool
+	// allowModelsSuffix accepts a base whose path ends in /models. AI
+	// endpoints may target the models collection directly; model discovery
+	// reserves that suffix for discovery targets and refuses it on bases.
+	allowModelsSuffix bool
+}
+
+// normalizeBaseURL parses raw and returns the canonicalized URL:
+// lowercase scheme and host, default port stripped, trailing slashes removed,
+// and every refused shape rejected. It is the single canonicalization core
+// shared by model discovery — the startup allowlist gate and the discovery
+// target, which can never drift apart, so an entry that cannot be
+// canonicalized can never be discovered — and by AI endpoints
+// (CanonicalAIBaseURL). Only the accepted schemes and the /models suffix
+// rule differ between callers, expressed by the policy.
+func normalizeBaseURL(raw string, policy baseURLPolicy) (*url.URL, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return nil, errors.New("empty URL")
@@ -69,8 +90,12 @@ func normalizeModelDiscoveryBase(raw string) (*url.URL, error) {
 		return nil, fmt.Errorf("invalid URL: %w", err)
 	}
 	u.Scheme = strings.ToLower(u.Scheme)
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, fmt.Errorf("scheme must be http or https (got %q)", u.Scheme)
+	if u.Scheme != "https" && !(policy.allowHTTP && u.Scheme == "http") {
+		allowed := "https"
+		if policy.allowHTTP {
+			allowed = "http or https"
+		}
+		return nil, fmt.Errorf("scheme must be %s (got %q)", allowed, u.Scheme)
 	}
 	if u.User != nil {
 		return nil, errors.New("must not carry userinfo")
@@ -97,7 +122,8 @@ func normalizeModelDiscoveryBase(raw string) (*url.URL, error) {
 	path := strings.TrimRight(u.Path, "/")
 	// A base ending in /models is a target, not a base: refusing it here
 	// keeps allowlist entries and discovery targets from being confused.
-	if path == "/models" || strings.HasSuffix(path, "/models") {
+	// AI endpoints have no target/base distinction and allow the suffix.
+	if !policy.allowModelsSuffix && strings.HasSuffix(path, "/models") {
 		return nil, errors.New("base must not end in /models")
 	}
 

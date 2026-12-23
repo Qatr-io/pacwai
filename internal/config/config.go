@@ -2,6 +2,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -113,6 +114,17 @@ type Config struct {
 	// only these prefixes may be dialed, and over HTTP the resolved IP
 	// must belong to one of them. Blanket /0 prefixes are rejected.
 	ModelDiscoveryAllowInternalCIDRs []string
+	// AIProxyEnabled enables the in-process AI reverse proxy. It defaults to
+	// false; enabling it never silently falls back to direct provider egress.
+	AIProxyEnabled bool
+	// AIProxyURL is the exact internal Pacwai proxy base injected into a
+	// proxified session pod (for example the ClusterIP service URL ending in
+	// /api/v1/ai-proxy). It is not an upstream provider destination.
+	AIProxyURL string
+	// AIProxyAllowInternalCIDRs is a separate operator opt-in for private or
+	// special AI upstream addresses. It is never unioned with discovery or
+	// session egress CIDRs, and blanket /0 prefixes are rejected.
+	AIProxyAllowInternalCIDRs []string
 }
 
 // Load reads configuration from the environment, applying defaults.
@@ -328,6 +340,35 @@ func Load() (*Config, error) {
 			}
 			cfg.ModelDiscoveryAllowInternalCIDRs = append(cfg.ModelDiscoveryAllowInternalCIDRs, p)
 		}
+	}
+
+	// AI proxy configuration is validated in every runner mode, just like
+	// discovery: a typo must fail startup rather than become a runtime fallback.
+	// The internal CIDR list is deliberately separate from discovery and
+	// session egress lists; no union or implicit /0 is ever constructed.
+	if v := os.Getenv("PACWAI_AI_PROXY_ENABLED"); v != "" {
+		enabled, err := strconv.ParseBool(v)
+		if err != nil {
+			return nil, fmt.Errorf("PACWAI_AI_PROXY_ENABLED: %w", err)
+		}
+		cfg.AIProxyEnabled = enabled
+	}
+	if v := os.Getenv("PACWAI_AI_PROXY_URL"); v != "" {
+		canonical, err := CanonicalAIProxyURL(v)
+		if err != nil {
+			return nil, fmt.Errorf("PACWAI_AI_PROXY_URL: %w", err)
+		}
+		cfg.AIProxyURL = canonical
+	}
+	if cfg.AIProxyEnabled && cfg.AIProxyURL == "" {
+		return nil, errors.New("PACWAI_AI_PROXY_ENABLED=true requires PACWAI_AI_PROXY_URL")
+	}
+	if v := os.Getenv("PACWAI_AI_PROXY_ALLOW_INTERNAL_CIDRS"); v != "" {
+		values, err := parseAIProxyInternalCIDRs(v)
+		if err != nil {
+			return nil, fmt.Errorf("PACWAI_AI_PROXY_ALLOW_INTERNAL_CIDRS: %w", err)
+		}
+		cfg.AIProxyAllowInternalCIDRs = values
 	}
 	if cfg.DBURL == "" {
 		return nil, fmt.Errorf("PACWAI_DB_URL is required")

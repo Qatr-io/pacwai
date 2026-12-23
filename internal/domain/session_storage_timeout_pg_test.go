@@ -114,7 +114,7 @@ func TestSessionStorageLeaseTimeoutsRollbackRecovery(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			startedAt := time.Now()
-			err := svc.acquireSessionStorageLease(ctx, pgTestUserAlice, pgTestPrjOne, newSessionID)
+			_, err := svc.acquireSessionStorageLease(ctx, pgTestUserAlice, pgTestPrjOne, newSessionID)
 			pgRequireErrKind(t, err, org.ErrConflict, "bounded lease recovery")
 
 			attempt := rec.lastAttempt
@@ -170,7 +170,7 @@ func TestAcquireSessionStorageLeaseLockTimeoutIsConflict(t *testing.T) {
 
 	waitCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
-	err = svc.acquireSessionStorageLease(waitCtx, pgTestUserAlice, pgTestPrjOne, "ses-lock-timeout")
+	_, err = svc.acquireSessionStorageLease(waitCtx, pgTestUserAlice, pgTestPrjOne, "ses-lock-timeout")
 	pgRequireErrKind(t, err, org.ErrConflict, "advisory lock timeout")
 	if !strings.Contains(err.Error(), "retry the start") {
 		t.Errorf("lock timeout error = %q, want retryable conflict message", err)
@@ -199,7 +199,7 @@ func TestExpiredLeaseTakeoverPreservesStoppedOwnerTimestamp(t *testing.T) {
 	}
 	before := readTimeoutSessionState(t, pool, oldSessionID)
 
-	if err := svc.acquireSessionStorageLease(ctx, pgTestUserAlice, pgTestPrjOne, newSessionID); err != nil {
+	if _, err := svc.acquireSessionStorageLease(ctx, pgTestUserAlice, pgTestPrjOne, newSessionID); err != nil {
 		t.Fatalf("take over expired lease from stopped owner: %v", err)
 	}
 	after := readTimeoutSessionState(t, pool, oldSessionID)

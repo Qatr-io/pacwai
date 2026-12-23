@@ -427,8 +427,9 @@ terminal PTY sont exposés **par session** via un proxy HTTP+WebSocket du
 control plane, gated par un token cryptographique par session (révocation
 au stop) ; l'agent de code personnel (chat, workspace, push vers seed)
 suit la même mécanique. Les sessions interactives sont **liées à
-l'utilisateur** : elles tournent avec ses credentials (PAT Git + PAT
-provider, chiffrés par user) et un profil VS Code préconfiguré
+l'utilisateur** : elles tournent avec son PAT Git personnel et la configuration
+du provider default résolu pour le projet (clés provider effectives, jamais de
+secret personnel `provider`) et un profil VS Code préconfiguré
 (extensions, settings) — les runs de stage restent zéro credential ;
 pattern GitSeed, implémentation originale (plan M2 S10–S11).
 
@@ -447,7 +448,7 @@ POST   /api/v1/auth/register            (bootstrap : 1er user = admin instance ;
 POST   /api/v1/auth/login | /logout
 GET/PATCH /api/v1/me                   (profil + agent préféré du compte)
 GET/POST/DELETE /api/v1/pats            (domaine personnel)
-GET/POST/DELETE /api/v1/me/secrets      (credentials Git/provider perso)
+GET/POST/DELETE /api/v1/me/secrets      (credential Git personnel ; kind provider retiré)
 
 # instance (admin)
 GET    /api/v1/instance/workspaces
@@ -489,7 +490,7 @@ design portés de GitSeed, Apache-2.0 → NOTICE).
 - Le profil personnel (agent préféré, clés, agents/skills perso) est **hors
   sélecteur de workspace** (invariant §2) : jamais de "votre clé pour ce
   workspace". Les endpoints AI partagés restent administrables par instance
-  ou workspace ; le compte gère son PAT provider personnel.
+  ou workspace ; le compte ne gère plus de PAT provider personnel — les clés provider proviennent des définitions/overrides effectifs.
 
 ## 10. Sécurité
 

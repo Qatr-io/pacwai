@@ -153,6 +153,7 @@ func TestDeleteProjectWithoutSessionRunnerFailsClosed(t *testing.T) {
 // cascade and refuse, or commit its lease before deletion rechecks it.
 func TestStartPersistentSessionCannotAcquireLeaseAfterProjectDeleted(t *testing.T) {
 	svc, pool := ssService(t)
+	ssSeedDefaultProvider(t, svc)
 	rec := ssWire(t, svc)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()

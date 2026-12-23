@@ -112,14 +112,14 @@ et le préfixe `pacwai-` isole le catalogue des providers intégrés. Le contrat
 complet, les validations et les vérifications OpenCode 2.6.6 sont détaillés dans
 `docs/provider-models-plan.md`.
 
-**Sécurité des providers dans les sessions :** lorsqu'un provider default
-effectif est résolu, `StartAgentSession` utilise sa clé effective (définition
-ou override le plus proche) pour `PACWAI_PROVIDER_TOKEN` et génère la
-configuration OpenCode correspondante. `user_secret(provider)` n'est lu qu'en
-l'absence de provider default, pour conserver le fallback legacy. Une clé
-absente ou un override `cleared` ne déclenche aucun repli sur l'ancienne clé.
-Les endpoints de vue effective exposent les métadonnées assainies, jamais le
-blob chiffré ni la clé en clair.
+**Sécurité des providers dans les sessions :** `StartAgentSession` exige un provider default
+effectif résolu et un modèle activé dans son catalogue. Il utilise alors la clé effective de ce
+provider (définition ou override le plus proche) pour `PACWAI_PROVIDER_TOKEN` et génère la
+configuration OpenCode correspondante. Le credential personnel `user_secret.provider` a été retiré
+par la migration `0019` : seul le credential Git personnel est lu. En mode direct, une définition
+keyless ou un override `cleared` reste une configuration explicite sans clé, sans repli. En mode
+proxy, une définition keyless reste valide, mais un override `cleared` gagnant est refusé (409).
+Les endpoints de vue effective exposent les métadonnées assainies, jamais le blob chiffré ni la clé en clair.
 
 **Conséquence de confidentialité :** une clé instance/workspace/projet devient
 lisible par l'utilisateur de session dans le pod (variable d'environnement et
@@ -391,11 +391,12 @@ Follow-ups de revue S5-c1 (backlog, horodatés) :
   le checkout du workspace de la session. La session est **liée à
   l'utilisateur créateur** (owner), pas au projet seul — les autres
   membres du projet ne la voient pas (404), comme les agents personnels.
-- **Credentials = celles du user** : la session interactive tourne avec le
-  **PAT Git du user + son PAT provider** (stockés chiffrés par user,
-  retournés une fois à la création, injectés au lancement du container,
-  révoqués au stop/delete) — les commits et PR de la session sortent au
-  nom du user. Distinction clé du modèle : les **runs de stage** restent
+- **Credentials de session** : la session interactive utilise le **PAT Git du user**
+  (stocké chiffré, retourné une fois à la création, révoqué au stop/delete) et la
+  configuration du provider default résolu pour le contexte du projet. Le secret
+  personnel `user_secret.provider` a été supprimé ; les clés provider proviennent
+  uniquement des définitions/overrides effectifs. Les commits et PR de la session
+  sortent au nom du user. Distinction clé du modèle : les **runs de stage** restent
   zéro credential (agent non fiable, S5) ; la session interactive est le
   travail du user, pas de l'agent.
 - **Profil VS Code préconfiguré** : extensions + `settings.json` par
@@ -419,11 +420,11 @@ Follow-ups de revue S5-c1 (backlog, horodatés) :
 - **Cycle de vie** : idle timeout (kill défaut 30 min) + TTL ; instances
   jetables — le repo reste la source de vérité (finalize pousse), l'IDE
   n'est qu'une vue de travail.
-- **Sandbox** : le container session n'a ni clé gateway ni token repo du
-  workspace — seulement les credentials du user (ci-dessus). Le run
-  conserve sa NetworkPolicy ; les destinations egress supplémentaires des
-  sessions (git/provider) sont dans une policy additive limitée aux pods
-  `app=pacwai-session`.
+- **Sandbox** : le container session n'a pas le token repo du workspace ; il
+  reçoit le PAT Git du user et la configuration du provider default résolu
+  (ci-dessus). Le run conserve sa NetworkPolicy ; les destinations egress
+  supplémentaires des sessions (git/provider) sont dans une policy additive
+  limitée aux pods `app=pacwai-session`.
 - **Tests** : token A (projet A) refusé sur la session B ; token révoqué
   au stop ; viewer lecture seule (IDE + PTY) ; idle kill ; ré-attachement
   PTY ; proxy + matrice d'accès en smoke.
@@ -439,15 +440,16 @@ Follow-ups de revue S5-c1 (backlog, horodatés) :
   (user_id) — owner-only par défaut (invariant « le domaine personnel
   suit l'user », comme les agents personnels) ; le push-to-seed rend
   l'œuvre visible côté projet, pas la session.
-- **Migration 0010** : `agent_session` (id `ses_`, user_id FK, project_id
+- **Migrations 0010 et 0019** : `agent_session` (id `ses_`, user_id FK, project_id
   FK, agent_id, ref, status, saved bool, timestamps), `user_secret`
-  (user_id FK, kind `git|provider`, token_encrypted bytea, UNIQUE
-  (user_id, kind) — PAT Git + PAT provider du user, AES-256-GCM comme
+  (user_id FK, token_encrypted bytea, UNIQUE (user_id, kind), AES-256-GCM comme
   model_provider), `vscode_profile` (user_id PK, extensions jsonb,
-  settings jsonb). La migration 0012 ajoute `users.preferred_agent`
-  (`opencode` par défaut, allow-list du runtime pour les sessions). La
-  préférence est injectée dans le pod puis validée par l'entrypoint de
-  l'image de session ; OpenCode est le seul runtime du MVP.
+  settings jsonb). La migration `0019` supprime les lignes `kind='provider'`
+  sans déchiffrer leurs blobs et restreint `user_secret.kind` à `git` : le
+  credential personnel restant est le PAT Git. La migration 0012 ajoute
+  `users.preferred_agent` (`opencode` par défaut, allow-list du runtime pour les
+  sessions). La préférence est injectée dans le pod puis validée par l'entrypoint
+  de l'image de session ; OpenCode est le seul runtime du MVP.
   (Numérotation : 0006 = scheduler (S3), 0007 = approvals, 0008 =
   garde live-runs (S4), 0009 = deadline des runs (S5) ; le 0005 d'origine
   reste libre — les numéros n'ont pas besoin d'être contigus et le loader
@@ -463,7 +465,7 @@ Follow-ups de revue S5-c1 (backlog, horodatés) :
   agent), stop (tue le container), delete ; transcripts PTY conservés.
 - **Console** : page « Sessions » par projet — liste, chat, fichiers,
   terminal, « Open IDE » (S10), « Push to seed » ; page profil
-  « Mes credentials » (PAT Git / PAT provider, ajout/révocation, retournés
+  « Mes credentials » (PAT Git uniquement, ajout/révocation, token retourné
   une fois) + préférence de compte « agent préféré » (OpenCode pour le MVP,
   propagée au pod) + « Mon VS Code » (extensions, settings).
 - **Tests** : isolation projet (session A invisible de B, 404), isolation

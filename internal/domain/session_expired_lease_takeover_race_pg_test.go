@@ -39,6 +39,7 @@ type selRaceStartResult struct {
 // runner, and the lease must remain with A.
 func TestExpiredLeaseTakeoverCannotStealRunningSession(t *testing.T) {
 	svc, pool := ssService(t)
+	ssSeedDefaultProvider(t, svc)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 

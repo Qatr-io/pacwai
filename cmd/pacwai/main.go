@@ -66,9 +66,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if err := dom.SetAIProxyConfig(cfg.AIProxyEnabled, cfg.AIProxyURL); err != nil {
+		return err
+	}
 	sessions := auth.NewSessions(cfg.SecretKey, cfg.SessionTTL)
 	authenticator := auth.NewAuthenticator(sessions, svc.LookupPAT)
 	handler := api.New(pool, svc, dom, authenticator, sessions, cfg)
+	if err := handler.ConfigureAIProxy(dom, cfg); err != nil {
+		return err
+	}
 
 	// S5-a async runner seam (Start/Poll) + per-run deadline.
 	// PACWAI_RUNNER_MODE selects the runner (config.Load validated it):

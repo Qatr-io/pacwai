@@ -1,5 +1,5 @@
 // M2 S11 agent sessions: the user's interactive code-agent sessions,
-// their own git/provider credentials, and their VS Code profile.
+// their own git credential, and their VS Code profile.
 //
 // The governing invariant is OWNER-ONLY: a session belongs to its
 // creator and is invisible to everyone else — including project
@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -36,10 +37,10 @@ import (
 
 // ---------- user secrets ----------
 
-// validSecretKind reports whether kind is one of the two credential
-// classes a session launches with.
+// validSecretKind reports whether kind is the one credential class a
+// session launches with (the user's git PAT).
 func validSecretKind(kind string) bool {
-	return kind == models.SecretKindGit || kind == models.SecretKindProvider
+	return kind == models.SecretKindGit
 }
 
 // validatePreferredAgent is the allow-list for the coding runtime stored on
@@ -91,7 +92,7 @@ func (s *Service) getPreferredAgent(ctx context.Context, userID string) (string,
 // then re-create to rotate.
 func (s *Service) CreateUserSecret(ctx context.Context, userID, kind, token string) (*models.UserSecret, error) {
 	if !validSecretKind(kind) {
-		return nil, org.ErrInvalidf("kind must be %q or %q", models.SecretKindGit, models.SecretKindProvider)
+		return nil, org.ErrInvalidf("kind must be %q", models.SecretKindGit)
 	}
 	if token == "" {
 		return nil, org.ErrInvalidf("token must not be empty")
@@ -563,10 +564,10 @@ func (s *Service) getSessionWorkspace(ctx context.Context, projectID string) (wo
 	return workspaceID, slug, nil
 }
 
-// getDecryptedSecret returns the user's decrypted legacy credential of one
-// kind, or "" when none is stored (git/provider credentials are optional).
-// Effective model-provider keys are decrypted separately below, only after
-// the targeted provider and winning override have been resolved.
+// getDecryptedSecret returns the user's decrypted git credential, or ""
+// when none is stored (the git credential is optional). Effective
+// model-provider keys are decrypted separately below, only after the
+// targeted provider and winning override have been resolved.
 func (s *Service) getDecryptedSecret(ctx context.Context, userID, kind string) (string, error) {
 	var enc []byte
 	err := s.pool.QueryRow(ctx, `
@@ -605,8 +606,9 @@ func (s *Service) countRunningSessions(ctx context.Context, userID string) (int,
 // scoped). Allowed from created / stopped / error; a running session is a
 // 409, and so is exceeding the per-user running-session quota. The pod runs
 // with the user's decrypted git credential and the resolved effective provider
-// credential (or the legacy personal provider credential when no default
-// provider exists). On a launch failure the
+// credential. A start with no default model provider in scope is an explicit
+// 409 returned BEFORE the lease, the reservation and the runner — the session
+// keeps its current status. On a launch failure the
 // row is marked 'error' (so the user sees it and can retry) and the error is
 // surfaced.
 //
@@ -643,7 +645,12 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 	default:
 		return nil, org.ErrConflictf("session cannot be started from status %q", sess.Status)
 	}
-	n, err := s.countRunningSessions(ctx, userID)
+	var n int
+	if s.aiProxyEnabled {
+		n, err = s.countActiveSessionsForAIProxy(ctx, userID, sessionID)
+	} else {
+		n, err = s.countRunningSessions(ctx, userID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -675,6 +682,7 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 	// acquired, so a refused start never holds the mutex and never leaves a
 	// leaked lease (the suites pin this).
 	var requestSize, effectiveSize string
+	var leaseExpiry time.Time
 	if sess.PersistentStorage {
 		settings, err := s.GetInstanceSessionStorageSettings(ctx)
 		if err != nil {
@@ -743,24 +751,58 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 		allowedHosts = gitSettings.AllowedHosts
 	}
 
-	// A resolved provider owns the credential path. Do not even read the
-	// legacy user_secret.provider in this branch: a keyless provider or a
-	// cleared override must not silently resurrect an older personal key.
+	// A resolved provider owns the credential path in both modes. A keyless
+	// provider or a missing default must never resurrect an older personal key
+	// or silently fall back to direct egress. Direct mode accepts a cleared
+	// override as keyless; proxy mode refuses that explicit revocation.
 	providerContext := ProviderContext{UserID: userID, WorkspaceID: workspaceID, ProjectID: projectID}
-	effectiveProvider, err := s.findDefaultModelProviderForContext(ctx, providerContext)
-	if err != nil {
-		return nil, err
-	}
 	providerToken := ""
 	openCodeConfig := ""
-	if effectiveProvider == nil {
-		// No default provider: preserve the original personal-secret behavior
-		// and leave OpenCode configuration untouched.
-		providerToken, err = s.getDecryptedSecret(ctx, userID, models.SecretKindProvider)
+	var proxyDefinition *models.ModelProvider
+	var proxyStart *aiProxyStart
+	var proxyBaseURL, proxyScope string
+	if s.aiProxyEnabled {
+		definition, overrides, resolveErr := s.findDefaultModelProviderDefinitionForContext(ctx, providerContext)
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		if definition == nil {
+			return nil, org.ErrConflictf("AI proxy mode requires a default model provider; direct provider fallback is disabled")
+		}
+		proxyBaseURL, proxyScope, err = aiProxyProviderPin(*definition)
 		if err != nil {
 			return nil, err
 		}
+		policy, policyErr := s.GetInstanceAIEndpoints(ctx)
+		if policyErr != nil {
+			return nil, policyErr
+		}
+		if !aiProxyEndpointGranted(policy, definition.ID, proxyBaseURL) {
+			return nil, org.ErrConflictf("the default model provider endpoint is not in the instance AI endpoint allowlist")
+		}
+		// Validate the current raw credential state before reservation. The
+		// plaintext is deliberately discarded: only the per-request resolver may
+		// use it to construct an upstream request, never the session runner.
+		if _, _, err := s.resolveCredentialForProxy(*definition, overrides, providerContext); err != nil {
+			return nil, err
+		}
+		openCodeConfig, err = buildOpenCodeProxyConfig(definition, s.aiProxyURL)
+		if err != nil {
+			return nil, fmt.Errorf("build OpenCode AI proxy config: %w", err)
+		}
+		proxyDefinition = definition
 	} else {
+		effectiveProvider, resolveErr := s.findDefaultModelProviderForContext(ctx, providerContext)
+		if resolveErr != nil {
+			return nil, resolveErr
+		}
+		if effectiveProvider == nil {
+			// No default provider in scope: refuse explicitly BEFORE the lease,
+			// the reservation and the runner — the session keeps its current
+			// status. A keyless definition or a cleared override is a valid
+			// configuration and never a refusal.
+			return nil, org.ErrConflictf("no default model provider in scope")
+		}
 		hasAPIKey := len(effectiveProvider.APIKeyEncrypted) > 0
 		openCodeConfig, err = buildOpenCodeConfig(&effectiveProvider.ModelProvider, hasAPIKey)
 		if err != nil {
@@ -779,8 +821,20 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 	// stays well under the lease TTL. A held/expired-unrecoverable lease is a
 	// retryable 409; the row is left untouched.
 	if sess.PersistentStorage {
-		if err := s.acquireSessionStorageLease(ctx, userID, projectID, sessionID); err != nil {
+		leaseExpiry, err = s.acquireSessionStorageLease(ctx, userID, projectID, sessionID)
+		if err != nil {
 			return nil, err
+		}
+	}
+	releaseLease := func(outcome string) {
+		if !sess.PersistentStorage {
+			return
+		}
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sessionStorageLeaseReleaseTimeout)
+		defer cancel()
+		if err := s.releaseSessionStorageLease(releaseCtx, userID, projectID, sessionID, leaseExpiry); err != nil {
+			slog.Error("sessions: release storage lease", "outcome", outcome,
+				"user_id", userID, "project_id", projectID, "session_id", sessionID, "err", err)
 		}
 	}
 
@@ -794,7 +848,33 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 		startCtx, cancel = context.WithTimeout(ctx, sessionStartWindow)
 		defer cancel()
 	}
-	ns, pod, err := s.sessionRunner.StartSession(startCtx, runner.SessionRequest{
+	if s.aiProxyEnabled {
+		proxyStart, err = s.reserveAIProxyStart(startCtx, userID, projectID, sessionID,
+			proxyDefinition, proxyBaseURL, proxyScope, sess.PersistentStorage)
+		if err != nil {
+			// No runner was called. Definite reservation errors rolled back their
+			// transaction, so release only the exact lease generation acquired by
+			// this attempt. A commit error is ambiguous: retain the lease because
+			// the reservation may have committed and its plaintext token is lost.
+			ambiguousCommit := errors.Is(err, errAIProxyReservationCommitAmbiguous)
+			if ambiguousCommit {
+				slog.Warn("sessions: AI proxy reservation commit outcome unknown; start aborted",
+					"user_id", userID, "project_id", projectID, "session_id", sessionID,
+					"persistent_storage", sess.PersistentStorage, "err", err)
+			} else {
+				releaseLease("definite AI proxy reservation failure")
+			}
+			return nil, err
+		}
+	}
+	compensateStart := func() error {
+		if proxyStart == nil {
+			return nil
+		}
+		return s.failAIProxyStart(ctx, userID, projectID, sessionID, proxyStart)
+	}
+
+	sessionRequest := runner.SessionRequest{
 		SessionID:         sess.ID,
 		WorkspaceSlug:     slug,
 		GitToken:          gitToken,
@@ -808,43 +888,52 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 		StorageSize:       requestSize,
 		Repos:             repos,
 		AllowedHosts:      allowedHosts,
-	})
+	}
+	if proxyStart != nil {
+		sessionRequest.AIProxyURL = s.aiProxyURL
+		sessionRequest.AIProxyToken = proxyStart.Token
+		// The upstream credential is never put in SessionRequest in proxy mode.
+		sessionRequest.ProviderToken = ""
+	}
+	ns, pod, err := s.sessionRunner.StartSession(startCtx, sessionRequest)
 	if err != nil {
-		// The runner returned no pod coordinates, so there is no pod to
-		// retain: release the pair's mutex (a failed start must not wedge the
-		// pair for the whole TTL) and mark the row 'error' (retryable).
-		if sess.PersistentStorage {
-			if relerr := s.releaseSessionStorageLease(ctx, userID, projectID, sessionID); relerr != nil {
-				slog.Error("sessions: release lease after failed start",
-					"user_id", userID, "project_id", projectID, "session_id", sessionID, "err", relerr)
+		// The runner returned an error without coordinates. Proxy starts use
+		// only the generation-guarded compensation; legacy starts keep their
+		// original error transition. Do not infer pod absence from empty
+		// coordinates: the K8s error-path follow-up is tracked in the plan.
+		compensationErr := compensateStart()
+		releaseLease("runner failure")
+		if proxyStart == nil {
+			if merr := s.markAgentSessionError(ctx, userID, projectID, sessionID); merr != nil {
+				return nil, fmt.Errorf("start agent session: %w (also failed to mark error: %v)", err, merr)
 			}
-		}
-		if merr := s.markAgentSessionError(ctx, userID, projectID, sessionID); merr != nil {
-			return nil, fmt.Errorf("start agent session: %w (also failed to mark error: %v)", err, merr)
 		}
 		// The runner's typed shrink rejection is the authoritative backstop
 		// for the case the domain's retained-size record cannot see (e.g. a
 		// deleted session's record while its PVC is retained): surface it as
 		// the same 409 the pre-check produces, carrying the runner's sizes.
+		var startErr error
 		if errors.Is(err, runner.ErrSessionStorageShrink) {
-			return nil, org.ErrConflictf("the retained volume cannot be shrunk: %v", err)
+			startErr = org.ErrConflictf("the retained volume cannot be shrunk: %v", err)
+		} else {
+			startErr = fmt.Errorf("start agent session: %w", err)
 		}
-		return nil, fmt.Errorf("start agent session: %w", err)
+		return nil, withAIProxyCompensationError(startErr, compensationErr)
 	}
 
 	// Stamp the runner's pod coordinates onto the lease (the deterministic
 	// crash-recovery record) before the row update, so a crash in between
 	// stays recoverable from the lease alone.
 	if sess.PersistentStorage {
-		if err := s.recordSessionStorageLeasePod(startCtx, userID, projectID, sessionID, ns, pod); err != nil {
+		if err := s.recordSessionStorageLeasePod(startCtx, userID, projectID, sessionID, ns, pod, leaseExpiry); err != nil {
+			compensationErr := compensateStart()
 			if serr := s.sessionRunner.StopSession(ctx, ns, pod); serr != nil {
 				slog.Error("sessions: tear down orphan pod after lease-record failure",
 					"namespace", ns, "pod", pod, "err", serr)
-			} else if relerr := s.releaseSessionStorageLease(ctx, userID, projectID, sessionID); relerr != nil {
-				slog.Error("sessions: release lease after orphan teardown",
-					"user_id", userID, "project_id", projectID, "err", relerr)
+			} else {
+				releaseLease("orphan teardown after lease-record failure")
 			}
-			return nil, fmt.Errorf("start agent session: record lease pod: %w", err)
+			return nil, withAIProxyCompensationError(fmt.Errorf("start agent session: record lease pod: %w", err), compensationErr)
 		}
 	}
 
@@ -854,15 +943,14 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 	if sess.PersistentStorage {
 		effectiveSizeAtRest = &effectiveSize
 	}
-	// The completion UPDATE is OPTIMISTIC: it also requires the row to still
-	// carry the status observed at method entry. A concurrent stop or delete
-	// (or a lease-driven state change) that moved the row mid-start therefore
-	// matches ZERO rows instead of resurrecting the session as running. For a
-	// persistent start it additionally requires the lease still to name this
-	// session: once a takeover moves the lease, an old completion cannot turn
-	// the old owner running. This is written separately from the lease stamp
-	// above on purpose: the committed stamp is the crash-recovery record if
-	// the process dies between the two writes.
+	// The completion UPDATE is OPTIMISTIC. Legacy starts retain the original
+	// observed-status guard and never touch reservation columns. Proxy starts
+	// instead require the exact generation written immediately before the
+	// runner; a stop, delete, takeover or newer start therefore matches zero
+	// rows and cannot be overwritten by an old completion. For a persistent
+	// start both forms additionally require the lease still to name this
+	// session. The committed lease stamp above remains the crash-recovery
+	// record if the process dies between the two writes.
 	completionQuery := `
 		UPDATE agent_session SET status=$4, k8s_namespace=$5, k8s_pod=$6, storage_size=$7, updated_at=now()
 		WHERE id=$1 AND user_id=$2 AND project_id=$3 AND status=$8`
@@ -870,15 +958,25 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 		sessionID, userID, projectID, models.SessionRunning, ns, pod,
 		effectiveSizeAtRest, sess.Status,
 	}
+	if proxyStart != nil {
+		completionQuery = `
+			UPDATE agent_session SET status=$4, k8s_namespace=$5, k8s_pod=$6, storage_size=$7,
+			    ai_start_expires_at=NULL, updated_at=now()
+			WHERE id=$1 AND user_id=$2 AND project_id=$3
+			  AND status='created' AND ai_start_id=$8`
+		completionArgs[7] = proxyStart.ID
+	}
 	if sess.PersistentStorage {
 		completionQuery += ` AND EXISTS (
 			SELECT 1 FROM session_storage_lease AS l
 			WHERE l.user_id=$9 AND l.project_id=$10 AND l.session_id=agent_session.id
+			  AND l.expires_at=$11
 		)`
-		completionArgs = append(completionArgs, userID, projectID)
+		completionArgs = append(completionArgs, userID, projectID, leaseExpiry)
 	}
 	tag, uerr := s.pool.Exec(startCtx, completionQuery, completionArgs...)
 	if uerr != nil {
+		compensationErr := compensateStart()
 		// The pod is up but its coordinates could not be recorded: tear it
 		// down now. Stop/Delete key off the stored coordinates, so a pod left
 		// running here could never be reclaimed — it would outlive the session
@@ -889,30 +987,26 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 			// The pod may still exist: retain the lease (the pair stays
 			// blocked until the lease expires and a takeover can confirm the
 			// pod gone) rather than risk a double attachment.
-		} else if sess.PersistentStorage {
-			if relerr := s.releaseSessionStorageLease(ctx, userID, projectID, sessionID); relerr != nil {
-				slog.Error("sessions: release lease after orphan teardown",
-					"user_id", userID, "project_id", projectID, "err", relerr)
-			}
+		} else {
+			releaseLease("orphan teardown after completion failure")
 		}
-		return nil, fmt.Errorf("start agent session: record pod: %w", uerr)
+		return nil, withAIProxyCompensationError(fmt.Errorf("start agent session: record pod: %w", uerr), compensationErr)
 	}
 	if tag.RowsAffected() == 0 {
-		// The row moved under the start (stopped or deleted mid-start): the
-		// start must NOT resurrect it. Tear the returned pod down; release the
-		// lease ONLY if the teardown confirmed absence — an unconfirmed pod may
-		// still hold the volume, so the lease stays for a takeover to deal
-		// with it.
+		compensationErr := compensateStart()
+		// The row moved under the start (stopped, deleted or a newer proxy
+		// generation): the start must NOT resurrect it. Tear the returned pod
+		// down; release the lease ONLY if the teardown confirmed absence — an
+		// unconfirmed pod may still hold the volume, so the lease stays for a
+		// takeover to deal with it.
 		if serr := s.sessionRunner.StopSession(ctx, ns, pod); serr != nil {
 			slog.Error("sessions: tear down orphan pod after mid-start state change",
 				"session_id", sessionID, "namespace", ns, "pod", pod, "err", serr)
-		} else if sess.PersistentStorage {
-			if relerr := s.releaseSessionStorageLease(ctx, userID, projectID, sessionID); relerr != nil {
-				slog.Error("sessions: release lease after orphan teardown",
-					"user_id", userID, "project_id", projectID, "err", relerr)
-			}
+		} else {
+			releaseLease("orphan teardown after mid-start state change")
 		}
-		return nil, org.ErrConflictf("session state changed while the start was launching (observed status %q): the session was stopped or deleted mid-start and its pod was torn down", sess.Status)
+		conflict := org.ErrConflictf("session state changed while the start was launching (observed status %q): the session was stopped or deleted mid-start and its pod was torn down", sess.Status)
+		return nil, withAIProxyCompensationError(conflict, compensationErr)
 	}
 	return s.GetAgentSession(ctx, userID, projectID, sessionID)
 }
@@ -922,10 +1016,23 @@ func (s *Service) StartAgentSession(ctx context.Context, userID, projectID, sess
 // refusal or a runner failure). It returns the DB error so a caller that must
 // surface it can; callers that treat the mark as best-effort may discard it.
 func (s *Service) markAgentSessionError(ctx context.Context, userID, projectID, sessionID string) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE agent_session SET status=$4, updated_at=now()
-		WHERE id=$1 AND user_id=$2 AND project_id=$3`,
-		sessionID, userID, projectID, models.SessionError)
+	// Error transitions are also the pre-reservation refusal path. Clear any
+	// residue from an older proxy generation here so a later legacy start can
+	// never resurrect an old token. Post-reservation failures use the
+	// generation-guarded failAIProxyStart helper instead of this function.
+	query := `
+		UPDATE agent_session SET status=$4, ` + aiProxyReservationClear + `, updated_at=now()
+		WHERE id=$1 AND user_id=$2 AND project_id=$3`
+	args := []any{sessionID, userID, projectID, models.SessionError}
+	if s.aiProxyEnabled {
+		// A pre-reservation refusal is per attempt, not global: another start may
+		// already have reserved or completed while this attempt was gated. Never
+		// stomp a running row (its expiry is NULL) or a valid created generation.
+		// Expired/stopped/error residue is still cleared for a later retry.
+		query += ` AND status <> 'running'
+			AND NOT (status='created' AND ` + aiProxyReservationValid + `)`
+	}
+	_, err := s.pool.Exec(ctx, query, args...)
 	return err
 }
 
@@ -962,6 +1069,17 @@ func (s *Service) StopAgentSession(ctx context.Context, userID, projectID, sessi
 		return nil, err
 	}
 	if sess.Status == models.SessionStopped {
+		// An already-stopped row can still carry residue from a crashed proxy
+		// start (for example a failed clear after marking error). Revoke it even
+		// on the idempotent fast path, but only when such residue exists so the
+		// legacy stopped-session no-op remains a no-op.
+		if _, err := s.pool.Exec(ctx, `
+			UPDATE agent_session SET `+aiProxyReservationClear+`, updated_at=now()
+			WHERE id=$1 AND user_id=$2 AND project_id=$3 AND status='stopped'
+			  AND (ai_start_id IS NOT NULL OR ai_start_expires_at IS NOT NULL)`,
+			sessionID, userID, projectID); err != nil {
+			return nil, fmt.Errorf("stop agent session: clear stale AI reservation: %w", err)
+		}
 		return sess, nil
 	}
 	ns, pod, err := s.sessionPodCoordinates(ctx, userID, projectID, sessionID, sess)
@@ -984,7 +1102,7 @@ func (s *Service) StopAgentSession(ctx context.Context, userID, projectID, sessi
 	}
 	defer tx.Rollback(ctx)
 	if _, err := tx.Exec(ctx, `
-		UPDATE agent_session SET status=$4, k8s_namespace=NULL, k8s_pod=NULL, updated_at=now()
+		UPDATE agent_session SET status=$4, k8s_namespace=NULL, k8s_pod=NULL, `+aiProxyReservationClear+`, updated_at=now()
 		WHERE id=$1 AND user_id=$2 AND project_id=$3`,
 		sessionID, userID, projectID, models.SessionStopped); err != nil {
 		return nil, fmt.Errorf("stop agent session: %w", err)

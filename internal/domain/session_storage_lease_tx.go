@@ -65,7 +65,8 @@ func (s *Service) acquireSessionStorageLeaseInTx(ctx context.Context, tx pgx.Tx,
 		// status guard and, after handover, the lease-ownership guard.
 		tag, err := tx.Exec(ctx, `
 			UPDATE agent_session SET status = CASE WHEN status=$2 THEN $5 ELSE status END,
-			    updated_at = CASE WHEN status=$2 THEN clock_timestamp() ELSE updated_at END
+			    updated_at = CASE WHEN status=$2 THEN clock_timestamp() ELSE updated_at END,
+			    `+aiProxyReservationClear+`
 			WHERE id=$1 AND status IN ($2,$3,$4)`,
 			current.SessionID, models.SessionCreated, models.SessionStopped,
 			models.SessionError, models.SessionError)
@@ -105,6 +106,21 @@ func (s *Service) acquireSessionStorageLeaseInTx(ctx context.Context, tx pgx.Tx,
 		}
 		if lockedRequestedStatus == models.SessionRunning {
 			return sessionStorageRunningOwnerError(current.SessionID)
+		}
+		// Invalidate the old token before the old pod is stopped. The row is
+		// locked here, so a completion cannot turn this generation running
+		// between the status check and the clear.
+		clearTag, clearErr := tx.Exec(ctx, `
+			UPDATE agent_session SET `+aiProxyReservationClear+`, updated_at=now()
+			WHERE id=$1 AND user_id=$2 AND project_id=$3
+			  AND status IN ($4,$5,$6)`,
+			sessionID, userID, projectID, models.SessionCreated,
+			models.SessionStopped, models.SessionError)
+		if clearErr != nil {
+			return fmt.Errorf("clear AI proxy reservation on same-owner lease recovery: %w", clearErr)
+		}
+		if clearTag.RowsAffected() != 1 {
+			return org.ErrConflictf("requested session changed during same-owner lease recovery; retry the start")
 		}
 	}
 

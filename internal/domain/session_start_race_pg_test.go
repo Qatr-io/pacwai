@@ -23,13 +23,14 @@ package domain
 //     retained rows does NOT block; removals are safe; ephemeral coordinates
 //     stay best-effort.
 //
-// Residual races NOT claimed solved here (no migration 0018): an ephemeral
-// in-flight start during a project deletion is compensated by the same
-// zero-row path, but a process crash between the runner's response and the
-// compensation leaves the ephemeral pod without a durable record; and two
-// concurrent starts of the SAME session have no per-attempt generation
-// marker, so an ABA interleave (stop+restart between acquisition and stamp)
-// is narrowed — not eliminated — by the guards above.
+// Residual race NOT claimed solved here: an ephemeral in-flight start during
+// a project deletion is compensated by the same zero-row path, but a process
+// crash between the runner's response and the compensation leaves the
+// ephemeral pod without a durable record. For persistent starts, the
+// acquisition expiry is the per-attempt generation fence on stamp, release
+// and completion; acquisitions are serialized by the pair lock and each new
+// acquisition writes a later expiry, so a stop+restart ABA cannot reuse the
+// old generation.
 //
 // OPT-IN: skips unless PACWAI_TEST_DB_URL names the disposable database, e.g.
 //
@@ -87,6 +88,7 @@ func (r *ssStopHookRecorder) StopSession(ctx context.Context, ns, pod string) er
 // must tear the returned pod down and fail, never record a running session.
 func TestStopDuringPersistentStartTearsDownPod(t *testing.T) {
 	svc, pool := ssService(t)
+	ssSeedDefaultProvider(t, svc)
 	rec := &ssHookRecorder{}
 	rec.onStart = func(req runner.SessionRequest) {
 		// Simulate the concurrent stop's lease release landing between the
@@ -131,6 +133,7 @@ func TestStopDuringPersistentStartTearsDownPod(t *testing.T) {
 // the confirmed absence, and the refusal is a retryable conflict.
 func TestPersistentStartStatusGuardRejectsMidStartStateChange(t *testing.T) {
 	svc, pool := ssService(t)
+	ssSeedDefaultProvider(t, svc)
 	rec := &ssHookRecorder{}
 	rec.onStart = func(req runner.SessionRequest) {
 		// Simulate the concurrent stop's row move. The stop's own lease
